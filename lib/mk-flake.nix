@@ -234,7 +234,7 @@ in
           }
           // privateOutputs.checks
         );
-    devShells.default = pkgs.mkShell {
+    devShells.default = pkgs.mkShellNoCC {
       shellHook = ''
         export NIX_CONFIG_DEV_SHELL=1
         # agenix edit runs under `set -u` and requires EDITOR. Keep a
