@@ -10,7 +10,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     ponygirls = {
-      url = "github:7mind/ponygirls";
+      url = "github:7mind/ponygirls/feature/archeologist-cache-stability";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };

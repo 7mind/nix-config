@@ -1034,6 +1034,7 @@
       },
       "original": {
         "owner": "7mind",
+        "ref": "feature/archeologist-cache-stability",
         "repo": "ponygirls",
         "type": "github"
       }
