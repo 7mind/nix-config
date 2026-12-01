@@ -249,6 +249,7 @@ in
         (callPackage ../pkg/resock/default.nix { })
         age
         age-plugin-tpm
+        jq
         nixfmt
         qrencode
         wireguard-tools
