@@ -46,6 +46,26 @@
 
     # this option does not work; will return error
     services.zfs.zed.enableMail = false;
+
+    # Upstream autoScrub's script issues one `zpool scrub -w` for all pools and
+    # fails when any pool is already scrubbing: the unit turns red and scrubbing
+    # of the remaining pools is aborted. The desired state is "every pool has a
+    # scrub running", so skip pools that already do.
+    systemd.services.zfs-scrub.script = lib.mkForce ''
+      # shellcheck disable=SC2046
+      for pool in ${
+        if config.services.zfs.autoScrub.pools != [ ] then
+          lib.concatStringsSep " " config.services.zfs.autoScrub.pools
+        else
+          "$(${config.boot.zfs.package}/bin/zpool list -H -o name)"
+      }; do
+        if ${config.boot.zfs.package}/bin/zpool status "$pool" | grep -q "scrub in progress"; then
+          echo "zpool $pool: scrub already in progress, skipping"
+          continue
+        fi
+        ${config.boot.zfs.package}/bin/zpool scrub -w "$pool"
+      done
+    '';
     services.zfs.zed.settings = lib.mkIf config.smind.zfs.email.enable {
       ZED_DEBUG_LOG = "/tmp/zed.debug.log";
       ZED_EMAIL_ADDR = [ config.smind.host.email.to ];
