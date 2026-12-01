@@ -196,6 +196,9 @@ rec {
                     rocmSupport = true;
                     rocmGpuTargets = [ "gfx1100" ];
                   });
+                  llama-cpp-rocm-rdna-gfx1100 = final.callPackage ./pkg/llama-cpp/rocm-rdna.nix {
+                    rocmGpuTargets = [ "gfx1100" ];
+                  };
                   llama-cpp-cuda-vulkan = patchLlamaCpp (prev.llama-cpp.override {
                     cudaSupport = true;
                     rocmSupport = false;
