@@ -68,7 +68,7 @@
             };
 
         gnome-shell-extension-touchpad-gesture-customization-app-expose =
-          inputs.touchpad-gesture-customization-app-expose.packages.${super.system}.default;
+          inputs.touchpad-gesture-customization-app-expose.packages.${super.stdenv.hostPlatform.system}.default;
 
         menlo = pkgs.callPackage "${cfg-meta.paths.pkg}/menlo/menlo.nix" { };
 

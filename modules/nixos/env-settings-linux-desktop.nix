@@ -39,7 +39,7 @@ in
         # member.
         ddcutil
         mission-center
-        nvtopPackages.full
+        nvtop
 
         libnotify # notify-send command
 
