@@ -112,6 +112,7 @@
     kanata-switcher = {
       url = "github:7mind/kanata-switcher/main";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
     };
 
     classic-app-switcher = {

@@ -599,7 +599,9 @@
         "nixpkgs": [
           "nixpkgs"
         ],
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": [
+          "rust-overlay"
+        ]
       },
       "locked": {
         "lastModified": 1793139905,
@@ -623,7 +625,7 @@
           "nixpkgs"
         ],
         "pre-commit": "pre-commit",
-        "rust-overlay": "rust-overlay_2"
+        "rust-overlay": "rust-overlay"
       },
       "locked": {
         "lastModified": 1794657966,
@@ -1176,34 +1178,13 @@
         "ponygirls": "ponygirls",
         "pylontech": "pylontech",
         "qendercore-adapter": "qendercore-adapter",
-        "rust-overlay": "rust-overlay_3",
+        "rust-overlay": "rust-overlay_2",
         "touchpad-gesture-customization-app-expose": "touchpad-gesture-customization-app-expose",
         "vicinae-extensions": "vicinae-extensions",
         "wanbond": "wanbond"
       }
     },
     "rust-overlay": {
-      "inputs": {
-        "nixpkgs": [
-          "kanata-switcher",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1768617670,
-        "narHash": "sha256-Z3+6dxoWZn+QFwjxAt5ZGXkiuCvCLgQP6pTS5eSWXqk=",
-        "owner": "oxalica",
-        "repo": "rust-overlay",
-        "rev": "56d0fbdd732f3686e8414b857cf885038fc17d57",
-        "type": "github"
-      },
-      "original": {
-        "owner": "oxalica",
-        "repo": "rust-overlay",
-        "type": "github"
-      }
-    },
-    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "lanzaboote",
@@ -1224,7 +1205,7 @@
         "type": "github"
       }
     },
-    "rust-overlay_3": {
+    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
