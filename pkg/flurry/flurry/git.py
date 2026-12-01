@@ -629,6 +629,10 @@ class Git:
             if prepared.pristine is None or self._capture(prepared.trial, prepared.trial.parent) != prepared.pristine:
                 raise FlurryError(f'Final restore rehearsal no longer matches the prepared trial: {prepared.trial}')
 
+    def expose_new_lock(self, prepared: Prepared) -> None:
+        # Nix's Git fetcher cannot see a new, untracked flake.lock during validation.
+        self._git(prepared.trial, 'add', '--intent-to-add', '--', 'flake.lock')
+
     def commit_lock(self, prepared: Prepared, message: str = 'Update flake.lock') -> None:
         trial = prepared.clean_trial
         lock = prepared.trial / 'flake.lock'

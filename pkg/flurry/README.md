@@ -64,8 +64,8 @@ Lock updates, validation, promotion and publication remain dependency-ordered.
 For A → B → C, Flurry rehearses all Git rebases/restorations first, then publishes
 A, updates/checks/commits B's lock and publishes B, then does the same for C.
 Consumers' resulting lock revisions must equal the actual prepared/published
-provider commits. Fixed-revision inputs are boundaries, not requests to rewrite
-`flake.nix`. Unrelated external dependencies are not deliberately upgraded;
+provider commits. Inputs pinned by revision or content hash are boundaries,
+not requests to rewrite `flake.nix`. Unrelated external dependencies are not deliberately upgraded;
 transitive lock nodes can change when a provider changes its own dependencies.
 
 `plan` and `sync --dry-run` enforce the same local dirty-state policy as `sync`:
@@ -108,6 +108,32 @@ publication uses a normal source push and verifies the exact remote ref afterwar
 Validation defaults to `--check eval` (`nix flake check --no-build`, no lock
 writes). `--check full` additionally builds checks; `--check none` explicitly
 skips validation and emits a warning. Flurry never activates or deploys anything.
+
+## Update shared input pins
+
+```bash
+flurry plan --update-input nixpkgs --update-input home-manager
+flurry sync --update-input nixpkgs --update-input home-manager
+```
+
+Repeat `--update-input NAME` for each top-level input to refresh. Flurry resolves
+one revision per name and uses it in every selected flake that declares that
+input directly. External sources are resolved with Nix before publication and
+those revisions are reused on `resume`; a workspace provider uses its verified
+published commit instead. `plan` and `sync --dry-run` show the affected flakes
+and how the revision will be selected, without resolving it.
+
+A name must match at least one selected direct input. All its declarations
+must refer to the same Git repository, ref (including whether the default ref
+is used), and subdirectory. Conflicts, fixed `rev`/`narHash` declarations,
+non-Git inputs and excluded providers are refused rather than silently
+repinned. External resolution uses Nix's direct Git fetchers without CLI
+registry redirects (verified on Nix 2.31 and 2.35).
+
+Flurry lets Nix regenerate each trial's lock graph, without changing
+`flake.nix` or replacing `follows` aliases. Independently locked transitive
+inputs are not selected by name, but dependency nodes may change as part of
+a requested update. Normal validation, lock commits and pushes still apply.
 
 ## Configuration
 
@@ -159,7 +185,8 @@ fetch/push repository identities are not guessed into equivalence.
 An excluded worktree's branch, index and files are not changed. Included linked
 worktrees share Git storage, so their fetches can change shared remote-tracking
 refs. If no included provider remains, the excluded repository is a frozen lock
-boundary, including transitive lock nodes; an incompatible update fails explicitly.
+boundary, even when it is a non-flake checkout referenced only transitively.
+An incompatible update fails explicitly.
 
 ## Pull writable dependencies
 

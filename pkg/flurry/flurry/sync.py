@@ -10,9 +10,10 @@ from typing import Callable
 
 from .clean import CleanCheckout, Context, clean_checkout, config_values, physical_file, settings
 from .git import Git, Prepared, Recovery
-from .nix import Nix
+from .input_updates import InputUpdate, select_input_updates
+from .nix import Input, LockGraph, Nix
 from .process import FlurryError, Runner, redact, remote_head
-from .source import Source, parse_source
+from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
 from .workspace import Config, Repository, WorkspaceGraph, build_graph, discover, provider_identities
 
@@ -24,12 +25,13 @@ class SyncOptions:
     message: str | None
     check_mode: str
     excludes: tuple[str, ...]
+    update_inputs: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
             "dirty_mode": self.dirty_mode, "commit_scope": self.commit_scope,
             "message": self.message, "check_mode": self.check_mode,
-            "excludes": list(self.excludes),
+            "excludes": list(self.excludes), "update_inputs": list(self.update_inputs),
         }
 
 
@@ -87,6 +89,7 @@ class SyncPlan:
     targets: tuple[Target, ...]
     options: SyncOptions
     repositories: tuple[Repository, ...]
+    input_updates: tuple[InputUpdate, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -96,6 +99,7 @@ class SyncPlan:
             "repositories": [target.to_dict() for target in self.targets],
             "edges": [{"provider": edge.provider.name, "consumer": edge.consumer.name,
                        "input": edge.input.name} for edge in self.graph.edges],
+            "input_updates": [update.to_dict() for update in self.input_updates],
         }
 
 
@@ -159,7 +163,7 @@ def validate_dirty_policy(repository: Repository, runner: Runner, options: SyncO
 
 
 def plan_sync(config: Config, runner: Runner, nix: Nix, options: SyncOptions, *, witnesses: dict[str, CleanCheckout] | None = None) -> SyncPlan:
-    declarations = {}
+    declarations: dict[Path, tuple[Input, ...]] = {}
     contexts: dict[Path, Context] = {}
     repositories = discover(config, runner, declarations=declarations, nix=nix, contexts=contexts if witnesses is not None else None)
     graph = build_graph(repositories, nix, declarations=declarations)
@@ -184,7 +188,8 @@ def plan_sync(config: Config, runner: Runner, nix: Nix, options: SyncOptions, *,
                 witnesses[repo.name] = witness
                 continue
         validate_dirty_policy(repo, runner, options)
-    return SyncPlan(graph, targets, options, repositories)
+    updates = select_input_updates(options.update_inputs, graph, declarations)
+    return SyncPlan(graph, targets, options, repositories, updates)
 
 
 def default_branch(runner: Runner, repo: Path, source: Source) -> str:
@@ -200,7 +205,7 @@ def default_branch(runner: Runner, repo: Path, source: Source) -> str:
 def validate_edges(graph: WorkspaceGraph, targets: dict[str, Target], runner: Runner) -> None:
     defaults: dict[tuple[Path, str | None], str] = {}
     for edge in graph.edges:
-        if edge.consumer.excluded or edge.provider.excluded or edge.input.source is None or edge.input.source.rev is not None:
+        if edge.consumer.excluded or edge.provider.excluded or edge.input.source is None or edge.input.fixed:
             continue
         source = edge.input.source
         target = targets[edge.provider.name]
@@ -215,25 +220,51 @@ def validate_edges(graph: WorkspaceGraph, targets: dict[str, Target], runner: Ru
             raise FlurryError(f"{edge.consumer.name}.{edge.input.name} tracks {expected}, but {edge.provider.name} would push {target.push_ref}")
 
 
-def frozen_lock(path: Path, identities: set[str]) -> dict[str, list[str]]:
+@dataclass(frozen=True)
+class FrozenLock:
+    graph: LockGraph | None
+    pins: dict[str, str]
+
+    def matches(self, other: FrozenLock) -> bool:
+        if set(self.pins.values()) != set(other.pins.values()):
+            return False
+        if not self.pins:
+            return True
+        left, right = self.graph, other.graph
+        if left is None or right is None:
+            raise FlurryError("Frozen pins are missing their lock graph")
+        pending = [(left.root, right.root)]
+        seen: set[tuple[str, str]] = set()
+        # New or removed aliases may retain the same pins; existing paths cannot switch pins.
+        while pending:
+            pair = pending.pop()
+            if pair in seen:
+                continue
+            seen.add(pair)
+            a, b = pair
+            if self.pins.get(a) != other.pins.get(b):
+                return False
+            old, new = left.children(a), right.children(b)
+            pending.extend((old[name], new[name]) for name in old.keys() & new.keys())
+        return True
+
+
+def frozen_lock(path: Path, identities: set[str]) -> FrozenLock:
     lock = path / "flake.lock"
     if not lock.exists():
-        return {}
-    try:
-        data = json.loads(lock.read_text())
-        nodes = data["nodes"]
-        if not isinstance(nodes, dict):
-            raise ValueError("nodes must be an object")
-        result: dict[str, list[str]] = {}
-        for node in nodes.values():
-            if not isinstance(node, dict) or "locked" not in node:
-                continue
-            source = parse_source(node["locked"], path)
-            if source is not None and source.repository_id in identities:
-                result.setdefault(source.repository_id, []).append(json.dumps(node["locked"], sort_keys=True))
-        return {key: sorted(set(value)) for key, value in result.items()}
-    except (ValueError, KeyError, TypeError) as error:
-        raise FlurryError(f"Invalid lock file {lock}: {error}") from error
+        return FrozenLock(None, {})
+    graph = LockGraph.read(lock)
+    pins: dict[str, str] = {}
+    for key, node in graph.nodes.items():
+        if not isinstance(node, dict) or "locked" not in node:
+            continue
+        locked = node["locked"]
+        if not isinstance(locked, dict):
+            raise FlurryError(f"Invalid locked source at node {key}: {lock}")
+        source = parse_source(locked, path)
+        if source is not None and source.repository_id in identities:
+            pins[key] = json.dumps(locked, sort_keys=True)
+    return FrozenLock(graph, pins)
 
 
 @dataclass(frozen=True)
@@ -241,6 +272,7 @@ class ResumeGuard:
     configuration: str
     checkpoints: tuple[tuple[Path, str], ...]
     inventory: tuple[InventoryEntry, ...]
+    input_pins: dict[str, object] | None
 
 
 class Sync:
@@ -281,7 +313,9 @@ class Sync:
                 prepared = self._prepare_all(plan.targets, options, journal, witnesses)
                 proven = {repo.path: repo for repo in plan.repositories if repo.name in witnesses} if all(
                     item.clean_trial is not None for item in prepared.values()) else {}
-                current = discover(config, self.runner, verified=proven, nix=self.nix)
+                declarations: dict[Path, tuple[Input, ...]] = {}
+                current = discover(config, self.runner, verified=proven, nix=self.nix, declarations=declarations,
+                                   declaration_roots={item.repo: item.trial for item in prepared.values()})
                 if inventory(current) != selected_inventory:
                     raise FlurryError("Workspace inventory changed during rehearsal; refusing publication")
                 trial_repositories = tuple(
@@ -289,10 +323,12 @@ class Sync:
                     if repo.name in prepared else repo
                     for repo in current
                 )
-                graph = build_graph(trial_repositories, self.nix)
+                graph = build_graph(trial_repositories, self.nix, declarations=declarations)
                 validate_edges(graph, targets, self.runner)
+                updates = select_input_updates(options.update_inputs, graph, declarations)
                 for item in prepared.values():
                     self.git.verify(item)
+                revisions = self._resolve_input_revisions(updates, prepared, journal, guard.input_pins if guard is not None else None)
                 active_ids = {identity for repo in trial_repositories if not repo.excluded for identity in provider_identities(repo)}
                 frozen_ids = {identity for repo in trial_repositories if repo.excluded for identity in provider_identities(repo)} - active_ids
                 for repo in graph.order:
@@ -301,14 +337,24 @@ class Sync:
                     name = repo.name
                     target = targets[name]
                     item = prepared[name]
-                    edges = [edge for edge in graph.edges if edge.consumer.name == name and not edge.provider.excluded and edge.input.source is not None and edge.input.source.rev is None]
+                    edges = [edge for edge in graph.edges if edge.consumer.name == name and not edge.provider.excluded and not edge.input.fixed]
+                    pins = {update.name: (update.consumers[name], revisions[update.name] if update.provider is None else prepared[update.provider].head)
+                            for update in updates if name in update.consumers}
                     journal.action(f"locking:{name}")
-                    if physical_file(item.trial / "flake.lock") != item.lock_state:
+                    lock_state = physical_file(item.trial / "flake.lock")
+                    if lock_state != item.lock_state:
                         raise FlurryError(f"{name}: trial flake.lock changed before lock generation")
                     before = frozen_lock(item.trial, frozen_ids)
-                    if edges:
-                        self.report(f"Updating {name}: {', '.join(edge.input.name for edge in edges)}")
-                        self.nix.update(item.trial, tuple(dict.fromkeys(edge.input.name for edge in edges)))
+                    names = tuple(dict.fromkeys([edge.input.name for edge in edges] + list(pins)))
+                    if names:
+                        self.report(f"Updating {name}: {', '.join(names)}")
+                        if pins:
+                            overrides = {key: source.at_revision(revision) for key, (source, revision) in pins.items()}
+                            self.nix.update(item.trial, names, overrides=overrides)
+                            if lock_state[0] == b"missing":
+                                self.git.expose_new_lock(item)
+                        else:
+                            self.nix.update(item.trial, names)
                         item.lock_state = physical_file(item.trial / "flake.lock")
                         actual = self.nix.locked_inputs(item.trial)
                         for edge in edges:
@@ -317,11 +363,19 @@ class Sync:
                             if locked is None or locked.rev != provider.head or locked.repository_id != edge.input.source.repository_id:
                                 observed = "missing" if locked is None else locked.rev
                                 raise FlurryError(f"{name}.{edge.input.name}: expected published {provider.head}, observed {observed}; refusing a stale/misdirected lock")
-                    if frozen_lock(item.trial, frozen_ids) != before:
+                        for key, (source, revision) in pins.items():
+                            locked = actual.get(key)
+                            if (locked is None or locked.rev != revision or locked.repository_id != source.repository_id
+                                    or locked.directory != source.directory or locked.flake != source.flake):
+                                raise FlurryError(f"{name}.{key}: did not lock {source.url} at expected revision {revision}; observed {locked}")
+                    if not before.matches(frozen_lock(item.trial, frozen_ids)):
                         raise FlurryError(f"{name}: lock update crossed an excluded provider boundary")
                     if options.check_mode != "none" and (item.trial / "flake.nix").is_file():
                         journal.action(f"checking:{name}")
-                        self.nix.check(item.trial, options.check_mode == "full", report=self.report)
+                        if pins:
+                            self.nix.check(item.trial, options.check_mode == "full", report=self.report, require_lock=True)
+                        else:
+                            self.nix.check(item.trial, options.check_mode == "full", report=self.report)
                     self.git.commit_lock(item)
                     self._check_push_base(target, item)
 
@@ -373,6 +427,32 @@ class Sync:
                     self.report(f"Interrupted. Published: {done}. Run: {journal.path}")
                     raise
                 raise FlurryError(f"{detail}\nPublished: {done}. Run journal/recovery data: {journal.path}\nNo published history was rolled back.") from error
+
+    def _resolve_input_revisions(self, updates: tuple[InputUpdate, ...], prepared: dict[str, Prepared],
+                                 journal: Journal, previous: dict[str, object] | None) -> dict[str, str]:
+        external = {update.name: update for update in updates if update.provider is None}
+        if previous is not None and previous.keys() != external.keys():
+            raise FlurryError("External input selection changed since resolution; review a new plan")
+        if not updates:
+            return {}
+        journal.action("resolving-inputs")
+        revisions: dict[str, str] = {}
+        records: dict[str, object] = {}
+        for name, update in external.items():
+            if previous is None:
+                representative = next(iter(update.consumers))
+                revision = self.nix.resolve_revision(prepared[representative].trial, update.source)
+            else:
+                saved = previous[name]
+                revision = saved.get("revision") if isinstance(saved, dict) else None
+                if not is_full_revision(revision) or saved != update.pin_record(revision):
+                    raise FlurryError(f"{name}: resolved pin is invalid or the source changed; review a new plan")
+            revisions[name] = revision
+            records[name] = update.pin_record(revision)
+            self.report(f"Pinning {name} to {revision}: {', '.join(update.consumers)}")
+        journal.document["input_pins"] = records
+        journal.save()
+        return revisions
 
     def _prepare_all(self, targets: tuple[Target, ...], options: SyncOptions, journal: Journal, witnesses: dict[str, CleanCheckout]) -> dict[str, Prepared]:
         max_preparations = 4
@@ -456,6 +536,12 @@ class Sync:
             if not isinstance(raw_inventory, list):
                 raise FlurryError("Run has no valid inventory; inspect recovery data and create a new plan")
             previous_inventory = tuple(InventoryEntry.from_dict(entry) for entry in raw_inventory)
-            options = SyncOptions(mode, scope, message, check, tuple(excludes))
+            raw_updates = raw.get("update_inputs", [])
+            if not isinstance(raw_updates, list) or not all(isinstance(item, str) for item in raw_updates):
+                raise FlurryError("Malformed input update options")
+            pins = data.get("input_pins")
+            if "input_pins" in data and (not isinstance(pins, dict) or not raw_updates):
+                raise FlurryError("Malformed resolved input pins")
+            options = SyncOptions(mode, scope, message, check, tuple(excludes), tuple(raw_updates))
         self.report(f"Resuming {run_id} with a fresh validated plan; uncertain pushes are rechecked, never force-replayed")
-        return self.run(config, options, ResumeGuard(str(data["config_digest"]), tuple(checkpoints), previous_inventory))
+        return self.run(config, options, ResumeGuard(str(data["config_digest"]), tuple(checkpoints), previous_inventory, pins))

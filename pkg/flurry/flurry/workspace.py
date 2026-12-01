@@ -4,6 +4,7 @@ import fnmatch
 import json
 import os
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -206,7 +207,9 @@ def _repository(config: Config, path: Path, settings: RepoSettings, runner: Runn
 
 
 def discover(config: Config, runner: Runner, *, verified: dict[Path, Repository] | None = None, contexts: dict[Path, Context] | None = None,
-             declarations: dict[Path, tuple[Input, ...]] | None = None, nix: Nix | None = None) -> tuple[Repository, ...]:
+             declarations: dict[Path, tuple[Input, ...]] | None = None, nix: Nix | None = None,
+             declaration_roots: Mapping[Path, Path] | None = None) -> tuple[Repository, ...]:
+    roots = {} if declaration_roots is None else declaration_roots
     configured = {settings.path.resolve(): settings for settings in config.repositories}
     candidates: dict[Path, RepoSettings] = dict(configured)
     for child in sorted(config.root.iterdir()):
@@ -252,25 +255,23 @@ def discover(config: Config, runner: Runner, *, verified: dict[Path, Repository]
     found: list[Repository] = []
     all_repositories: list[Repository] = []
     for path, settings in sorted(candidates.items(), key=lambda pair: pair[1].name):
-        enrolled = path in configured or (path / "flake.nix").is_file()
+        enrolled = path in configured or (roots.get(path, path) / "flake.nix").is_file()
         repository = (verified or {}).get(path) or _repository(config, path, settings, runner, contexts if enrolled else None)
         all_repositories.append(repository)
-        if enrolled:
+        if enrolled or repository.excluded:
             found.append(repository)
     identities: set[str] = set()
     if len(found) < len(all_repositories):
         nix = nix or Nix(runner)
         for repository in found:
-            if not repository.excluded and (repository.path / "flake.nix").is_file():
-                items = nix.inputs(repository.path)
+            flake = roots.get(repository.path, repository.path)
+            if not repository.excluded and (flake / "flake.nix").is_file():
+                items = nix.inputs(flake, base=repository.settings.path)
                 if declarations is not None:
-                    declarations[repository.path] = items
+                    declarations[flake] = items
                 identities.update(item.source.repository_id for item in items if item.source is not None)
     for repository in all_repositories:
-        if repository in found or repository.origin is None:
-            continue
-        source = parse_source(repository.origin, repository.path)
-        if source is not None and source.repository_id in identities:
+        if repository not in found and provider_identities(repository) & identities:
             found.append(repository)
     names: dict[str, Path] = {}
     for repository in found:
@@ -300,8 +301,12 @@ def build_graph(repositories: tuple[Repository, ...], nix: Nix, *, declarations:
     for consumer in repositories:
         if consumer.excluded or not (consumer.path / "flake.nix").is_file():
             continue
-        items = (declarations or {}).get(consumer.path)
-        for item in items if items is not None else nix.inputs(consumer.path, base=consumer.settings.path):
+        items = declarations.get(consumer.path) if declarations is not None else None
+        if items is None:
+            items = nix.inputs(consumer.path, base=consumer.settings.path)
+            if declarations is not None:
+                declarations[consumer.path] = items
+        for item in items:
             if item.source is None:
                 continue
             choices = providers.get(item.source.repository_id, [])
@@ -326,7 +331,7 @@ def build_graph(repositories: tuple[Repository, ...], nix: Nix, *, declarations:
     selected = tuple(repository for repository in repositories if not repository.excluded)
     dependencies = {repository: [] for repository in selected}
     for edge in edges:
-        if not edge.provider.excluded and edge.input.source.rev is None:
+        if not edge.provider.excluded and not edge.input.fixed:
             dependencies[edge.consumer].append(edge)
     order: list[Repository] = []
     visited: set[Repository] = set()

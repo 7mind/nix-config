@@ -51,6 +51,17 @@ class SourceTests(unittest.TestCase):
             source = parse_source(value, Path.cwd())
             self.assertEqual(parse_source(source.url, Path.cwd()), source)
 
+    def test_pinned_references_preserve_subdirectory_and_fetch_endpoint(self):
+        revision = "a" * 40
+        base = Path.cwd()
+        hosted = parse_source("github:NixOS/nixpkgs/nixos-unstable?dir=with%20spaces", base)
+        self.assertEqual(hosted.at_revision(revision), f"github:nixos/nixpkgs?dir=with%20spaces&rev={revision}")
+        git = parse_source("git+https://example.com/team/flake?ref=dev+topic&dir=with%20spaces", base)
+        self.assertEqual(git.ref, "dev+topic")
+        self.assertEqual(git.at_revision(revision),
+                         f"git+https://example.com/team/flake?ref=dev%2Btopic&dir=with%20spaces&rev={revision}")
+        self.assertEqual(git.clone_url, "https://example.com/team/flake.git")
+
     def test_revision_is_not_branch_and_dir_is_not_identity(self):
         revision = "a" * 40
         source = parse_source(f"github:owner/repo/{revision}?dir=flake", Path.cwd())

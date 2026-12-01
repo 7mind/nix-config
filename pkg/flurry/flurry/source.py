@@ -4,7 +4,8 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit, urlunsplit
+from typing import TypeGuard
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 from .process import FlurryError
 
@@ -20,6 +21,20 @@ class Source:
     rev: str | None
     directory: str
     flake: bool
+
+    def at_revision(self, revision: str) -> str:
+        if not is_full_revision(revision):
+            raise FlurryError("Expected a full Git revision")
+        base, _, query = self.url.partition("?")
+        parameters = dict(parse_qsl(query))
+        if base.startswith(("github:", "gitlab:")):
+            # Hosted fetchers accept a ref or a revision; Git can use both.
+            parameters.pop("ref", None)
+        return base + "?" + urlencode(parameters | {"rev": revision}, quote_via=quote)
+
+
+def is_full_revision(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value) is not None
 
 
 def _text(value: object, label: str) -> str:
@@ -117,7 +132,8 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
         return None
     if parsed.fragment:
         raise FlurryError("Source URL fragments are unsupported")
-    query = parse_qs(parsed.query, keep_blank_values=True)
+    # Nix parses URL queries, not form data: a literal '+' is not a space.
+    query = parse_qs(parsed.query.replace("+", "%2B"), keep_blank_values=True)
     if set(query) - {"ref", "rev", "dir", "host"} or any(len(items) != 1 for items in query.values()):
         raise FlurryError("Unsupported or repeated source URL parameter")
     fields = {key: items[0] for key, items in query.items()}
@@ -157,7 +173,7 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
         normalized = f"{transport}:{quote(owner, safe='')}/{quote(repo, safe='')}"
         default_host = "github.com" if transport == "github" else "gitlab.com"
         parameters = {key: item for key, item in (("host", host if host != default_host else None), ("ref", ref), ("rev", rev), ("dir", directory or None)) if item is not None}
-        url = normalized + ("?" + urlencode(parameters) if parameters else "")
+        url = normalized + ("?" + urlencode(parameters, quote_via=quote) if parameters else "")
         identity = f"{host}/{project}"
     else:
         scheme = parsed.scheme.removeprefix("git+")
@@ -169,6 +185,7 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
             if host == "github.com":
                 project = project.lower()
             clone_url = f"ssh://{_user(user)}{host}/{quote(project, safe='/')}.git"
+            fetch_url = clone_url
         elif scheme in ("https", "ssh"):
             if parsed.password is not None or (scheme == "https" and parsed.username is not None):
                 raise FlurryError("Credentials in source URLs are forbidden")
@@ -186,13 +203,15 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
                 project = project.lower()
             authority = _user(parsed.username) + host
             clone_url = urlunsplit((scheme, authority, "/" + quote(project, safe="/") + ".git", "", ""))
+            # The fetch endpoint need not accept the normalized clone URL (e.g. a .git suffix).
+            fetch_url = urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
         elif scheme == "file":
             if parsed.netloc not in ("", "localhost"):
                 raise FlurryError("File Git source must be local")
             local = Path(_text(unquote(parsed.path), "file Git path"))
             if not local.is_absolute():
                 local = base / local
-            clone_url = local.resolve().as_uri()
+            clone_url = fetch_url = local.resolve().as_uri()
             host, project = None, None
         elif not parsed.scheme:
             if raw.startswith(("/", "./", "../")):
@@ -204,5 +223,5 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
             raise FlurryError("host is only valid for GitHub/GitLab source declarations")
         identity = f"{host}/{project}" if host is not None else clone_url
         parameters = {key: item for key, item in (("ref", ref), ("rev", rev), ("dir", directory or None)) if item is not None}
-        url = "git+" + clone_url + ("?" + urlencode(parameters) if parameters else "")
+        url = "git+" + fetch_url + ("?" + urlencode(parameters, quote_via=quote) if parameters else "")
     return Source(identity, url, clone_url, host, project, ref, rev, directory, flake)

@@ -26,10 +26,30 @@ class FrozenBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = {"type": "github", "owner": "example", "repo": "frozen", "rev": "a" * 40}
-            (root / "flake.lock").write_text(json.dumps({"nodes": {"one": {"locked": source}, "two": {"locked": source}}}))
+            lock = root / "flake.lock"
+            nodes = {"root": {"inputs": {"one": "one", "two": "two", "alias": ["two"]}},
+                     "one": {"locked": source}, "two": {"locked": source}}
+            lock.write_text(json.dumps({"root": "root", "nodes": nodes}))
             before = frozen_lock(root, {"github.com/example/frozen"})
-            (root / "flake.lock").write_text(json.dumps({"nodes": {"one": {"locked": source}}}))
-            self.assertEqual(before, frozen_lock(root, {"github.com/example/frozen"}))
+            nodes["root"]["inputs"]["two"] = "one"
+            del nodes["two"]
+            lock.write_text(json.dumps({"root": "root", "nodes": nodes}))
+            self.assertTrue(before.matches(frozen_lock(root, {"github.com/example/frozen"})))
+
+    def test_existing_frozen_pin_may_gain_or_lose_an_alias(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = root / "flake.lock"
+            source = {"type": "github", "owner": "example", "repo": "frozen", "rev": "a" * 40}
+            identities = {"github.com/example/frozen"}
+            nodes = {"root": {"inputs": {"frozen": "pin"}}, "pin": {"locked": source}}
+            lock.write_text(json.dumps({"root": "root", "nodes": nodes, "version": 7}))
+            before = frozen_lock(root, identities)
+            nodes["root"]["inputs"]["alias"] = ["frozen"]
+            lock.write_text(json.dumps({"root": "root", "nodes": nodes, "version": 7}))
+            after = frozen_lock(root, identities)
+            self.assertTrue(before.matches(after))
+            self.assertTrue(after.matches(before))
 
 
 class SyncFixture:
@@ -61,7 +81,7 @@ class SyncFixture:
     def git(self, path, *args):
         return self.runner.git_text(path, *args)
 
-    def add_repo(self, name, dependencies, *, flake=True):
+    def add_repo(self, name, dependencies, *, flake=True, workspace=True):
         origin = self.origins / (name + ".git")
         seed = self.seeds / name
         self.runner.run(["git", "init", "--bare", "--initial-branch=main", str(origin)], None)
@@ -78,8 +98,9 @@ class SyncFixture:
         self.git(seed, "commit", "-m", "initial")
         self.git(seed, "remote", "add", "origin", origin.as_uri())
         self.git(seed, "push", "-u", "origin", "main")
-        repo = self.root / name
-        self.runner.run(["git", "clone", "--no-recurse-submodules", str(origin), str(repo)], None)
+        repo = self.root / name if workspace else seed
+        if workspace:
+            self.runner.run(["git", "clone", "--no-recurse-submodules", str(origin), str(repo)], None)
         self.repos[name] = (repo, origin, seed)
         return repo
 
@@ -626,6 +647,278 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual(self.git(self.repo, "stash", "list"), "")
         self.assertEqual((self.repo / "edit.txt").read_text(), "retained\n")
         self.assertEqual(self.remote_head("a"), upstream)
+
+
+@unittest.skipUnless(shutil.which("nix") and os.environ.get("FLURRY_REAL_NIX") != "0", "real-Nix leg explicitly disabled or Nix unavailable")
+class InputUpdateTests(SyncFixture, unittest.TestCase):
+    """Effectual Good-Communication: local Git remotes and real Nix locks."""
+
+    def advance(self, name, content):
+        seed = self.repos[name][2]
+        (seed / "edit.txt").write_text(content + "\n")
+        self.git(seed, "commit", "-am", content)
+        self.git(seed, "push", "origin", "main")
+        return self.remote_head(name)
+
+    def lock_nodes(self, path):
+        lock = json.loads((path / "flake.lock").read_text())
+        nodes = lock["nodes"]
+        return {key: nodes[ref] for key, ref in nodes[lock["root"]]["inputs"].items() if isinstance(ref, str)}
+
+    def test_plan_and_dry_run_list_update_targets_without_fetching(self):
+        self.add_repo("upstream", {}, workspace=False)
+        self.add_repo("a", {"nixpkgs": "upstream"})
+        self.add_repo("b", {"nixpkgs": "upstream"})
+        self.add_repo("no-input", {})
+        self.add_repo("skip", {"nixpkgs": "upstream"})
+        snapshots = {name: self.remote_head(name) for name in self.repos}
+        for command in (["plan"], ["sync", "--dry-run"]):
+            with self.subTest(command=command):
+                output, errors = io.StringIO(), io.StringIO()
+                with patch.dict(os.environ, self.env), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    result = main([*command, "--root", str(self.root), "--json", "--verbose", "--exclude", "skip",
+                                   "--update-input", "nixpkgs", "--update-input", "nixpkgs"])
+                self.assertEqual(result, 0, errors.getvalue())
+                plan = json.loads(output.getvalue())
+                self.assertTrue(plan["provisional"])
+                self.assertEqual([entry["input"] for entry in plan["input_updates"]], ["nixpkgs"])
+                self.assertEqual(plan["input_updates"][0]["repositories"], ["a", "b"])
+                self.assertNotRegex(errors.getvalue(), r" (?:--refresh|prefetch|ls-remote|fetch|push)( |\n)")
+        self.assertFalse((self.root / ".flurry").exists())
+        self.assertEqual(snapshots, {name: self.remote_head(name) for name in self.repos})
+
+    def test_pins_survive_branch_movement_and_resume_without_changing_follows(self):
+        self.add_repo("pkgs", {}, workspace=False)
+        self.add_repo("hm", {"nixpkgs": "pkgs"}, workspace=False)
+        self.add_repo("other", {}, workspace=False)
+        deps = {"nixpkgs": "pkgs", "home-manager": "hm", "other": "other"}
+        a = self.add_repo("a", deps)
+        b = self.add_repo("b", deps)
+        declaration = a / "flake.nix"
+        declaration.write_text(declaration.read_text().replace("  outputs", '  inputs.home-manager.inputs.nixpkgs.follows = "nixpkgs";\n  outputs'))
+        self.git(a, "add", "flake.nix")
+        self.nix.update(a, tuple(deps))
+        self.git(a, "commit", "-am", "follow the root nixpkgs")
+        original = self.lock_nodes(a)
+        self.git(b, "rm", "flake.lock")
+        self.git(b, "commit", "-m", "defer the initial lock")
+        declarations = {repo: (repo / "flake.nix").read_bytes() for repo in (a, b)}
+        expected = {"nixpkgs": self.advance("pkgs", "selected pkgs"), "home-manager": self.advance("hm", "selected hm")}
+        self.advance("other", "unrequested")
+        hook = self.repos["b"][1] / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        old_b = self.remote_head("b")
+        moved = []
+
+        def move_upstream(message):
+            self.events.append(message)
+            if message.startswith("Updating b:") and not moved:
+                moved.append(self.advance("pkgs", "newer than selected pkgs"))
+
+        self.sync.report = move_upstream
+        options = SyncOptions("preserve", None, None, "eval", (), tuple(expected))
+        with self.assertRaisesRegex(FlurryError, r"(?s)pre-receive hook declined.*Published: a"):
+            self.run_sync(options)
+        self.assertNotEqual(moved, [])
+        self.assertNotEqual(moved[0], expected["nixpkgs"])
+        self.assertEqual(self.remote_head("b"), old_b)
+        self.assertEqual(self.remote_head("a"), self.git(a, "rev-parse", "HEAD"))
+        for repo in (a, b):
+            self.assertEqual({name: self.nix.locked_inputs(repo)[name].rev for name in expected}, expected)
+        failed = json.loads(next(self.root.glob(".flurry/runs/*/run.json")).read_text())
+        self.assertEqual(failed["options"]["update_inputs"], list(expected))
+        self.assertEqual({name: pin["revision"] for name, pin in failed["input_pins"].items()}, expected)
+
+        hook.write_text("#!/bin/sh\nexit 0\n")
+        a_head = self.remote_head("a")
+        resumed = self.sync.resume(load_config(self.root, ()), failed["id"])
+        self.assertEqual(resumed.document["status"], "complete")
+        self.assertEqual(self.remote_head("a"), a_head)
+        for repo in (a, b):
+            self.assertEqual(self.remote_head(repo.name), self.git(repo, "rev-parse", "HEAD"))
+            self.assertEqual(self.git(repo, "status", "--porcelain"), "")
+            self.assertEqual((repo / "flake.nix").read_bytes(), declarations[repo])
+            self.assertEqual({name: self.nix.locked_inputs(repo)[name].rev for name in expected}, expected)
+        actual = self.lock_nodes(a)
+        self.assertEqual(actual["home-manager"]["inputs"]["nixpkgs"], ["nixpkgs"])
+        self.assertEqual(actual["other"], original["other"])
+        for name in expected:
+            self.assertEqual(actual[name]["original"], original[name]["original"])
+
+    def test_requested_pins_coexist_with_ordinary_provider_propagation(self):
+        upstream = self.add_repo("upstream", {})
+        self.add_repo("external", {}, workspace=False)
+        a = self.add_repo("a", {"shared": "upstream", "public": "external"})
+        b = self.add_repo("b", {"shared": "upstream", "local": "upstream", "public": "external"})
+        self.git(upstream, "commit", "--allow-empty", "-m", "ahead of origin")
+        expected = self.git(upstream, "rev-parse", "HEAD")
+        self.assertNotEqual(expected, self.remote_head("upstream"))
+        external = self.advance("external", "new external revision")
+        journal = self.run_sync(SyncOptions("preserve", None, None, "eval", (), ("shared", "public")))
+        self.assertEqual(list(journal.document["input_pins"]), ["public"])
+        self.assertEqual(self.remote_head("upstream"), expected)
+        for repo, pins in ((a, {"shared": expected, "public": external}),
+                           (b, {"shared": expected, "local": expected, "public": external})):
+            self.assertEqual({name: source.rev for name, source in self.nix.locked_inputs(repo).items()}, pins)
+
+    def test_update_does_not_refresh_an_unrequested_hash_pinned_workspace_input(self):
+        base = self.add_repo("base", {})
+        self.add_repo("external", {}, workspace=False)
+        app = self.add_repo("app", {"base": "base", "shared": "external"})
+        locked = self.lock_nodes(app)["base"]["locked"]
+        declaration = app / "flake.nix"
+        declaration.write_text(f'''{{
+          inputs.base = {{ type = "git"; url = "{locked['url']}"; ref = "main"; narHash = "{locked['narHash']}"; }};
+          inputs.shared.url = "git+{self.repos['external'][1].as_uri()}?ref=main";
+          outputs = _: {{}};
+        }}''')
+        self.git(app, "add", "flake.nix")
+        self.nix.update(app, ("base",))
+        self.git(app, "commit", "-am", "pin base by hash")
+        before = self.lock_nodes(app)["base"]
+        self.git(base, "checkout", "-b", "topic")
+        self.git(base, "commit", "--allow-empty", "-m", "topic work")
+        topic = self.git(base, "rev-parse", "HEAD")
+        (self.root / "flurry.toml").write_text('[repositories.base]\nrebase_onto = "origin/main"\n')
+        expected = self.advance("external", "new shared revision")
+        self.run_sync(SyncOptions("preserve", None, None, "eval", (), ("shared",)))
+        self.assertEqual(self.git(self.repos["base"][1], "rev-parse", "refs/heads/topic"), topic)
+        self.assertEqual(self.nix.locked_inputs(app)["shared"].rev, expected)
+        self.assertEqual(self.lock_nodes(app)["base"], before)
+
+    def test_excluded_transitive_pin_cannot_switch_to_an_already_present_revision(self):
+        self.add_repo("frozen", {})
+        first = self.remote_head("frozen")
+        external = self.add_repo("external", {"frozen": "frozen"}, workspace=False)
+        second = self.advance("frozen", "second revision of excluded provider")
+        app = self.add_repo("app", {"selected": "external"})
+        uri = "git+" + self.repos["frozen"][1].as_uri() + "?ref=main&rev="
+        declaration = app / "flake.nix"
+        declaration.write_text(f'''{{
+          inputs.selected.url = "git+{self.repos['external'][1].as_uri()}?ref=main";
+          inputs.first.url = "{uri}{first}";
+          inputs.second.url = "{uri}{second}";
+          outputs = _: {{}};
+        }}''')
+        self.git(app, "add", "flake.nix")
+        self.nix.update(app, ("first", "second"))
+        self.git(app, "commit", "-am", "retain both excluded revisions under different inputs")
+        self.git(app, "push", "origin", "main")
+        original = self.remote_head("app")
+        original_lock = (app / "flake.lock").read_bytes()
+        self.nix.update(external, ("frozen",))
+        self.git(external, "commit", "-am", "switch the transitive pin")
+        self.git(external, "push", "origin", "main")
+        self.assertEqual(self.nix.locked_inputs(external)["frozen"].rev, second)
+        with self.assertRaisesRegex(FlurryError, "excluded provider boundary"):
+            self.run_sync(SyncOptions("preserve", None, None, "eval", ("frozen",), ("selected",)))
+        self.assertEqual(self.remote_head("app"), original)
+        self.assertEqual((app / "flake.lock").read_bytes(), original_lock)
+
+    def test_rebased_input_cannot_treat_a_workspace_checkout_as_external(self):
+        self.add_repo("external", {}, workspace=False)
+        self.add_repo("payload", {}, flake=False)
+        app = self.add_repo("app", {"shared": "external"})
+        consumer = self.repos["app"][2]
+        (consumer / "flake.nix").write_text(f'''{{
+          inputs.shared = {{ url = "git+{self.repos['payload'][1].as_uri()}?ref=main"; flake = false; }};
+          outputs = _: {{}};
+        }}''')
+        self.git(consumer, "add", "flake.nix")
+        self.nix.update(consumer, ("shared",))
+        self.git(consumer, "commit", "-am", "incoming switch to the workspace provider")
+        self.git(consumer, "push", "origin", "main")
+        remote = self.remote_head("app")
+        local = self.git(app, "rev-parse", "HEAD")
+        self.advance("payload", "new payload revision")
+        for excludes, diagnostic in ((('payload',), 'excluded provider payload'), ((), 'Workspace inventory changed')):
+            with self.subTest(excludes=excludes):
+                options = SyncOptions("preserve", None, None, "eval", excludes, ("shared",))
+                with self.assertRaisesRegex(FlurryError, diagnostic):
+                    self.run_sync(options)
+                self.assertEqual(self.remote_head("app"), remote)
+                self.assertEqual(self.git(app, "rev-parse", "HEAD"), local)
+
+    def test_transitive_only_excluded_nonflake_checkout_is_a_boundary(self):
+        self.add_repo("payload", {}, flake=False)
+        upstream = self.add_repo("upstream", {}, workspace=False)
+        (upstream / "flake.nix").write_text(f'''{{
+          inputs.payload = {{ url = "git+{self.repos['payload'][1].as_uri()}?ref=main"; flake = false; }};
+          outputs = _: {{}};
+        }}''')
+        self.git(upstream, "add", "flake.nix")
+        self.nix.update(upstream, ("payload",))
+        self.git(upstream, "commit", "-am", "depend on first payload")
+        self.git(upstream, "push", "origin", "main")
+        self.add_repo("app", {"shared": "upstream"})
+        old_app = self.remote_head("app")
+        expected = self.advance("payload", "new payload")
+        self.nix.update(upstream, ("payload",))
+        self.git(upstream, "commit", "-am", "advance transitive payload")
+        self.git(upstream, "push", "origin", "main")
+        self.assertEqual(self.nix.locked_inputs(upstream)["payload"].rev, expected)
+        with self.assertRaisesRegex(FlurryError, "excluded provider boundary"):
+            self.run_sync(SyncOptions("preserve", None, None, "eval", ("payload",), ("shared",)))
+        self.assertEqual(self.remote_head("app"), old_app)
+
+    def test_explicit_input_resolution_ignores_user_registry_redirects(self):
+        self.add_repo("upstream", {}, workspace=False)
+        app = self.add_repo("app", {"shared": "upstream"})
+        older = self.remote_head("upstream")
+        expected = self.advance("upstream", "actual branch tip")
+        registry = self.directory / "config" / "nix" / "registry.json"
+        registry.parent.mkdir(parents=True)
+        selector = {"type": "git", "url": self.repos["upstream"][1].as_uri(), "ref": "main"}
+        registry.write_text(json.dumps({"version": 2, "flakes": [{"exact": True, "from": selector,
+                                                                 "to": selector | {"rev": older}}]}))
+        self.runner.environment["XDG_CONFIG_HOME"] = str(registry.parent.parent)
+        self.runner.environment["NIX_CONFIG"] = "flake-registry =\n"
+        self.assertIn(older, self.runner.text(["nix", "--extra-experimental-features", "nix-command flakes",
+                                              "registry", "list"], app))
+        self.run_sync(SyncOptions("preserve", None, None, "eval", (), ("shared",)))
+        self.assertEqual(self.nix.locked_inputs(app)["shared"].rev, expected)
+
+    def test_conflict_introduced_by_rebase_fails_before_publication(self):
+        self.add_repo("upstream", {}, workspace=False)
+        a = self.add_repo("a", {"shared": "upstream"})
+        b = self.add_repo("b", {"shared": "upstream"})
+        self.git(a, "commit", "--allow-empty", "-m", "do not publish until validated")
+        b_seed = self.repos["b"][2]
+        declaration = b_seed / "flake.nix"
+        declaration.write_text(declaration.read_text().replace("ref=main", "ref=stable"))
+        self.git(b_seed, "commit", "-am", "conflicting ref in the incoming baseline")
+        self.git(b_seed, "push", "origin", "main")
+        before = {name: self.remote_head(name) for name in ("a", "b")}
+        local_b = self.git(b, "rev-parse", "HEAD")
+        options = SyncOptions("preserve", None, None, "eval", (), ("shared",))
+        plan = plan_sync(load_config(self.root, ()), self.runner, self.nix, options)
+        self.assertEqual(list(plan.input_updates[0].consumers), ["a", "b"])
+        with self.assertRaisesRegex(FlurryError, "conflicting sources, refs or providers.*\nPublished: none"):
+            self.run_sync(options)
+        self.assertEqual({name: self.remote_head(name) for name in before}, before)
+        self.assertEqual(self.git(b, "rev-parse", "HEAD"), local_b)
+
+    def test_missing_fixed_non_git_and_excluded_inputs_are_refused_offline(self):
+        self.add_repo("upstream", {})
+        repo = self.add_repo("app", {"shared": "upstream"})
+        uri = self.repos["upstream"][1].as_uri()
+        original = self.remote_head("app")
+        (repo / "flake.nix").write_text(f'''{{
+          inputs.shared.url = "git+{uri}?ref=main";
+          inputs.fixed.url = "git+{uri}?rev={self.remote_head('upstream')}";
+          inputs.non-git.url = "https://example.invalid/dependency.tar.gz";
+          inputs.alias.follows = "shared";
+          outputs = {{ self, ... }}: {{}};
+        }}''')
+        self.git(repo, "commit", "-am", "declared boundaries")
+        config = load_config(self.root, ("upstream",))
+        for name, diagnostic in (("typo", "no selected flake"), ("alias", "follows aliases"), ("shared/child", "top-level"),
+                                 ("fixed", "mutable Git"), ("non-git", "mutable Git"), ("shared", "excluded provider")):
+            with self.subTest(name=name), self.assertRaisesRegex(FlurryError, diagnostic):
+                plan_sync(config, self.runner, self.nix, SyncOptions("preserve", None, None, "eval", config.excludes, (name,)))
+        self.assertFalse((self.root / ".flurry").exists())
+        self.assertEqual(self.remote_head("app"), original)
 
 
 @unittest.skipUnless(shutil.which("nix") and os.environ.get("FLURRY_REAL_NIX") != "0", "real-Nix leg explicitly disabled or Nix unavailable")

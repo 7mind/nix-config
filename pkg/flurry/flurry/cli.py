@@ -36,6 +36,8 @@ def _sync_options(parser: argparse.ArgumentParser) -> None:
     policy.add_argument("--commit", choices=("staged", "all"), metavar="{staged,all}", help="Commit this explicit scope of existing edits before synchronization")
     parser.add_argument("--message", metavar="MESSAGE", help="Required message for --commit")
     parser.add_argument("--check", choices=("eval", "full", "none"), default="eval", help="Validation before publication (default: eval)")
+    parser.add_argument("--update-input", action="append", default=[], metavar="NAME",
+                        help="Pin a top-level Git input to one revision across selected flakes; repeatable")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -70,7 +72,7 @@ def _options(args: argparse.Namespace, excludes: tuple[str, ...]) -> SyncOptions
     mode = "commit" if args.commit is not None else "preserve" if args.preserve else "reject"
     if args.message is not None and args.commit is None:
         raise FlurryError("--message requires --commit {staged,all}")
-    return SyncOptions(mode, args.commit, args.message, args.check, excludes)
+    return SyncOptions(mode, args.commit, args.message, args.check, excludes, tuple(args.update_input))
 
 
 def execute(args: argparse.Namespace, console: Console) -> int:
@@ -115,13 +117,13 @@ def execute(args: argparse.Namespace, console: Console) -> int:
         graph = build_graph(discover(config, runner), nix)
         rows = [{"provider": edge.provider.name, "consumer": edge.consumer.name,
                  "input": edge.input.name, "excluded": edge.provider.excluded,
-                 "fixed": edge.input.source.rev is not None} for edge in graph.edges]
+                 "fixed": edge.input.fixed} for edge in graph.edges]
         order = [repo.name for repo in graph.order]
         if args.json:
             console.document({"order": order, "edges": rows})
         else:
             for row in rows:
-                boundary = " [excluded]" if row["excluded"] else " [fixed revision]" if row["fixed"] else ""
+                boundary = " [excluded]" if row["excluded"] else " [fixed pin]" if row["fixed"] else ""
                 provider = console.style(row['provider'], Tone.NAME)
                 consumer = console.style(row['consumer'], Tone.NAME)
                 console.line(f"{provider} -> {consumer} ({row['input']}){console.style(boundary, Tone.WARNING)}", Tone.PLAIN)
@@ -143,6 +145,9 @@ def execute(args: argparse.Namespace, console: Console) -> int:
                     changes = runner.git_text(target.repository.path, "status", "--porcelain=v1", "--untracked-files=all")
                     if changes:
                         console.line(changes, Tone.WARNING)
+                for update in plan.input_updates:
+                    resolution = f"published {update.provider}" if update.provider is not None else f"resolve {update.source.url} once"
+                    console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
                 console.line(f"Existing edits: {options.dirty_mode}; generated locks: commit and publish; checks: {options.check_mode}", Tone.INFO)
             return 0
         if args.check == "none":

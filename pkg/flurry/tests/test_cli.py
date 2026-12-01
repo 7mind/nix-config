@@ -22,6 +22,12 @@ class CliTests(unittest.TestCase):
         self.assertTrue(args.preserve)
         self.assertIsNone(args.commit)
 
+    def test_update_input_is_repeatable_on_sync_and_plan(self):
+        for command in ("sync", "plan"):
+            with self.subTest(command=command):
+                args = parser().parse_args([command, "--update-input", "nixpkgs", "--update-input", "home-manager"])
+                self.assertEqual(args.update_input, ["nixpkgs", "home-manager"])
+
     def test_help_needs_no_git_nix_or_authentication(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = subprocess.run([sys.executable, "-m", "flurry", "--help"],
