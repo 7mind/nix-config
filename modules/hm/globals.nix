@@ -240,16 +240,5 @@
       description = "Host llama-swap model settings, keyed by model id.";
     };
 
-    ollama.enable = lib.mkOption {
-      type = lib.types.bool;
-      default = false;
-      description = "Host ollama service is enabled.";
-    };
-
-    ollama.modelsDir = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Host ollama models directory.";
-    };
   };
 }

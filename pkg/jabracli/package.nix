@@ -2,10 +2,10 @@
 
 let
   pname = "jabracli";
-  version = "1.6.48.0";
+  version = "1.7.83.0";
   src = fetchurl {
     url = "https://file.cloud.jabra.com/cli-tool/JabraCLI_${version}.AppImage";
-    hash = "sha256-tKgUzYDVJXgpLwm8IO8xqEr2OxKDIzRJrRzAYwFYszA=";
+    hash = "sha256-A5FRtRjD4d6RNYb0Coogfa+9E2vQ/Aawz3zGZt5pzjU=";
   };
   appimageContents = appimageTools.extract { inherit pname version src; };
 in

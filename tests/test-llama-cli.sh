@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Matrix test: llama-cli / llama-bench from pkg.llama-cpp-sycl
+# Matrix test: llama-cli / llama-bench from pkgs.llama-cpp-sycl
 # (already on PATH after `nixos-rebuild switch`) against HuggingFace
 # GGUFs on Level Zero (Intel Arc Pro B70 / Battlemage).
 #
@@ -44,8 +44,7 @@ declare -a MODELS=(
   # bartowski's quant is public.
   "glm4_9b_q4|bartowski/glm-4-9b-chat-GGUF|glm-4-9b-chat-Q4_K_M.gguf"
   # gpt-oss arch — OpenAI 20B MoE, MXFP4 weights + bf16 norms.
-  # Exercises the bf16 IMF-bypass postPatch in pkg/llama-cpp-sycl
-  # AND the mxfp4 dequant memcpy fix.
+  # Exercises BF16 and MXFP4 kernels on the SYCL backend.
   "gpt-oss_20b_mxfp4|ggml-org/gpt-oss-20b-GGUF|gpt-oss-20b-mxfp4.gguf"
   "llama3.1_8b_q4|bartowski/Meta-Llama-3.1-8B-Instruct-GGUF|Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
   "ministral_8b_q4|bartowski/Ministral-8B-Instruct-2410-GGUF|Ministral-8B-Instruct-2410-Q4_K_M.gguf"

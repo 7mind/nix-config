@@ -68,13 +68,24 @@ distro kernel that backported one keeps using it.
  	if (atomic_read(&mt76_wcid_primary(wcid)->non_aql_packets) >=
 --- a/mt7925/nan.c
 +++ b/mt7925/nan.c
-@@ -541,7 +541,9 @@
- 	dev_dbg(dev->mt76.dev, "nan: own_nmi=%pM master_nmi=%pM\n",
+@@ -600,7 +600,9 @@
  		de_evt->own_nmi, de_evt->master_nmi);
  
+ 	/* joined an existing cluster, not a self-anchored new one */
 +#ifndef MT76_NO_NAN_CLUSTER_JOINED
- 	ieee80211_nan_cluster_joined(dev->nan_vif, cluster_id, true, GFP_KERNEL);
+ 	ieee80211_nan_cluster_joined(dev->nan_vif, cluster_id, false, GFP_KERNEL);
 +#endif
  }
  
- void mt7925_nan_mcu_event(struct mt792x_dev *dev, struct sk_buff *skb)
+ /* Runs the deferred NAN MCU events in process context; takes wiphy_lock
+@@ -629,8 +631,10 @@
+ 	if (!vif || !ieee80211_vif_nan_started(vif))
+ 		goto out;
+ 
++#ifndef MT76_NO_NAN_CLUSTER_JOINED
+ 	if (test_bit(MT7925_NAN_DEFERRED_STARTED_CLUSTER, &pending))
+ 		ieee80211_nan_cluster_joined(vif, cluster_id, true, GFP_KERNEL);
++#endif
+ 
+ 	if (test_bit(MT7925_NAN_DEFERRED_SCHED_UPDATE_DONE, &pending))
+ 		ieee80211_nan_sched_update_done(vif);

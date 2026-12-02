@@ -24,7 +24,7 @@ let
     echo '${runtimes.cpu.version}' > "$out/version"
   '';
   upstream = callPackage (src + "/nix/package.nix") {
-    version = "1.58.0";
+    version = "1.58.2";
     inherit extraBackends;
     backends.qwen3-asr = {
       description = "Qwen3-ASR CPU/Vulkan transcription";

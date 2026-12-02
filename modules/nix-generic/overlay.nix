@@ -78,11 +78,6 @@
       pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
         (python-final: python-prev: {
           mcp = python-prev.mcp.overridePythonAttrs (old: {
-            version = "2.3.0";
-            src = old.src.override {
-              tag = "v2.3.0";
-              hash = "sha256-CnXi78zYxm0/R4fON/DzRYMSDYM/XM/9SE3s+Cf1BR0=";
-            };
             nativeCheckInputs = old.nativeCheckInputs ++ [
               (python-prev.blockbuster.overridePythonAttrs (blockbusterOld: {
                 version = "1.5.29";

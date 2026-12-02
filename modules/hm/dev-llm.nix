@@ -13,10 +13,6 @@ let
   };
   gpuEnabled = gpu.nvidia || gpu.amd || gpu.intel;
 
-  ollamaModelsDir =
-    if host.ollama.enable
-    then host.ollama.modelsDir
-    else null;
 in
 {
   imports = [ inputs.ponygirls.homeManagerModules.dev-llm ];
@@ -99,8 +95,7 @@ in
       ]);
 
     smind.hm.dev.llm.yolo.extraReadOnlyPaths =
-      lib.optionals gpuEnabled [ "/run/opengl-driver" "/sys" ]
-      ++ lib.optional (ollamaModelsDir != null) ollamaModelsDir;
+      lib.optionals gpuEnabled [ "/run/opengl-driver" "/sys" ];
 
     # GPU availability notes (replace cq's deleted built-in note); appended
     # after the module's YOLO/SSH/GitHub notes. target "*" → Claude and Pi.
@@ -133,12 +128,6 @@ in
         tags = [ "gpu" "intel" ];
         when = gpu.intel;
       }
-    ]
-    ++ lib.optional (ollamaModelsDir != null) {
-      prompt = "The host's Ollama model store is bound read-only at ${ollamaModelsDir} inside the sandbox — already-pulled models are reusable from there (e.g. set OLLAMA_MODELS to that path) instead of re-downloading.";
-      target = "*";
-      tags = [ "ollama" ];
-      when = true;
-    };
+    ];
   };
 }

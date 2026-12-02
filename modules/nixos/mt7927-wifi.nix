@@ -1,8 +1,8 @@
 # MediaTek MT7927 (Filogic 380, PCI 14c3:7927, internally MT6639) WiFi 7 +
 # Bluetooth. Mainline 7.2 has the MT7927 WiFi series; we still vendor
-# jetm v2.17-2 so 7.0/7.1 hosts get that source plus the remaining AP-mode
-# patches and compatibility shims. Drop this module once the host kernel
-# is 7.2+ *and* the four AP-mode additions have landed (or are unneeded).
+# the jetm-based AP-mode and older-kernel compatibility patches.
+# Drop this module when the host kernel provides the patches
+# still needed by the deployment.
 { config, lib, pkgs, ... }:
 
 let
@@ -30,7 +30,7 @@ in
       {
         assertion = lib.elem kernelMM [ "7.0" "7.1" "7.2" "7.3" ];
         message =
-          "smind.hw.mt7927: the vendored mt76 patch set (jetm v2.17-2, linux 7.3 source) "
+          "smind.hw.mt7927: the vendored mt76 patch set (Linux 7.3.6 Wi-Fi source) "
           + "supports linux 7.0–7.3, but the kernel is ${kernel.version}. "
           + "Re-validate the patches (pkg/mt7927) against the new kernel, or drop "
           + "this module if the remaining AP-mode patches have reached mainline.";

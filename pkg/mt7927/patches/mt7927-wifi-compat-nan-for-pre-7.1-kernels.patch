@@ -281,7 +281,7 @@ so none of them is reached. Behaviour on a 7.1 or newer host is unchanged.
  
 --- a/mt7925/nan.c
 +++ b/mt7925/nan.c
-@@ -17,6 +17,60 @@
+@@ -17,6 +17,64 @@
  #include "nan.h"
  #include "regd.h"
  
@@ -308,6 +308,10 @@ so none of them is reached. Behaviour on a 7.1 or newer host is unchanged.
 +}
 +
 +void mt7925_nan_mcu_event(struct mt792x_dev *dev, struct sk_buff *skb)
++{
++}
++
++void mt7925_nan_deferred_work(struct work_struct *work)
 +{
 +}
 +
@@ -342,7 +346,7 @@ so none of them is reached. Behaviour on a 7.1 or newer host is unchanged.
  static void mt7925_nan_set_5g_channel(struct mt792x_dev *dev,
  				      struct mt7925_nan_enable_req_tlv *req,
  				      struct cfg80211_nan_conf *conf)
-@@ -1096,3 +1150,4 @@
+@@ -1096,3 +1154,4 @@
  
  	return ret ?: -ENOMEM;
  }

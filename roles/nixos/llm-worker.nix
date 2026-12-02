@@ -71,7 +71,6 @@ in
         extraGroups = [
           "wheel"
           "podman"
-          "ollama"
           "render"
           "video"
           "dialout"

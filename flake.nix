@@ -3,7 +3,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     hyprwhspr = {
-      url = "github:goodroot/hyprwhspr/v1.58.0";
+      url = "github:goodroot/hyprwhspr/v1.58.2";
       flake = false;
     };
 
@@ -65,11 +65,6 @@
 
     mqtt-spc = {
       url = "github:pshirshov/mqtt-spc";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    ecoflow-mqtt = {
-      url = "github:pshirshov/ecoflow-mqtt";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

@@ -132,65 +132,12 @@ rec {
                 inputs.rust-overlay.overlays.default
                 (final: prev:
                   let
-                    upgradeOllama = package: package.overrideAttrs (finalAttrs: old: {
-                      version = "0.40.18";
-                      src = prev.fetchFromGitHub {
-                        owner = "ollama";
-                        repo = "ollama";
-                        tag = "v${finalAttrs.version}";
-                        hash = "sha256-MO0AsCSNmrjf63NrdYzBDBL/xEftrHAacsf4gSXZf8g=";
-                      };
-                      vendorHash = "sha256-1mzJrZUHH2ouP6I+LVojHbft7No5AumqKZVq0I/Ubsg=";
-                      # Supply nvml.h without replacing the child CUDA preset flags.
-                      # NVML itself is still loaded from the driver at runtime.
-                      env = old.env // prev.lib.optionalAttrs (old.env ? CUDA_PATH) {
-                        NVCC_PREPEND_FLAGS = prev.lib.concatStringsSep " " ([
-                          "-I${prev.cudaPackages.cuda_nvml_dev.include}/include"
-                        ] ++ prev.lib.optional (old.env ? NVCC_PREPEND_FLAGS) old.env.NVCC_PREPEND_FLAGS);
-                      };
-                      passthru = old.passthru // {
-                        llamaCppVersion = "b12651";
-                        llamaCppSrc = prev.fetchFromGitHub {
-                          owner = "ggml-org";
-                          repo = "llama.cpp";
-                          tag = finalAttrs.passthru.llamaCppVersion;
-                          hash = "sha256-GNdA6CFxrkFNSocjHhZT2ML53WkdvTSQBMieitPR1ts=";
-                        };
-                      };
-                    });
                     llamaCppPatches = [ ./pkg/llama-cpp/json-schema-regex-shorthand.patch ];
                     patchLlamaCpp = package: package.overrideAttrs (old: {
                       patches = (old.patches or [ ]) ++ llamaCppPatches;
                     });
                   in {
-                  intel-llvm = (prev.intel-llvm.overrideScope (_: intelPrev: {
-                    # Level Zero is required even when host-wide ROCm support is enabled.
-                    unwrapped = (intelPrev.unwrapped.override {
-                      levelZeroSupport = true;
-                    }).overrideAttrs (old: {
-                      # LLVM detects x86_64-pc-linux-gnu from GCC, but Nix's
-                      # compiler wrapper targets x86_64-unknown-linux-gnu.
-                      # Libdevice passes LLVM's detected triple explicitly,
-                      # which prevents the wrapper from adding libstdc++
-                      # include paths.
-                      cmakeFlags = old.cmakeFlags ++ [
-                        (prev.lib.cmakeFeature "LLVM_HOST_TRIPLE" prev.stdenv.hostPlatform.config)
-                        (prev.lib.cmakeFeature "LLVM_DEFAULT_TARGET_TRIPLE" prev.stdenv.hostPlatform.config)
-                      ];
-                    });
-                  }));
-                  # Keep every Ollama flavor and the planted SYCL backend on one ggml ABI.
-                  ollama = upgradeOllama prev.ollama;
-                  ollama-cpu = upgradeOllama prev.ollama-cpu;
-                  ollama-cuda = upgradeOllama prev.ollama-cuda;
-                  ollama-rocm = upgradeOllama prev.ollama-rocm;
-                  ollama-vulkan = upgradeOllama prev.ollama-vulkan;
-                  # Intel oneMKL 2026.1.0 — 2026.2 imports unavailable SYCL symbols.
-                  # Pair with intel-llvm 7.1.1. Sister-package, not
-                  # an override of `mkl`, so the rest of nixpkgs
-                  # (numpy/scipy/octave) keeps using 2023.1.
-                  mkl-sycl = final.callPackage ./pkg/mkl-sycl/default.nix { };
-
+                  # nixpkgs derives llama-cpp-sycl from this package, inheriting its patches.
                   llama-cpp = patchLlamaCpp prev.llama-cpp;
                   llama-cpp-rocm-gfx1100 = patchLlamaCpp (prev.llama-cpp.override {
                     rocmSupport = true;
@@ -205,22 +152,6 @@ rec {
                     vulkanSupport = true;
                   });
 
-                  # llama.cpp built with the SYCL backend, pinned to the same
-                  # llama.cpp tag as our Ollama override. Linux-only —
-                  # needs intel-llvm + intel-compute-runtime + level-zero, none
-                  # of which exist on Darwin.
-                  llama-cpp-sycl = final.callPackage ./pkg/llama-cpp-sycl/default.nix {
-                    mkl = final.mkl-sycl;
-                    inherit llamaCppPatches;
-                  };
-
-                  # ollama with the GGML SYCL backend wired in for the Intel
-                  # Arc Pro B70. Plants llama-cpp-sycl's libggml-sycl.so into
-                  # the Ollama backend dir. Both share the llama.cpp pin so
-                  # the planted .so is ABI-matched to Ollama's ggml-base.
-                  ollama-sycl = final.callPackage ./pkg/ollama-sycl/default.nix {
-                    ollama = final.ollama-cpu;
-                  };
                 })
               ];
             }

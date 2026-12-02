@@ -14,13 +14,13 @@
 }:
 
 let
-  baseRev = "919794500475862f6768c353255469dc661cb734";
-  buildNumber = "12597";
-  boostRevision = "r368";
+  baseRev = "81a22ceb7bf3026860664cc08d8918849c7ad65d";
+  buildNumber = "12866";
+  boostRevision = "r400";
   boostRelease = "v18-${builtins.substring 0 9 baseRev}-${boostRevision}";
   rdnaPatch = fetchurl {
     url = "https://github.com/stew675/llama-cpp-rdna-boosts/releases/download/${boostRelease}/rdna-boosts-all.patch";
-    hash = "sha256-T12wkGyF6c5DDSXbqMA/gZfh+THSYoor4EIrBg1SnYo=";
+    hash = "sha256-mDdGyVy2htaMp9KdBmpXdHQGepodSocFqs75Fq2f2v4=";
   };
 in
 stdenv.mkDerivation {
@@ -31,7 +31,7 @@ stdenv.mkDerivation {
     owner = "ggml-org";
     repo = "llama.cpp";
     rev = baseRev;
-    hash = "sha256-GysZtlFqFE7LgpZajvQhznuR9KEgkyEv5vgTx7pai04=";
+    hash = "sha256-SXhmsRWF3ZzMxWJTdcPtEhPadKSIoAlTV63J3EEuNmM=";
   };
 
   strictDeps = true;

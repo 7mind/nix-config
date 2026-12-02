@@ -61,7 +61,5 @@ in
     llama-swap.enable = (at [ "services" "llama-swap" "enable" ] false);
     llama-swap.port = (at [ "services" "llama-swap" "port" ] null);
     llama-swap.models = (at [ "services" "llama-swap" "settings" "models" ] { });
-    ollama.enable = (at [ "services" "ollama" "enable" ] false);
-    ollama.modelsDir = (at [ "services" "ollama" "modelsDir" ] null);
   };
 }

@@ -5,13 +5,13 @@ let
 in
 {
   options.smind.services.llama-server = {
-    enable = lib.mkEnableOption "llama-server (llama.cpp's OpenAI-compatible HTTP server) backed by our SYCL build for the Intel Arc Pro B70";
+    enable = lib.mkEnableOption "llama-server (llama.cpp's OpenAI-compatible HTTP server) with SYCL support";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.llama-cpp-sycl;
       defaultText = "pkgs.llama-cpp-sycl";
-      description = "Package providing bin/llama-server. Defaults to our SYCL-patched build.";
+      description = "Package providing bin/llama-server. Defaults to the SYCL variant.";
     };
 
     model = lib.mkOption {
@@ -36,10 +36,7 @@ in
     port = lib.mkOption {
       type = lib.types.port;
       default = 11435;
-      description = ''
-        TCP port for the OpenAI-compatible HTTP API. Default 11435 to
-        sit alongside ollama (11434) without colliding.
-      '';
+      description = "TCP port for the OpenAI-compatible HTTP API.";
     };
 
     nGpuLayers = lib.mkOption {

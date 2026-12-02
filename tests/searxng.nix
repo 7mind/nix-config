@@ -7,7 +7,7 @@ let
   };
   searchPkgs = pkgs.extend (import ../pkg/searxng/overlay.nix);
   package = searchPkgs.callPackage ../pkg/searxng { };
-  python = searchPkgs.python3.withPackages (ps: [ package ps.pyyaml ]);
+  python = searchPkgs.python3.withPackages (_: [ package ]);
   enabled = map (engine: engine.name) (builtins.filter (engine: !engine.disabled) settings.engines);
   disabled = map (engine: engine.name) (builtins.filter (engine: engine.disabled) settings.engines);
 in

@@ -15,6 +15,14 @@ let
   };
   python = final.python3.override {
     packageOverrides = python-final: python-prev: {
+      # SearXNG requires 6.0.4; keep the dependency private to this Python scope.
+      pyyaml = python-prev.pyyaml.overridePythonAttrs (old: rec {
+        version = "6.0.4";
+        src = old.src.override {
+          tag = version;
+          hash = "sha256-7EKChsoRuDFyTlemqBNorX6IgoY4wD5n/4QzEMatL1o=";
+        };
+      });
       curl-cffi = (python-prev.curl-cffi.override {
         curl-impersonate = curlImpersonate;
       }).overridePythonAttrs (old: rec {
@@ -52,11 +60,11 @@ let
 in
 {
   searxng = (prev.searxng.override { python3 = python; }).overrideAttrs (finalAttrs: previousAttrs: {
-    version = "0-unstable-2026-11-26";
+    version = "0-unstable-2026-12-01";
 
     src = previousAttrs.src.override {
-      rev = "b5605b8f2fa2591108ab8e3f4fc16e88f7d66fe4";
-      hash = "sha256-4hyyVh8hv/v9hNytFblFzZe+l9Bi52Di8tua5uWm5BY=";
+      rev = "21ec6283bd8708c3a8c732a6e3d2bcc232957bba";
+      hash = "sha256-LzWlbEmz9sq1PMbFj0K+xjefEJokI29qtbEsZkPsrhw=";
     };
 
     passthru = (previousAttrs.passthru or { }) // {

@@ -369,7 +369,6 @@ in
               "hm"
               "maven"
               "github"
-              "ollama"
               "hf"
             ];
             engines = {
@@ -593,20 +592,6 @@ in
                 }];
                 icon = "${pkgs.nixos-icons}/share/icons/hicolor/scalable/apps/nix-snowflake.svg";
                 definedAliases = [ "@hm" ];
-              };
-
-              ollama = {
-                name = "Ollama";
-                urls = [{
-                  template =
-                    "https://ollama.com/search";
-                  params = [{
-                    name = "q";
-                    value = "{searchTerms}";
-                  }];
-                }];
-                icon = "https://ollama.com/public/icon-32x32.png";
-                definedAliases = [ "@llm" ];
               };
 
               btdig = {
