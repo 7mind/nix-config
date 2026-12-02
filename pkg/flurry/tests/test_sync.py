@@ -362,6 +362,25 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assert_unchanged_push_refuses_drift(lambda: self.git(self.repo, "checkout", "-b", "other"))
         self.assertEqual(self.git(self.repo, "symbolic-ref", "HEAD"), "refs/heads/other")
 
+    def test_late_trial_config_change_names_the_trial_and_refuses_publication(self):
+        original = self.remote_head('a')
+        self.git(self.repo, 'commit', '--allow-empty', '-m', 'local work')
+        action = Journal.action
+
+        def change_trial_config(journal, name):
+            action(journal, name)
+            if name == 'pushing:a':
+                trial = Path(journal.document['repositories']['a']['trial'])
+                self.git(trial, 'config', '--local', 'branch.main.vscode-merge-base', 'origin/main')
+
+        with patch.object(Journal, 'action', new=change_trial_config):
+            with self.assertRaises(FlurryError) as failure:
+                self.run_sync(self.preserve)
+        trial = self.journal()['repositories']['a']['trial']
+        self.assertEqual(str(failure.exception).splitlines()[0],
+                         f'Final restore rehearsal no longer matches the prepared trial: {trial}')
+        self.assertEqual(self.remote_head('a'), original)
+
     def test_unchanged_push_refuses_late_private_trial_mutation(self):
         original = self.remote_head("a")
         self.git(self.repo, "commit", "--allow-empty", "-m", "ready to publish")

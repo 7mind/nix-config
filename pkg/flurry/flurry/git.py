@@ -622,12 +622,13 @@ class Git:
 
     def verify_trial(self, prepared: Prepared) -> None:
         if prepared.clean_trial is not None:
-            if not prepared.clean_trial.matches(prepared.trial, self.runner):
-                raise FlurryError(f'Final restore rehearsal no longer matches the original checkout: {prepared.repo}')
+            matches = prepared.clean_trial.matches(prepared.trial, self.runner)
         else:
             self._preflight(prepared.trial, (prepared.marker,))
-            if prepared.pristine is None or self._capture(prepared.trial, prepared.trial.parent) != prepared.pristine:
-                raise FlurryError(f'Final restore rehearsal no longer matches the prepared trial: {prepared.trial}')
+            matches = (prepared.pristine is not None
+                       and self._capture(prepared.trial, prepared.trial.parent) == prepared.pristine)
+        if not matches:
+            raise FlurryError(f'Final restore rehearsal no longer matches the prepared trial: {prepared.trial}')
 
     def expose_new_lock(self, prepared: Prepared) -> None:
         # Nix's Git fetcher cannot see a new, untracked flake.lock during validation.
