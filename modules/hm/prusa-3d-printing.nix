@@ -1,16 +1,22 @@
 { config, lib, pkgs, ... }:
 
 let
-  # openscad-unstable's check phase is a golden-image comparison suite rendered
-  # under mesa's llvmpipe. Since the 2026-11 toolchain bump (Mesa/LLVM 21) the
-  # rendered images no longer match the expected ones and the build fails with
-  # ~2700 render-test failures (EGL contexts work, non-render tests pass).
-  # No substitute exists on cache.nixos.org either. Skip the suite until
-  # upstream regenerates the expected images; the application is used on real
-  # GPUs where rendering is unaffected.
-  openscad-unstable = pkgs.openscad-unstable.overrideAttrs (old: {
-    doCheck = false;
+  # Backport of nixpkgs PR #595136 ("opencsg: fix runtime loading of libGL",
+  # commit 260b1b16, 2026-12-01) until the nixpkgs pin moves past it:
+  # OpenCSG's bundled glad loader dlopen()s "libGL.so.1", which only worked
+  # while Qt5 happened to pull libGL into the closure; since the Qt6 switch the
+  # GL function pointers stay NULL and every OpenSCAD preview render is blank,
+  # failing openscad-unstable's image tests en masse. Supersedes the earlier
+  # doCheck=false workaround: the tests now run and pass.
+  opencsg = pkgs.opencsg.overrideAttrs (old: {
+    postPatch = (old.postPatch or "") + ''
+      substituteInPlace src/glad/src/gl.cpp \
+        --replace-fail '"libGL.so.1",' '"${lib.getLib pkgs.libGL}/lib/libGL.so.1",'
+    '';
   });
+  openscad-unstable = pkgs.openscad-unstable.override {
+    inherit opencsg;
+  };
 in
 {
   options = {
