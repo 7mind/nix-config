@@ -36,7 +36,7 @@ let
 
   cavemanSkills = lib.mapAttrs (name: sha256: builtins.readFile (builtins.fetchurl {
     inherit name sha256;
-    url = "https://raw.githubusercontent.com/JuliusBrussee/caveman/d262ab3882952a59312ff3537cd86d894523c5ab/skills/${name}/SKILL.md";
+    url = "https://raw.githubusercontent.com/JuliusBrussee/caveman/41d4d9afb04a62a4ced3285326998b44895493b1/skills/${name}/SKILL.md";
   })) {
     caveman = "sha256-QV1DUY8rGpSYwVpEXUZXEXsSnuXoGxlFTONIQ5zGZys=";
     ultracave = "sha256-qNpbCzUBuFPhuY8q4J/o3JwO30gbHT+pUp+FVwEcHvg=";
