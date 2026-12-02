@@ -1,6 +1,6 @@
 # Out-of-tree MediaTek MT7927 (Filogic 380, internally MT6639) kernel modules.
 #
-# Based on jetm/mediatek-mt7927-dkms v2.18-2. Linux 7.3.6 mt76 includes
+# Based on jetm/mediatek-mt7927-dkms v2.18-2. Linux 7.3.7 mt76 includes
 # both join-ROC fixes; carry the AP-mode patches and compatibility shims.
 #
 # Built against the *running* kernel's headers. Compat shims cover host
@@ -21,14 +21,14 @@
 }:
 
 let
-  mt76Kver = "7.3.6";
+  mt76Kver = "7.3.7";
   # The pre-7.1 Bluetooth backport still uses jetm's 7.3.5 btusb.c layout.
   bluetoothKver = "7.3.5";
   kernelSource = version: hash: fetchurl {
     url = "https://cdn.kernel.org/pub/linux/kernel/v${lib.versions.major version}.x/linux-${version}.tar.xz";
     inherit hash;
   };
-  mt76Src = kernelSource mt76Kver "sha256-gYPUdadqD6/6ktbNUAr0IfWJ39AwCg8QYLuHXhHUVyM=";
+  mt76Src = kernelSource mt76Kver "sha256-xMu5DBL5DVnkkyC5qwtee33gwV3Vbt5bwMgboWsw5Z0=";
   bluetoothSrc = kernelSource bluetoothKver "sha256-jyk/g9VPC3ub5Whj68Xk6nnXPlMLSuVcVyvpfvOfCZA=";
 
   # jetm 2.18-2: skip out-of-tree btusb/btmtk once the host has native MT6639.

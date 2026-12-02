@@ -30,7 +30,7 @@ in
       {
         assertion = lib.elem kernelMM [ "7.0" "7.1" "7.2" "7.3" ];
         message =
-          "smind.hw.mt7927: the vendored mt76 patch set (Linux 7.3.6 Wi-Fi source) "
+          "smind.hw.mt7927: the vendored mt76 patch set (Linux 7.3.7 Wi-Fi source) "
           + "supports linux 7.0–7.3, but the kernel is ${kernel.version}. "
           + "Re-validate the patches (pkg/mt7927) against the new kernel, or drop "
           + "this module if the remaining AP-mode patches have reached mainline.";
