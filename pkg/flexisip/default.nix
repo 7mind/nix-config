@@ -38,9 +38,30 @@
   withSnmp ? false,
   withOpenId ? false,
   withExternalAuth ? false,
-}:
+}@args:
 
 let
+  # flexisip 2.6.3 calls linphone::Call::getReplaces() (C API
+  # linphone_call_get_replaces), first shipped in linphone-sdk 5.5.41 —
+  # exactly the SDK commit flexisip 2.6.3 pins as its linphone-sdk
+  # submodule (daf849c3e = tag 5.5.41). nixpkgs pins 5.5.36. Bump ONLY
+  # liblinphone inside the shared scope; every other component (bctoolbox,
+  # belle-sip, ortp, mediastreamer2, lime, belcard, bzrtp, bc-soci, …)
+  # stays on nixpkgs' 5.5.36, so downstream component customizations
+  # (e.g. bctoolbox patches) keep applying unchanged. The MWI floor
+  # (SDK >= 5.5.36) is preserved.
+  linphonePackages = args.linphonePackages.overrideScope (final: prev: {
+    liblinphone = prev.liblinphone.overrideAttrs (old: {
+      version = "5.5.41";
+      src = fetchFromGitHub {
+        owner = "BelledonneCommunications";
+        repo = "linphone-sdk";
+        tag = "5.5.41";
+        hash = "sha256-F/w44HfC/gUEa3eO8/Crfyk/RN9OEjIvHWdh+VmW6QE=";
+      };
+    });
+  });
+
   pythonEnv = python3.withPackages (ps: [
     ps.pystache
     ps.six

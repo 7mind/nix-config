@@ -2,6 +2,7 @@
   lib,
   stdenv,
   fetchurl,
+  fetchFromGitHub,
   cmake,
   ninja,
   pkg-config,
@@ -24,9 +25,25 @@
   zlib,
   boost,
   linphonePackages,
-}:
+}@args:
 
 let
+  # Same liblinphone 5.5.36 → 5.5.41 companion bump as pkg/flexisip
+  # (flexisip 2.6.3's Call::getReplaces API, SDK tag 5.5.41); keeps the
+  # flexisip-family consumers of the shared linphone scope coherent.
+  # All other components stay on nixpkgs' 5.5.36.
+  linphonePackages = args.linphonePackages.overrideScope (final: prev: {
+    liblinphone = prev.liblinphone.overrideAttrs (old: {
+      version = "5.5.41";
+      src = fetchFromGitHub {
+        owner = "BelledonneCommunications";
+        repo = "linphone-sdk";
+        tag = "5.5.41";
+        hash = "sha256-F/w44HfC/gUEa3eO8/Crfyk/RN9OEjIvHWdh+VmW6QE=";
+      };
+    });
+  });
+
   version = "1.0.2";
 
   flexisipSrc = fetchurl {
