@@ -36,6 +36,9 @@ class Actor {
     insert_child_at_index(child, index) { this.children.splice(index, 0, child); child.owner = this; }
     get_n_children() { return this.children.length; }
     set_y_align(value) { this.y_align = value; }
+    set_height(value) { this.height = value; }
+    set_width(value) { this.width = value; }
+    set_style(value) { this.style = value; }
     set_position(x, y) { Object.assign(this, {x, y}); }
     ease(properties) {
         Object.assign(this, properties);
@@ -54,7 +57,7 @@ class Actor {
 
 function actorBoundary(namespace) {
     const boundary = Object.create(namespace);
-    for (const name of ['Bin', 'BoxLayout', 'Label', 'Icon']) {
+    for (const name of ['Bin', 'BoxLayout', 'Label', 'Icon', 'Widget']) {
         const properties = new Set(namespace[name].list_properties().map(property => property.name));
         boundary[name] = class extends Actor {
             constructor(values) {
@@ -167,10 +170,64 @@ function gsconnectCallback() {
     print('PASS GSConnect installed tooltip callback: real GI enum and controlled actors; not live-symptom attribution');
 }
 
-const failures = [];
-for (const test of [quietCallback, calendarCallback, gsconnectCallback]) {
+async function gsconnectSetup() {
+    const Gio = imports.gi.Gio;
+    const extensionPath = nativeGLib.path_get_dirname(nativeGLib.path_get_dirname(ARGV[3]));
+    const uri = Gio.File.new_for_path(extensionPath).get_uri();
+    const {default: Config} = await import(uri + '/config.js');
+    const Setup = await import(uri + '/utils/setup.js');
+    for (const path of [extensionPath, nativeGLib.build_filenamev([
+        nativeGLib.get_user_data_dir(), 'gnome-shell', 'extensions', 'gsconnect@andyholmes.github.io',
+    ])]) {
+        Setup.setup(path);
+        const schema = Config.GSCHEMA.lookup(Config.APP_ID, true);
+        check(schema !== null, 'GSConnect setup must expose its installed settings schema');
+        const settings = new Gio.Settings({settings_schema: schema});
+        check(settings.get_value('devices').get_type_string() === 'as', 'GSConnect settings must be readable');
+        check(Config.GSCHEMA.lookup(Config.APP_ID + '.WindowState', true) !== null,
+            'GSConnect preferences must have their window-state schema');
+    }
+    print('PASS GSConnect installed setup: real Gio resources and schema loading from store and user symlink');
+}
+
+function waveformCallback() {
+    const chrome = [];
+    let disconnected = false;
+    const Main = {layoutManager: {
+        primaryMonitor: {x: 0, y: 0, width: 1920, height: 1080},
+        addChrome(actor, options) {
+            check(!('affectsInputRegion' in options), 'Removed Shell chrome option must not be used');
+            check(options.trackFullscreen === false, 'Waveform must remain visible over fullscreen windows');
+            chrome.push(actor);
+        },
+        removeChrome(actor) { chrome.splice(chrome.indexOf(actor), 1); },
+        connect(signal) { check(signal === 'monitors-changed', 'Unexpected monitor signal'); return 1; },
+        disconnect(id) { check(id === 1, 'Unexpected monitor subscription'); disconnected = true; },
+    }};
+    const Waveform = loadInstalled(ARGV[4], 'HyprwhsprWaveformExtension', {Extension: class {}, Main});
+    const extension = new Waveform();
     try {
-        test();
+        extension.enable();
+        const osd = chrome[0];
+        check(osd.orientation === nativeClutter.Orientation.VERTICAL, 'Waveform pill must remain vertical');
+        const row = osd.children[0];
+        const bars = row.children[1];
+        check(row.orientation === nativeClutter.Orientation.HORIZONTAL
+            && bars.orientation === nativeClutter.Orientation.HORIZONTAL, 'Waveform row and bars must remain horizontal');
+        check(bars.children.length === 27 && bars.children.every(bar => bar.height === 4),
+            'Waveform must create all 27 initially idle bars');
+        check(osd.children[1].text === '', 'Waveform must create its transcript preview');
+    } finally {
+        extension.disable();
+    }
+    check(chrome.length === 0 && disconnected, 'Waveform disable must remove its chrome and monitor subscription');
+    print('PASS Waveform installed enable/disable: pinned St properties, layout, bars, preview and chrome lifecycle with actor dummies');
+}
+
+const failures = [];
+for (const test of [quietCallback, calendarCallback, gsconnectCallback, gsconnectSetup, waveformCallback]) {
+    try {
+        await test();
     } catch (error) {
         printerr(test.name + ': ' + error.name + ': ' + error.message);
         failures.push(test.name);

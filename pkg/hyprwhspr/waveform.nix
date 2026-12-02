@@ -23,7 +23,9 @@ stdenvNoCC.mkDerivation {
   ''
   + lib.optionalString (lib.versionAtLeast shellVersion "50") ''
     substituteInPlace extension.js \
-      --replace-fail '            affectsInputRegion: false,' ""
+      --replace-fail '            affectsInputRegion: false,' "" \
+      --replace-fail 'vertical: true' 'orientation: Clutter.Orientation.VERTICAL' \
+      --replace-fail 'vertical: false' 'orientation: Clutter.Orientation.HORIZONTAL'
   '';
   installPhase = ''
     runHook preInstall

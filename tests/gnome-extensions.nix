@@ -93,7 +93,7 @@ let
     };
   }).config;
   hibernateCheck = import ./gnome-hibernate.nix { pkgs = extensionPkgs; };
-  runtimeCheck = import ./gnome-extension-runtime.nix { inherit pkgs; };
+  runtimeCheck = import ./gnome-extension-runtime.nix { inherit pkgs inputs; };
   disabledHome = (home { }).config;
   inheritedHome = (home {
     smind.hm.globals = {
