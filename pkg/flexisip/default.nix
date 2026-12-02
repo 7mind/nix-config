@@ -67,7 +67,7 @@ let
     ps.six
   ]);
 
-  # Flexisip 2.6.2's GitLab-only sofia-sip submodule, built statically into libflexisip.
+  # Flexisip 2.6.3's GitLab-only sofia-sip submodule, built statically into libflexisip.
   sofiaSrc = ./vendor/bc-sofia-sip-5c6c07e.tar.gz;
 
   # The XXE-patched libxsd pin is unchanged since 2.6.1. The GitHub
@@ -136,13 +136,13 @@ let
 in
 stdenv.mkDerivation rec {
   pname = "flexisip";
-  version = "2.6.2";
+  version = "2.6.3";
 
   src = fetchFromGitHub {
     owner = "BelledonneCommunications";
     repo = "flexisip";
-    rev = "68ba0e8a51227acbb7e88f2d2f90fb2afee5bee4";
-    hash = "sha256-6zLXHgQ6Ne+N3MdgZxgHwRbMCJdpSESD2MTmK0em+1Y=";
+    rev = "dc26ea12ef4c17ebd3f8465308b1871c0a26305b"; # 2.6.3
+    hash = "sha256-bn5mrRhhR96/kPNq1qYOSj4ZRg73kjSWa0lytNhH5bE=";
   };
 
   patches = [ ./add-supported-path.patch ];

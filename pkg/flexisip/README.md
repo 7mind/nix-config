@@ -1,9 +1,10 @@
 # Flexisip (Nix package)
 
-Belledonne Communications Flexisip 2.6.2, built against:
+Belledonne Communications Flexisip 2.6.3, built against:
 
 - nixpkgs `linphonePackages` (bctoolbox, ortp, belr, belle-sip, mediastreamer2, liblinphone, …)
-- Vendored sofia-sip pin `5c6c07e` (Flexisip 2.6.2 submodule; GitLab-only, under `vendor/`).
+  with `liblinphone` overridden to linphone-sdk 5.5.41 (scope bump in `default.nix`).
+- Vendored sofia-sip pin `5c6c07e` (Flexisip 2.6.3 submodule; GitLab-only, under `vendor/`).
   The separate conference package still uses `02b6544`.
 - XXE-patched libxsd pin `a2ca5f36` (GitLab-only submodule; fetched at build time, unchanged since 2.6.1).
 
@@ -22,7 +23,7 @@ Or via the repo overlay: `pkgs.flexisip` on any host that imports `modules/nixos
 
 ## Notes
 
-- **MWI**: Flexisip 2.6.2's B2BUA uses the aggregate Message Waiting Indication counters available in the pinned nixpkgs Linphone SDK 5.5.36; SDK 5.5.13 lacks these APIs.
+- **MWI**: Flexisip 2.6.3's B2BUA uses the aggregate Message Waiting Indication counters available since the Linphone SDK 5.5.36 era; SDK 5.5.13 lacks these APIs. This is a floor, not an exact pairing — the build additionally requires `linphone::Call::getReplaces` (`linphone_call_get_replaces`, SDK >= 5.5.41), so `pkg/flexisip` pins `liblinphone` to linphone-sdk 5.5.41: exactly the SDK commit flexisip 2.6.3 vendors as its `linphone-sdk` submodule (`daf849c3e` = tag 5.5.41). All other scope components stay on nixpkgs' 5.5.36.
 - **Recording / echo**: not provided by Flexisip itself. See `modules/nixos/flexisip.nix`.
 - **Refreshing sofia-sip vendor**: the pin is only on `gitlab.linphone.org`. From a host that can reach it:
 
