@@ -127,6 +127,13 @@ rec {
             inputs.noctalia.nixosModules.default
             inputs.mqtt-controller.nixosModules.default
 
+            # Host package policy for the Linux Home Manager JetBrains profile.
+            ({ config, lib, ... }: lib.mkIf config.smind.home-manager.enable {
+              nixpkgs.config.permittedInsecurePackages = [
+                "clion-2026.2.4.1"
+                "rider-2026.2.4"
+              ];
+            })
             { nixpkgs.overlays = [
                 inputs.nix-vscode-extensions.overlays.default
                 inputs.rust-overlay.overlays.default

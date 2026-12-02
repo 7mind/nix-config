@@ -6,10 +6,6 @@
   };
 
   config = lib.mkIf config.smind.home-manager.enable {
-    nixpkgs.config.permittedInsecurePackages = [
-      "clion-2026.2.4.1"
-      "rider-2026.2.4"
-    ];
     home-manager.useGlobalPkgs = true;
     home-manager.useUserPackages = true;
     home-manager.extraSpecialArgs = specialArgsSelfRef;
