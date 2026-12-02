@@ -16,11 +16,11 @@
 let
   baseRev = "81a22ceb7bf3026860664cc08d8918849c7ad65d";
   buildNumber = "12866";
-  boostRevision = "r400";
+  boostRevision = "r406";
   boostRelease = "v18-${builtins.substring 0 9 baseRev}-${boostRevision}";
   rdnaPatch = fetchurl {
     url = "https://github.com/stew675/llama-cpp-rdna-boosts/releases/download/${boostRelease}/rdna-boosts-all.patch";
-    hash = "sha256-mDdGyVy2htaMp9KdBmpXdHQGepodSocFqs75Fq2f2v4=";
+    hash = "sha256-Nnrvqp8d35PEBwmxr8SlHlAL4N/I5T9adKpDgJ7vDSg=";
   };
 in
 stdenv.mkDerivation {
