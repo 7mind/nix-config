@@ -19,6 +19,19 @@
       # full ghostty derivation and building it builds all of ghostty.
       ghostty-terminfo = prev.callPackage ../../pkg/ghostty-terminfo { };
 
+      # writeShellApplication's script gate shellchecks with shellcheck-minimal
+      # (the no-docs haskell ShellCheck, kept pandoc-free on purpose). Neither
+      # that variant nor the docs-enabled shellcheck is substitutable on the
+      # raspi hosts: their nixos-raspberrypi overlay rebuilds jemalloc with
+      # --with-lg-page=14 (16K pages), which invalidates the whole haskell
+      # build closure (GHC, pandoc, ~360 packages) just to shellcheck switch
+      # scripts. Evaluate shellcheck from an unoverlaid nixpkgs instance: same
+      # version, same checks, and Hydra's build is substitutable.
+      shellcheck-minimal =
+        (import prev.path {
+          system = prev.stdenv.hostPlatform.system;
+        }).shellcheck;
+
       # intel-llvm's Sphinx docs targets run with warnings-as-errors and
       # Sphinx >= 8.2 trips over the SYCL attribute examples (pygments
       # misc.highlighting_failure warnings become fatal) — upstream:
