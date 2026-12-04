@@ -50,8 +50,4 @@ assert lib.all (name:
     == "/run/service-fixture/${name}-database-password"
 ) [ "chronicle" "haystack" "manure" ];
 assert builtins.filter (entry: !entry.assertion) provider.assertions == [ ];
-{
-  disabledByDefault = true;
-  independentlyProvisionedDatabases = true;
-  threeCredentialBindings = true;
-}
+true

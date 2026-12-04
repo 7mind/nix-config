@@ -63,7 +63,6 @@ let
     };
   };
   wifi = wifiFor pkgs.linuxPackages_7_3;
-  wifi73 = wifiFor pkgs.linuxPackages_7_3;
   unsupportedWifi = evaluate {
     boot.kernelPackages = pkgs.linuxPackages_6_18;
     smind.hw.mt7927.enable = true;
@@ -102,8 +101,6 @@ assert !pkgs.stdenv.hostPlatform.isx86_64 || (
   && (builtins.head wifi.boot.extraModulePackages).pname == "mt7927-mt76"
   && lib.any (package: lib.hasInfix "mt7927-firmware" (toString package)) wifi.hardware.firmware.paths
   && failedWifiAssertions wifi == [ ]
-  && builtins.length wifi73.boot.extraModulePackages == 1
-  && failedWifiAssertions wifi73 == [ ]
   && builtins.length (failedWifiAssertions unsupportedWifi) == 1
   && !(builtins.tryEval missingZip.hardware.firmware.drvPath).success
 );

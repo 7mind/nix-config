@@ -93,13 +93,4 @@ assert builtins.deepSeq (map disabledAge [ standalone relocated (root "aarch64-d
 assert lib.assertMsg (builtins.attrNames flake.homeConfigurations == builtins.sort builtins.lessThan ([ standalone.name ] ++ privateContexts.exports)) "Only explicitly declared standalone instances may be exported";
 assert lib.assertMsg (nixos.config.smind.home-manager.enable && nixos.config.home-manager.useUserPackages) "The host must enable persistent Home Manager with external package installation";
 assert lib.assertMsg (standalone.value.pkgs.far2l-noui.drvPath == nixos.pkgs.far2l-noui.drvPath) "Standalone Home Manager must apply the shared package overlays";
-{
-  standalone = true;
-  relocated = true;
-  architectures = true;
-  explicitExports = true;
-  standaloneAgeDisabled = true;
-  roleContext = true;
-  ownerSecrets = true;
-  ownerSecretsFiltered = true;
-}
+true

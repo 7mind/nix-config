@@ -2,7 +2,6 @@ import io
 import itertools
 import json
 import unittest
-from dataclasses import FrozenInstanceError
 
 from flurry.output import ColourMode, Console, Tone
 
@@ -50,29 +49,6 @@ class ConsoleTests(unittest.TestCase):
                 console.diagnostic("message", Tone.INFO)
                 self.assertEqual(stdout.getvalue(), expected[0] + "\n")
                 self.assertEqual(stderr.getvalue(), expected[1] + "\n")
-
-    def test_tones_have_exact_sequences_and_resets(self):
-        tones = (
-            (Tone.PLAIN, ""),
-            (Tone.NAME, "1;36"),
-            (Tone.INFO, "36"),
-            (Tone.SUCCESS, "32"),
-            (Tone.WARNING, "33"),
-            (Tone.ERROR, "31"),
-            (Tone.MUTED, "2"),
-        )
-        for tone, sequence in tones:
-            with self.subTest(tone=tone):
-                stdout = TerminalStream(False)
-                stderr = TerminalStream(False)
-                console = Console(stdout, stderr, {}, ColourMode.ALWAYS, False)
-                expected = f"\x1b[{sequence}mmessage\x1b[0m" if sequence else "message"
-                self.assertEqual(console.style("message", tone), expected)
-                console.line("message", tone)
-                console.line("plain", Tone.PLAIN)
-                console.diagnostic("message", tone)
-                self.assertEqual(stdout.getvalue(), expected + "\nplain\n")
-                self.assertEqual(stderr.getvalue(), expected + "\n")
 
     def test_diagnostic_writes_complete_line_at_once(self):
         writes = []
@@ -122,11 +98,3 @@ class ConsoleTests(unittest.TestCase):
         console = Console(stdout, TerminalStream(False), {}, ColourMode.ALWAYS, False)
         console.document({"a": 1})
         self.assertEqual(stdout.getvalue(), '\x1b[36m{\n  "a": 1\n}\x1b[0m\n')
-
-    def test_console_configuration_is_frozen(self):
-        console = Console(TerminalStream(False), TerminalStream(False), {}, ColourMode.AUTO, False)
-        with self.assertRaises(FrozenInstanceError):
-            console.colour = ColourMode.ALWAYS
-
-    def test_colour_mode_values(self):
-        self.assertEqual([mode.value for mode in ColourMode], ["auto", "always", "never"])

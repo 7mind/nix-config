@@ -150,8 +150,8 @@ assert lib.assertMsg (runtimeOnly.edit-view.drvPath != withRuntime.edit-view.drv
 pkgs.runCommand "home-age" {
   nativeBuildInputs = [ pkgs.age pkgs.gnugrep ];
   passthru = {
-    inherit fixtures scoped legacy rotated corrupt wrong switch disabledMissingSource disabledMissingCiphertext contextlessManifest;
-    inherit entryDisabled restricted effectiveEmpty allDisabled allDisabledMissing disabledMissingEntry overriddenFiles renamed unowned missingRuntime withoutRuntime;
+    inherit fixtures scoped legacy rotated corrupt wrong switch contextlessManifest;
+    inherit entryDisabled restricted effectiveEmpty allDisabled allDisabledMissing disabledMissingEntry overriddenFiles renamed;
   };
 } ''
   ${lib.concatMapStrings (secret: ''

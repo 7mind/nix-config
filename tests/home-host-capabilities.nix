@@ -57,6 +57,6 @@ let
     assert lib.assertMsg (builtins.isString (toString enabled.home.file.".pi/agent/models.json".source)) "${profile.name}: provider source must evaluate";
     assert lib.assertMsg (builtins.length (failures missingModels) == 1) "${profile.name}: enabled service must validate models";
     assert lib.assertMsg (builtins.length (failures missingPort) == 1) "${profile.name}: enabled service must validate its port";
-    { name = profile.name; value = true; };
+    true;
 in
-builtins.listToAttrs (map check allProfiles)
+builtins.all check allProfiles

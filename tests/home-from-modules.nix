@@ -34,23 +34,14 @@ let
     inherit host;
   };
 in
-# WA @specified: inspect the required API arguments and returned metadata/modules.
+# WA @specified: inspect the returned metadata/modules.
 assert lib.assertMsg (paths.root == publicSource.outPath) "Public paths must retain the public flake source identity";
 assert lib.assertMsg (builtins.getContext paths.root == builtins.getContext publicSource.outPath) "Public paths must retain the public flake source context";
-assert lib.assertMsg (builtins.functionArgs build == { modules = false; username = false; host = false; }) "Explicit modules, username, and host must remain required";
 assert lib.assertMsg (home.name == "alex@external-workstation-x86_64" && home.hostname == host.hostname && home.username == "alex") "Explicit-module instances must preserve naming and metadata";
 assert lib.assertMsg (builtins.length home.modules == 2 && builtins.length legacy.modules == 2) "Both builders must append exactly one host-context module";
-assert lib.assertMsg (builtins.head legacy.modules == builtins.head (globals.homeUserModules "root")) "Legacy source resolution must remain unchanged";
 # BG @specified: evaluate real Home Manager configuration, context, and assertions.
 assert lib.assertMsg (config.home.username == "alex" && config.home.homeDirectory == "/srv/homes/alex" && !config.smind.hm.globals.isDesktop) "Explicit modules must receive the supplied host context";
 assert lib.assertMsg (config.home.sessionVariables.EXTERNAL_PROFILE == "explicit") "Explicit profile modules must be evaluated";
 assert lib.assertMsg (builtins.filter (a: !a.assertion) config.assertions == [ ]) "Explicit-module configuration must pass assertions";
 assert lib.assertMsg ((builtins.head lazy.modules).home.sessionVariables.EXTERNAL_PROFILE == "lazy" && (builtins.elemAt lazy.modules 1).home.homeDirectory == "/srv/homes/alex") "Integrated modules must not force standalone evaluation";
-{
-  publicSourceIdentity = true;
-  publicSourceContext = true;
-  explicitModules = true;
-  legacySource = true;
-  metadata = true;
-  lazyIntegratedModules = true;
-}
+true

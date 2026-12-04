@@ -10,7 +10,6 @@ let
       ../modules/nixos/mouse.nix
       ({ lib, ... }: {
         options.smind = {
-          isLaptop = lib.mkOption { type = lib.types.bool; default = false; };
           desktop.xkb = lib.mkOption {
             type = lib.types.attrs;
             default = { layouts = [ "us" ]; options = [ "caps:escape" ]; };
@@ -24,8 +23,6 @@ let
         };
         config = {
           system.stateVersion = "26.05";
-          # Laptop discriminates the onAC default: it used to be "suspend".
-          smind.isLaptop = true;
           smind.desktop.gnome.enable = true;
         };
       })

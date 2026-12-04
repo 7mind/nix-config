@@ -92,11 +92,4 @@ assert lib.assertMsg (nixToken noLlm == "/fixture/host-agent" && (vars noLlm) ==
 assert lib.assertMsg ((builtins.head (tokens full)).policy == "" && (builtins.head (tokens policy)).policy == "Fixture policy: ask before publishing.") "Public credentials must grant no additional policy authorization unless explicitly configured";
 assert lib.assertMsg (nixToken disabled == null && tokens disabled == [ ] && vars disabled == { }) "Disabled consumers must not force the required agent account";
 assert lib.assertMsg (!(builtins.tryEval (nixToken (evaluate { agentAccount = null; }))).success) "Enabled GitHub credentials must require an explicit agent account";
-{
-  userScopedPrecedence = true;
-  hostFallback = true;
-  perSecretFiltering = true;
-  independentEnables = true;
-  explicitPolicy = true;
-  darwin = true;
-}
+true
