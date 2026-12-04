@@ -10,7 +10,6 @@ let
       ../modules/nixos/mouse.nix
       ({ lib, ... }: {
         options.smind = {
-          isLaptop = lib.mkOption { type = lib.types.bool; default = false; };
           desktop.xkb = lib.mkOption {
             type = lib.types.attrs;
             default = { layouts = [ "us" ]; options = [ "caps:escape" ]; };
