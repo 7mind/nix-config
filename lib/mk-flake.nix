@@ -143,6 +143,7 @@ in
         inherit pkgs inputs;
         packages = self.packages;
       };
+      tmux-status = import ../tests/tmux-status.nix { inherit pkgs; };
     } // inputs.nixpkgs.lib.optionalAttrs
         (builtins.elem system [
           "x86_64-linux"

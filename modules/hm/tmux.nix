@@ -1,43 +1,11 @@
 { config, lib, pkgs, ... }:
 
 let
-  usageConfig = module: pkgs.writeText "tmux-${lib.toLower module.type}.json" (builtins.toJSON {
-    logo.type = "none";
-    display = {
-      pipe = true;
-      showErrors = true;
-      key.type = "none";
-      percent = {
-        type = 1;
-        ndigits = 0;
-        width = 2;
-      };
-    };
-    modules = [ module ];
-  });
-  cpuUsageConfig = usageConfig {
-    type = "CPUUsage";
-    format = "{avg}";
-    waitTime = 1000;
-  };
-  memoryUsageConfig = usageConfig {
-    type = "Memory";
-    format = "{percentage}";
-  };
-  networkTrafficConfig = usageConfig {
-    type = "NetIO";
-    format = "{rx-bytes} {tx-bytes}";
-    defaultRouteOnly = true;
-    waitTime = 1000;
-  };
-  networkTraffic = pkgs.writeShellApplication {
-    name = "tmux-network-traffic";
-    runtimeInputs = [ pkgs.fastfetch-minimal pkgs.gawk ];
-    text = ''
-      export LC_ALL=C
-      fastfetch --config ${networkTrafficConfig} | awk '{ printf "↓%7.2f ↑%7.2f", $1 / (1024 * 1024), $2 / (1024 * 1024) }'
-    '';
-  };
+  inherit (import ../../lib/tmux-status.nix {
+    inherit pkgs;
+    fastfetch = pkgs.fastfetch-minimal;
+    inherit (pkgs) coreutils;
+  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace;
   toggleStatusWindow = { name, command }: pkgs.writeShellApplication {
     name = "tmux-toggle-${name}";
     runtimeInputs = [ pkgs.tmux ];
@@ -169,14 +137,14 @@ in
             "set -Fg window-status-format \"#{@_smind_wfmt_narrow}\" ; set -Fg window-status-current-format \"#{@_smind_cfmt_narrow}\"" \
             "set -Fg window-status-format \"#{@_smind_wfmt_wide}\" ; set -Fg window-status-current-format \"#{@_smind_cfmt_wide}\""'
 
-        # Status right: user@host and CPU/memory utilization when wide, nothing when narrow
+        # Status right: usage at 80+ columns; reserve disk space readings for 100+.
         set -g status-interval 5
         set -g status-right-length 100
         bind-key -n MouseDown1Control0 run-shell ${lib.getExe toggleHtop}
         bind-key -n MouseDown1Control1 run-shell ${lib.getExe toggleBandwhich}
         bind-key -n MouseDown1Control2 run-shell ${lib.getExe toggleBtm}
-        set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##(whoami)@##h#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${cpuUsageConfig})#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${memoryUsageConfig})#[norange] | #[range=control|1]󰾆 ##(${lib.getExe networkTraffic})#[norange] "
-        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}}"
+        set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##(whoami)@##h#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${cpuUsageConfig})#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${memoryUsageConfig})#[norange] | #[range=control|1]##(${lib.getExe networkTraffic})#[norange]"
+        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}#{?#{e|<|:#{client_width},100},, | #(${lib.getExe diskSpace})} }"
       '';
     };
   };
