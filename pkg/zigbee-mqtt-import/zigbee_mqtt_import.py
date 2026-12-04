@@ -107,7 +107,7 @@ class Z2mDevicesClient:
     ) -> None:
         if message.topic != BRIDGE_DEVICES_TOPIC:
             return
-        self._payload = message.payload
+        self._payload = bytes(message.payload)
         self._payload_event.set()
 
     def fetch_devices(self) -> list[dict[str, Any]]:
