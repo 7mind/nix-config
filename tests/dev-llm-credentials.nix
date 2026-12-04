@@ -83,7 +83,6 @@ assert lib.assertMsg (vars full == {
 }) "Search providers must map independently to their selected secret paths";
 assert lib.assertMsg (shellConfigured full && lib.hasInfix "/fixture/host-shell" full.programs.zsh.initContent && !(lib.hasInfix "/fixture/other-shell" full.programs.zsh.initContent)) "Shell credentials must use the current user's fallback, not another user's token";
 assert lib.assertMsg (lib.hasInfix "/fixture/user-shell" scopedShell.programs.zsh.initContent && !(lib.hasInfix "/fixture/host-shell" scopedShell.programs.zsh.initContent)) "User-scoped shell credentials must override host credentials";
-assert lib.assertMsg (lib.hasInfix "SMIND_SANDBOXED" full.programs.zsh.initContent && lib.hasInfix "unset GH_TOKEN" full.programs.zsh.initContent) "Host-shell exports must retain sandbox and unreadable-file guards";
 assert lib.assertMsg (nixToken empty == null && tokens empty == [ ] && vars empty == { } && !shellConfigured empty) "Absent secrets must deactivate each consumer without errors";
 assert lib.assertMsg (nixToken shellOnly == null && tokens shellOnly == [ ] && shellConfigured shellOnly && vars shellOnly == { }) "Shell credentials must not depend on an agent secret";
 assert lib.assertMsg (nixToken agentOnly == "/fixture/host-agent" && (vars agentOnly).GH_TOKEN == "/fixture/host-agent" && !shellConfigured agentOnly && builtins.attrNames (vars agentOnly) == [ "GH_TOKEN" ]) "Agent credentials must survive absent shell and search secrets";

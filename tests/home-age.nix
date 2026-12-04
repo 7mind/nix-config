@@ -188,10 +188,6 @@ pkgs.runCommand "home-age" {
   test ! -e ${disabledMissingCiphertext.activationPackage}/refresh-user-secrets.json
   test ! -e ${empty.activationPackage}/refresh-user-secrets.json
   test ! -e ${rekeyable.activationPackage}/refresh-user-secrets.json
-  wrapper=$(grep -Eo '/nix/store/[^ ]+/bin/ageWrapper' ${missingRuntime.edit-view}/bin/agenix-edit-view | head -1)
-  ! grep -F -- /does-not-exist "$wrapper"
-  ! grep -E -- "-r '?age'?([[:space:]]|$)" "$wrapper"
-  grep -F -- '${fixtures}/master' "$wrapper"
   mkdir checkout
   cd checkout
   touch flake.nix

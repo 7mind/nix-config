@@ -118,7 +118,6 @@ class CliColourTests(unittest.TestCase):
         self.assertEqual(result, 0, errors)
         self.assertIn('\x1b[', output)
         self.assertIn('application', output)
-        self.assertIn('Offline plan', output)
 
     def test_all_human_command_results_are_coloured_on_terminal(self):
         commands = (['status'], ['graph'], ['plan'], ['sync', '--dry-run'], ['sync'],

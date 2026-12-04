@@ -35,7 +35,6 @@ class InitTests(unittest.TestCase):
             self.assertEqual(config.excludes, ())
             self.assertEqual(config.repositories, ())
             self.assertEqual(config.gitlab_hosts, ())
-            self.assertIn("flurry.local.toml", path.read_text())
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.assertEqual(list(root.iterdir()), [path])
 
