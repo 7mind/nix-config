@@ -1473,11 +1473,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1791362991,
-        "narHash": "sha256-yMq7pGo9s9rvSwR89NuzHAVwJv4CpfDKGGqKK69HnEk=",
+        "lastModified": 1796233342,
+        "narHash": "sha256-dh1Xi5gdaF8EQbLudI3youvz35HCoDbU+1ZZ02vE07k=",
         "owner": "7mind",
         "repo": "wanbond",
-        "rev": "a4bcee95199cc62e4af9ef2df5cc715e904004e6",
+        "rev": "ce09639f4d20caccaf81845b7964335ee5097570",
         "type": "github"
       },
       "original": {
