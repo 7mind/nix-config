@@ -1,4 +1,4 @@
-{ pkgs, inputs }:
+{ pkgs, inputs, touchpadGestures }:
 let
   extensionPkgs = (pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
     .extend (import ../pkg/gsconnect/overlay.nix);
@@ -37,6 +37,12 @@ pkgs.runCommand "gnome-extension-runtime" {
     ${calendar}/share/gnome-shell/extensions/${calendar.extensionUuid}/extension.js \
     ${gsconnect}/share/gnome-shell/extensions/${gsconnect.extensionUuid}/shell/tooltip.js \
     ${waveform}/share/gnome-shell/extensions/${waveform.extensionUuid}/extension.js
+  # The Nix sandbox has no /run/opengl-driver for GLVND to discover.
+  __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json \
+    timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
+    bash ${./touchpad-gesture-startup.sh} ${pkgs.gnome-shell} \
+    ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
+    ${touchpadGestures}/share/gnome-shell/extensions/${touchpadGestures.extensionUuid}
   cmp ${waveformLegacy}/share/gnome-shell/extensions/${waveformLegacy.extensionUuid}/extension.js \
     ${waveformLegacy.src}/extension.js
   echo "PASS Waveform Shell 49 artifact: upstream extension.js unchanged"

@@ -1,14 +1,13 @@
 { pkgs, home-manager, inputs }:
 let
   lib = pkgs.lib;
-  extensionPkgs = ((pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
-    .extend (import ../pkg/gsconnect/overlay.nix)).extend (final: _: {
+  extensionPkgs = (((pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
+    .extend (import ../pkg/gsconnect/overlay.nix))
+    .extend (import ../pkg/touchpad-gesture-customization/overlay.nix inputs.touchpad-gesture-customization-app-expose)).extend (final: _: {
     gnome-shortcut-inhibitor = final.callPackage ../pkg/gnome-shortcut-inhibitor { };
     gnome-shell-extension-classic-app-switcher = final.callPackage ../pkg/classic-app-switcher {
       src = inputs.classic-app-switcher;
     };
-    gnome-shell-extension-touchpad-gesture-customization-app-expose =
-      inputs.touchpad-gesture-customization-app-expose.packages.${pkgs.stdenv.hostPlatform.system}.default;
   });
   policyWithPackages = selectedPkgs: settings: (lib.evalModules {
     modules = [
@@ -93,7 +92,10 @@ let
     };
   }).config;
   hibernateCheck = import ./gnome-hibernate.nix { pkgs = extensionPkgs; };
-  runtimeCheck = import ./gnome-extension-runtime.nix { inherit pkgs inputs; };
+  runtimeCheck = import ./gnome-extension-runtime.nix {
+    inherit pkgs inputs;
+    touchpadGestures = extensionPkgs.gnome-shell-extension-touchpad-gesture-customization-app-expose;
+  };
   disabledHome = (home { }).config;
   inheritedHome = (home {
     smind.hm.globals = {

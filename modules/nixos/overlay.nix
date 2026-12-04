@@ -10,6 +10,7 @@
   nixpkgs.overlays = [
     (import ../../pkg/dim-completed-calendar-events/overlay.nix)
     (import ../../pkg/gsconnect/overlay.nix)
+    (import ../../pkg/touchpad-gesture-customization/overlay.nix inputs.touchpad-gesture-customization-app-expose)
     (final: prev: {
       hyprwhspr = prev.callPackage ../../pkg/hyprwhspr { src = inputs.hyprwhspr; };
 
@@ -79,9 +80,6 @@
             {
               src = inputs.classic-app-switcher;
             };
-
-        gnome-shell-extension-touchpad-gesture-customization-app-expose =
-          inputs.touchpad-gesture-customization-app-expose.packages.${super.stdenv.hostPlatform.system}.default;
 
         menlo = pkgs.callPackage "${cfg-meta.paths.pkg}/menlo/menlo.nix" { };
 
