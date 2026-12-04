@@ -79,7 +79,7 @@
       wireguard-tools
       rsync
 
-      mosh
+      trzsz-ssh
 
       file
       ncdu

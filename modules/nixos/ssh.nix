@@ -1,7 +1,9 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   cfg = config.smind.ssh;
+  permitTty = config.services.openssh.settings.PermitTTY or true;
+  allowsTty = permitTty == true || (builtins.isString permitTty && lib.toLower permitTty == "yes");
 in
 {
   options = {
@@ -12,7 +14,7 @@ in
         SSH server mode:
         - null: SSH not managed by this module
         - "permissive": SSH enabled with root login allowed (password auth enabled)
-        - "safe": Hardened SSH (key-only auth, group-based access, mosh enabled)
+        - "safe": Hardened SSH (key-only auth, group-based access, tsshd when PTYs are allowed)
       '';
     };
   };
@@ -45,11 +47,12 @@ in
         '';
         openFirewall = true;
       };
+    })
 
-      programs.mosh = {
-        enable = true;
-        openFirewall = true;
-      };
+    (lib.mkIf (cfg.mode == "safe" && allowsTty) {
+      environment.systemPackages = [ pkgs.tsshd ];
+      # tsshd is started over SSH and selects a UDP port from this range by default.
+      networking.firewall.allowedUDPPortRanges = [{ from = 61001; to = 61999; }];
     })
   ];
 }
