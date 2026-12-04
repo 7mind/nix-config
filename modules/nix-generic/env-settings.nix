@@ -80,6 +80,9 @@
       rsync
 
       trzsz-ssh
+      # et client for Eternal Terminal (telemetry compiled out via the shared
+      # overlay; etserver runs from modules/nixos/ssh.nix alongside tsshd).
+      eternal-terminal
 
       file
       ncdu

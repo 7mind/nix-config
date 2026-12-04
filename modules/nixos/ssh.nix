@@ -53,6 +53,17 @@ in
       environment.systemPackages = [ pkgs.tsshd ];
       # tsshd is started over SSH and selects a UDP port from this range by default.
       networking.firewall.allowedUDPPortRanges = [{ from = 61001; to = 61999; }];
+
+      # Eternal Terminal alongside tsshd: a reconnecting remote shell on its
+      # default TCP port. Telemetry is hard-disabled twice over: the shared
+      # overlay compiles the telemetry subsystem out of the binary
+      # (-DDISABLE_TELEMETRY), and `telemetry = false` is explicit here because
+      # upstream's shipped et.cfg defaults it to true.
+      services.eternal-terminal = {
+        enable = true;
+        telemetry = false;
+      };
+      networking.firewall.allowedTCPPorts = [ config.services.eternal-terminal.port ];
     })
   ];
 }

@@ -27,6 +27,18 @@
         ];
       });
 
+      # Eternal Terminal phones home to Datadog/Sentry when its telemetry is
+      # enabled (upstream's shipped et.cfg defaults `telemetry = true`). Kill
+      # all of it at compile time with the package's own switch:
+      # DISABLE_TELEMETRY defines NO_TELEMETRY, which makes the
+      # TelemetryService constructor return before any storage or network
+      # setup. Applied here (shared Linux+Darwin overlay) so every managed
+      # et/etserver/etterminal binary is covered; defense in depth on top of
+      # services.eternal-terminal.telemetry = false (modules/nixos/ssh.nix).
+      eternal-terminal = prev.eternal-terminal.overrideAttrs (old: {
+        cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DDISABLE_TELEMETRY=TRUE" ];
+      });
+
       # bat's integration tests for --help, --list-languages, PAGER=bat handling and
       # --set-terminal-title assume that `less` is not found in $PATH during
       # `cargo test` (so that paging falls back to direct stdout). Under
