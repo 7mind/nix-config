@@ -1025,11 +1025,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1796406949,
-        "narHash": "sha256-qX0ChxJQQk9HixMxh3oC5Js+Fhg0J9X/leGJLMCb6ks=",
+        "lastModified": 1796411368,
+        "narHash": "sha256-5EkOAlGvpdFou+QFmVfRKYBgLkw7RGkkA/fEpnK/qjw=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "2d2dd07a2d1611435ae6c3fc6197c8192361c387",
+        "rev": "bcf3ffee97015166169f94634a376da2dd00509b",
         "type": "github"
       },
       "original": {
