@@ -92,4 +92,9 @@ assert lib.assertMsg (nixToken noLlm == "/fixture/host-agent" && (vars noLlm) ==
 assert lib.assertMsg ((builtins.head (tokens full)).policy == "" && (builtins.head (tokens policy)).policy == "Fixture policy: ask before publishing.") "Public credentials must grant no additional policy authorization unless explicitly configured";
 assert lib.assertMsg (nixToken disabled == null && tokens disabled == [ ] && vars disabled == { }) "Disabled consumers must not force the required agent account";
 assert lib.assertMsg (!(builtins.tryEval (nixToken (evaluate { agentAccount = null; }))).success) "Enabled GitHub credentials must require an explicit agent account";
+assert lib.assertMsg (lib.hasInfix "export EXA_API_KEY=" full.programs.zsh.initContent && lib.hasInfix "/fixture/user-exa" full.programs.zsh.initContent && !(lib.hasInfix "/fixture/host-exa" full.programs.zsh.initContent)) "Unsandboxed shells must get search keys from the selected secret paths";
+assert lib.assertMsg (lib.hasInfix "export FIRECRAWL_API_KEY=" full.programs.zsh.initContent && lib.hasInfix "/fixture/firecrawl" full.programs.zsh.initContent) "Every available search secret must be exported to unsandboxed shells";
+assert lib.assertMsg (lib.hasInfix "search credential secret is missing or unreadable" full.programs.zsh.initContent) "Search shell exports must keep the sandbox and unreadable-file guards";
+assert lib.assertMsg (!(lib.hasInfix "EXA_API_KEY" noExport.programs.zsh.initContent) && !(lib.hasInfix "EXA_API_KEY" empty.programs.zsh.initContent)) "Search shell exports must deactivate with searchCredentials or absent secrets";
+assert lib.assertMsg (lib.hasInfix "export EXA_API_KEY=" noGithub.programs.zsh.initContent) "Search shell exports must not depend on GitHub credentials";
 true

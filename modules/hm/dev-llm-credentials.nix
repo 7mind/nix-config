@@ -50,10 +50,33 @@ in
   };
 
   config = lib.mkMerge [
-    (lib.mkIf (cfg.enable && cfg.searchCredentials.enable) {
-      smind.hm.dev.llm.yolo.secretSessionVariables =
-        lib.mapAttrs (_: name: (userSecret name).path) (lib.filterAttrs (_: name: hasUserSecret name) searchSecrets);
-    })
+    (lib.mkIf (cfg.enable && cfg.searchCredentials.enable) (
+      let
+        searchSecretFiles =
+          lib.mapAttrs (_: name: (userSecret name).path) (lib.filterAttrs (_: name: hasUserSecret name) searchSecrets);
+      in
+      {
+        smind.hm.dev.llm.yolo.secretSessionVariables = searchSecretFiles;
+        # Unsandboxed harness launches (e.g. pi outside yolo) must see the same
+        # env-var names search.json references (pi-search-hub's "ALL_CAPS string
+        # => env var" rule). Export each key from its secret file at shell init,
+        # guarded exactly like the GH_TOKEN export below so values never enter
+        # the Nix store. Inside the sandbox the composed secretSessionVariables
+        # file already provides them.
+        programs.zsh.initContent = lib.mkIf (searchSecretFiles != { }) ''
+          if [[ -z ''${SMIND_SANDBOXED:-} ]]; then
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList (var: path: ''
+            if [[ -r ${lib.escapeShellArg path} && -s ${lib.escapeShellArg path} ]]; then
+              export ${var}="$(< ${lib.escapeShellArg path})"
+            else
+              unset ${var}
+              print -u2 'search credential secret is missing or unreadable: ${path}'
+            fi
+          '') searchSecretFiles)}
+          fi
+        '';
+      }
+    ))
     # GitHub wiring intentionally does not depend on cfg.enable: Nix and host
     # shells can use credentials even when the agent harnesses are disabled.
     (lib.mkIf (githubCfg.enable && hasUserSecret agentTokenSecret) {
