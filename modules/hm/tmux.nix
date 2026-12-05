@@ -31,9 +31,25 @@ let
     name = "htop";
     command = lib.getExe pkgs.htop;
   };
+  runBandwhich = pkgs.writeShellApplication {
+    name = "tmux-run-bandwhich";
+    text = ''
+      bandwhich=${lib.getExe pkgs.bandwhich}
+      # Prefer the NixOS capability wrapper even on tmux servers with a stale PATH.
+      if [[ -x /run/wrappers/bin/bandwhich ]]; then
+        bandwhich=/run/wrappers/bin/bandwhich
+      fi
+      "$bandwhich" || {
+        status=$?
+        printf '\nBandwhich failed (exit %d):\n%s\nPress Enter to close.\n' "$status" "$bandwhich" >&2
+        IFS= read -r _ || true
+        exit "$status"
+      }
+    '';
+  };
   toggleBandwhich = toggleStatusWindow {
     name = "bandwhich";
-    command = "bandwhich";
+    command = lib.getExe runBandwhich;
   };
   toggleBtm = toggleStatusWindow {
     name = "btm";
