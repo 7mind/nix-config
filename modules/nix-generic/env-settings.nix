@@ -87,6 +87,7 @@
       file
       ncdu
       dust
+      diskbloom
       tree
       lsd
       rename
