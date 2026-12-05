@@ -144,6 +144,7 @@ in
         packages = self.packages;
       };
       tmux-status = import ../tests/tmux-status.nix { inherit pkgs; };
+      tmux-disk-view = import ../tests/tmux-disk-view.nix { inherit pkgs; };
     } // inputs.nixpkgs.lib.optionalAttrs
         (builtins.elem system [
           "x86_64-linux"

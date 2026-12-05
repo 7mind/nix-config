@@ -55,6 +55,12 @@ let
     name = "btm";
     command = lib.getExe pkgs.bottom;
   };
+  toggleDisk = toggleStatusWindow {
+    name = "disk";
+    command = lib.getExe (pkgs.callPackage ../../lib/tmux-disk-view.nix {
+      zfsDevice = "/dev/zfs";
+    });
+  };
 in
 {
   options = {
@@ -159,8 +165,9 @@ in
         bind-key -n MouseDown1Control0 run-shell ${lib.getExe toggleHtop}
         bind-key -n MouseDown1Control1 run-shell ${lib.getExe toggleBandwhich}
         bind-key -n MouseDown1Control2 run-shell ${lib.getExe toggleBtm}
+        bind-key -n MouseDown1Control3 run-shell ${lib.getExe toggleDisk}
         set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##(whoami)@##h#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${cpuUsageConfig})#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${memoryUsageConfig})#[norange] | #[range=control|1]##(${lib.getExe networkTraffic})#[norange]"
-        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}#{?#{e|<|:#{client_width},100},, | #(${lib.getExe diskSpace})} }"
+        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}#{?#{e|<|:#{client_width},100},, | #[range=control|3]#(${lib.getExe diskSpace})#[norange]} }"
       '';
     };
   };
