@@ -45,16 +45,16 @@ let
     true;
   worker = flake.nixosConfigurations.testbench.config.home-manager.users.llm;
   flurrySkill = builtins.readFile ../modules/hm/skills/flurry/SKILL.md;
-  skillHome = vm: (standalone.value.extendModules {
+  yoloHome = enabled: vm: overrides: (standalone.value.extendModules {
     modules = [ {
       smind.hm.dev.llm = {
-        enable = lib.mkForce true;
+        enable = lib.mkForce enabled;
         yolo.vm.enable = lib.mkForce vm;
       };
-    } ];
+    } overrides ];
   }).config;
   skillWiring = vm:
-    let home = skillHome vm;
+    let home = yoloHome true vm { };
     in builtins.all (skills:
       skills.flurry == flurrySkill && (skills ? local-test-vms) == vm
     ) [
@@ -62,6 +62,13 @@ let
       home.programs.codex.skills
       home.programs.pi.skills
     ];
+  scratchMounts = home: builtins.filter (mount: lib.hasSuffix "/yolo-scratch" mount.path) home.smind.hm.dev.llm.yolo.mounts;
+  scratchWiring = home: cache:
+    let path = "${cache}/yolo-scratch";
+    in map (mount: { inherit (mount) path access; }) (scratchMounts home) == [ { inherit path; access = "rw"; } ]
+      && lib.hasInfix (lib.escapeShellArg path) home.home.activation.createYoloScratch.data;
+  customCache = "/srv/fixture/cache with spaces";
+  disabledYolo = yoloHome false false { };
   config = standalone.value.config;
   otherConfig = relocated.value.config;
   nixos = flake.nixosConfigurations.testbench;
@@ -79,6 +86,9 @@ assert lib.assertMsg (!hasTrx40 || lib.hasInfix "gh auth git-credential" (trx40P
 assert lib.assertMsg (!hasPrivate || am5Pavel.smind.hm.electron-wrappers.slack.netns == (if builtins.elem "vpn" am5Pavel.smind.hm.globals.net.namespaces then "vpn" else null)) "pavel-am5: Slack namespace must follow declared host namespaces";
 # BG @specified: Flurry reaches every harness independently of VM support.
 assert lib.assertMsg (skillWiring false && skillWiring true) "Flurry must reach Claude/Codex/Pi with or without VMs; local-test-vms must remain conditional";
+assert lib.assertMsg (scratchWiring (yoloHome true false { }) "/home/pavel/.cache"
+  && scratchWiring (yoloHome true true { xdg.cacheHome = customCache; }) customCache
+  && scratchMounts disabledYolo == [ ] && !(disabledYolo.home.activation ? createYoloScratch)) "Yolo scratch must follow XDG cache home and exist only for enabled profiles";
 assert lib.assertMsg (standalone.name == "pavel@ubuntu-x86_64") "Standalone export must use the supplied hostname and architecture";
 assert lib.assertMsg (config.home.username == "pavel" && config.home.homeDirectory == "/home/pavel") "Standalone identity must come from its context";
 assert lib.assertMsg (config.smind.hm.globals.isDesktop && !config.smind.hm.globals.llama-swap.enable) "Standalone capabilities must come from its declaration";

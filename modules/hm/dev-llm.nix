@@ -5,6 +5,7 @@
 let
   cfg = config.smind.hm.dev.llm;
   host = config.smind.hm.globals;
+  yoloScratch = "${config.xdg.cacheHome}/yolo-scratch";
 
   gpu = {
     nvidia = host.hw.nvidia.enable;
@@ -71,6 +72,10 @@ in
       fi
     '';
 
+    home.activation.createYoloScratch = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      run ${lib.getExe' pkgs.coreutils "mkdir"} -p -m 0700 -- ${lib.escapeShellArg yoloScratch}
+    '';
+
     # GPU passthrough for the yolo sandbox, wired from this host's detected GPU
     # vendor(s) (cq no longer builds this in; the `--gpu`/`--no-gpu`/`--no-dev`
     # CLI flags are gone — GPU is bound statically whenever a vendor is present,
@@ -82,8 +87,14 @@ in
     #   - the availability notes are appended to both agents' system prompts.
     # /dev/dri is a directory, so it covers every render node (the old built-in
     # code iterated /dev/dri/*). Missing device paths are skipped at runtime.
-    smind.hm.dev.llm.yolo.mounts =
-      lib.optionals gpuEnabled [ { path = "/dev/dri"; access = "device"; tags = [ "gpu" ]; } ]
+    smind.hm.dev.llm.yolo.mounts = [
+      {
+        path = yoloScratch;
+        access = "rw";
+        instruction = "Use this per-user cache for temporary files that should survive sandbox sessions. Use a task-specific subdirectory; do not rely on caches for durable storage.";
+      }
+    ]
+      ++ lib.optionals gpuEnabled [ { path = "/dev/dri"; access = "device"; tags = [ "gpu" ]; } ]
       ++ lib.optionals gpu.amd [ { path = "/dev/kfd"; access = "device"; tags = [ "gpu" "amd" ]; } ]
       ++ lib.optionals gpu.nvidia (map (path: { inherit path; access = "device"; tags = [ "gpu" "nvidia" ]; }) [
         "/dev/nvidiactl"
