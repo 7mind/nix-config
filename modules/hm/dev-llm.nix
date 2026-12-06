@@ -76,26 +76,27 @@ in
     # CLI flags are gone — GPU is bound statically whenever a vendor is present,
     # and `yolo --disable=gpu` (or `=amd`/`=nvidia`) drops the tagged binds AND
     # their prompt note for a run).
-    #   - device nodes are `--dev-bind`'d, each tagged "gpu" + vendor;
+    #   - device nodes are `--dev-bind`'d, tagged "gpu" and (where specific) their vendor;
     #   - the non-device GPU userspace (/run/opengl-driver) and device
-    #     enumeration tree (/sys) are ro-bound;
+    #     enumeration tree (/sys) are ro-bound and untagged;
     #   - the availability notes are appended to both agents' system prompts.
     # /dev/dri is a directory, so it covers every render node (the old built-in
     # code iterated /dev/dri/*). Missing device paths are skipped at runtime.
-    smind.hm.dev.llm.yolo.extraDevicePaths =
-      lib.optionals gpuEnabled [ { path = "/dev/dri"; tags = [ "gpu" ]; } ]
-      ++ lib.optionals gpu.amd [ { path = "/dev/kfd"; tags = [ "gpu" "amd" ]; } ]
-      ++ lib.optionals gpu.nvidia (map (p: { path = p; tags = [ "gpu" "nvidia" ]; }) [
+    smind.hm.dev.llm.yolo.mounts =
+      lib.optionals gpuEnabled [ { path = "/dev/dri"; access = "device"; tags = [ "gpu" ]; } ]
+      ++ lib.optionals gpu.amd [ { path = "/dev/kfd"; access = "device"; tags = [ "gpu" "amd" ]; } ]
+      ++ lib.optionals gpu.nvidia (map (path: { inherit path; access = "device"; tags = [ "gpu" "nvidia" ]; }) [
         "/dev/nvidiactl"
         "/dev/nvidia-modeset"
         "/dev/nvidia-uvm"
         "/dev/nvidia-uvm-tools"
         "/dev/nvidia0"
         "/dev/nvidia-caps"
-      ]);
-
-    smind.hm.dev.llm.yolo.extraReadOnlyPaths =
-      lib.optionals gpuEnabled [ "/run/opengl-driver" "/sys" ];
+      ])
+      ++ lib.optionals gpuEnabled [
+        { path = "/run/opengl-driver"; access = "ro"; }
+        { path = "/sys"; access = "ro"; }
+      ];
 
     # GPU availability notes (replace cq's deleted built-in note); appended
     # after the module's YOLO/SSH/GitHub notes. target "*" → Claude and Pi.
