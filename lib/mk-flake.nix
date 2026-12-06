@@ -132,6 +132,13 @@ in
     // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       jabridge = pkgs.callPackage ../pkg/jabridge/package.nix { };
     }
+    // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux && inputs ? system-manager) {
+      # Use the release's CLI, not the older one in its nixpkgs package set.
+      system-manager-cli = (import inputs.system-manager.inputs.nixpkgs {
+        inherit system;
+        overlays = [ inputs.system-manager.overlays.default ];
+      }).system-manager;
+    }
     // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
       hyprwhspr = pkgs.callPackage ../pkg/hyprwhspr { src = inputs.hyprwhspr; };
       jabracli = pkgs.callPackage ../pkg/jabracli/package.nix { };
@@ -145,6 +152,9 @@ in
       };
       tmux-status = import ../tests/tmux-status.nix { inherit pkgs; };
       tmux-disk-view = import ../tests/tmux-disk-view.nix { inherit pkgs; };
+    }
+    // pkgs.lib.optionalAttrs (system == "x86_64-linux" && self ? systemConfigs.ubuntu-bandwhich) {
+      bandwhich-system-profile = self.systemConfigs.ubuntu-bandwhich;
     } // inputs.nixpkgs.lib.optionalAttrs
         (builtins.elem system [
           "x86_64-linux"

@@ -19,32 +19,36 @@ services and the login shell.
 
 ## tmux network monitor
 
-The Ubuntu profile enables `smind.hm.tmux.installBandwhichHelper`. Other
-standalone Linux profiles can enable the same option. They need a trusted,
-root-owned multi-user Nix installation, native `/usr/bin/sudo`, and a filesystem
-for `/usr/local` that supports POSIX ACLs and honors file capabilities.
+On Linux, tmux runs the host's `/run/wrappers/bin/bandwhich`. Neither Home
+Manager activation nor the tmux click invokes sudo. NixOS provides the wrapper
+through `programs.bandwhich.enable`.
 
-Run the normal Home Manager switch in a terminal. On first installation or
-when the pinned Bandwhich changes, activation invokes native sudo and may ask
-for authentication. Unchanged activations and tmux clicks do not invoke sudo.
-Noninteractive switches, including `switch-hm --target-host` without a terminal,
-warn and defer provisioning without replacing any installed copy. Run an
-interactive switch on the target to install or upgrade it. Set the option to
-`false` on hosts where the login cannot install a system helper. Home Manager
-does not change sudoers. NixOS uses its system wrapper.
+On x86_64 Ubuntu with a trusted multi-user Nix installation, an administrator
+can deploy the dedicated System Manager profile from this checkout:
 
-Each login gets a root-owned copy at
-`/usr/local/libexec/smind-tmux-bandwhich/<uid>/bandwhich` that only that UID and
-root may execute. The only grant is `CAP_NET_RAW` (raw packet capture and
-transmission), not root or additional access to other users' process metadata.
-Bandwhich can report traffic whose process it cannot identify. Reload a running
-tmux server after switching with `tmux source-file ~/.config/tmux/tmux.conf`.
+```sh
+nix run '.#system-manager-cli' -- switch --flake '.#ubuntu-bandwhich' --sudo
+```
 
-The `gc-*` links next to each copy pin its Nix runtime libraries; an administrator
-can remove superseded links after the corresponding monitors exit. Disabling
-the option stops using the helper. To revoke the system grant, an administrator
-must run `setcap -r` on the copy before removing it and close any running
-monitors. Revoke the grant before reusing the login's UID.
+This system deployment requires root; normal Home Manager switches do not. The
+profile expects the existing `pavel` group. It doesn't manage users or Nix, and
+it doesn't install setuid mount helpers. It grants the wrapper `CAP_NET_RAW`
+for raw packet capture and transmission; only root and members of the selected
+group can run it. Bandwhich itself runs as the login, not as root, and may not
+attribute traffic to other users' processes.
+
+If the host already uses System Manager, **do not switch to this dedicated
+profile**: that would replace its active System Manager configuration. Import
+this flake's `systemManagerModules.bandwhich` into the existing configuration
+and set `smind.bandwhich.captureGroup` to an existing group. Use the same
+module in a system profile for a different group or architecture.
+
+After switching Home Manager, reload a running server with
+`tmux source-file ~/.config/tmux/tmux.conf`. If the wrapper is missing or not
+executable for the login, the pane explains what is missing and does not prompt.
+If the old per-UID copy under `/usr/local/libexec/smind-tmux-bandwhich/` was
+installed, an administrator can revoke its file capability and remove the
+copy and its GC links after closing any running monitors.
 
 ## Switching from any working directory
 

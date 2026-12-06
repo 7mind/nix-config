@@ -38,6 +38,9 @@
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
 
+    # Its upstream module imports are tied to the release's nixpkgs revision.
+    system-manager.url = "github:numtide/system-manager/v1.1.0";
+
     nix-vscode-extensions.url = "github:nix-community/nix-vscode-extensions";
     nix-vscode-extensions.inputs.nixpkgs.follows = "nixpkgs";
 
@@ -149,8 +152,35 @@
     };
   };
 
-  outputs = inputs: import ./lib/mk-flake.nix inputs.self.outPath {
-    inherit inputs;
-    self = inputs.self;
-  };
+  outputs = inputs:
+    let
+      bandwhich = ./modules/system-manager/bandwhich.nix;
+    in
+    (import ./lib/mk-flake.nix inputs.self.outPath {
+      inherit inputs;
+      self = inputs.self;
+    }) // {
+      systemManagerModules.bandwhich = bandwhich;
+      systemConfigs.ubuntu-bandwhich = inputs.system-manager.lib.makeSystemConfig {
+        modules = [
+          bandwhich
+          ({ lib, ... }: {
+            nixpkgs.hostPlatform = "x86_64-linux";
+            smind.bandwhich.captureGroup = "pavel";
+            nix.enable = false;
+            services.userborn.enable = false;
+            security.wrappers.mount.enable = false;
+            security.wrappers.umount.enable = false;
+            system-manager.preActivationAssertions.osVersion.script = lib.mkForce ''
+              unset ID
+              source /etc/os-release
+              if [[ ''${ID-} != ubuntu ]]; then
+                echo 'The ubuntu-bandwhich profile is only for Ubuntu.' >&2
+                exit 1
+              fi
+            '';
+          })
+        ];
+      };
+    };
 }

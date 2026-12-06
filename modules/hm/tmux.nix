@@ -1,4 +1,4 @@
-{ config, lib, pkgs, cfg-meta, ... }:
+{ config, lib, pkgs, ... }:
 
 let
   inherit (import ../../lib/tmux-status.nix {
@@ -6,9 +6,7 @@ let
     fastfetch = pkgs.fastfetch-minimal;
     inherit (pkgs) coreutils;
   }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace;
-  inherit (import ../../lib/tmux-bandwhich.nix { inherit pkgs; }) nixosWrapper standaloneHelper installer;
-  cfg = config.smind.hm.tmux;
-  useStandaloneHelper = cfg.installBandwhichHelper && pkgs.stdenv.hostPlatform.isLinux && (cfg-meta.isStandalone or false);
+  bandwhichWrapper = "/run/wrappers/bin/bandwhich";
   toggleStatusWindow = { name, command }: pkgs.writeShellApplication {
     name = "tmux-toggle-${name}";
     runtimeInputs = [ pkgs.tmux ];
@@ -44,17 +42,14 @@ let
       }
 
       bandwhich=${lib.getExe pkgs.bandwhich}
-      # Prefer the NixOS capability wrapper even on tmux servers with a stale PATH.
-      if [[ -x ${nixosWrapper} ]]; then
-        bandwhich=${nixosWrapper}
-      ${lib.optionalString useStandaloneHelper ''
-        elif [[ $UID != 0 && ! -e /etc/NIXOS ]]; then
-          bandwhich=${standaloneHelper "$UID"}
-          if [[ ! -x $bandwhich ]]; then
-            printf '%s\n' 'The Bandwhich helper is not installed for this login.' \
-              'Run home-manager switch in a terminal to provision it.' >&2
-            pause_on_error 1
-          fi
+      # The host provides the wrapper independently of the tmux server's PATH.
+      if [[ -x ${bandwhichWrapper} ]]; then
+        bandwhich=${bandwhichWrapper}
+      ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+        elif [[ $UID != 0 ]]; then
+          printf '%s\n' 'No executable Bandwhich wrapper for this login at ${bandwhichWrapper}.' \
+            'Provision it with NixOS or System Manager (docs/standalone-home-manager.md).' >&2
+          pause_on_error 1
       ''}
       fi
       "$bandwhich" || {
@@ -80,31 +75,9 @@ let
   };
 in
 {
-  options.smind.hm.tmux = {
-    enable = lib.mkEnableOption "tmux with custom configuration";
-    installBandwhichHelper = lib.mkEnableOption "provision a per-login Bandwhich capability helper during standalone Linux activation";
-  };
+  options.smind.hm.tmux.enable = lib.mkEnableOption "tmux with custom configuration";
 
-  config = lib.mkIf cfg.enable {
-    home.activation.installBandwhichHelper = lib.mkIf useStandaloneHelper (
-      lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] ''
-        if [[ $UID != 0 && ! -e /etc/NIXOS && ! -x ${nixosWrapper} ]] && ! ${lib.getExe installer} --check; then
-          if [[ ! -v DRY_RUN && ! -t 0 ]]; then
-            printf '%s\n' 'Bandwhich helper setup deferred: run home-manager switch in a terminal on this host.' >&2
-          else
-            if [[ $(${lib.getExe' pkgs.coreutils "stat"} -c %u -- /nix/store) != 0 ]]; then
-              printf '%s\n' 'The Bandwhich helper requires a trusted, root-owned Nix store.' >&2
-              exit 1
-            fi
-            printf '%s\n' 'Provisioning the tmux Bandwhich helper (CAP_NET_RAW); sudo may ask for authorization.'
-            if ! run /usr/bin/sudo -- ${lib.getExe installer} ${lib.escapeShellArg config.home.username}; then
-              printf '%s\n' 'Bandwhich helper installation failed. Activate in a terminal as a sudo-authorized login.' >&2
-              exit 1
-            fi
-          fi
-        fi
-      ''
-    );
+  config = lib.mkIf config.smind.hm.tmux.enable {
     programs.tmux = {
       enable = true;
       clock24 = true;
