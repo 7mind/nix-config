@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, cfg-meta, ... }:
 
 let
   inherit (import ../../lib/tmux-status.nix {
@@ -34,14 +34,18 @@ let
   runBandwhich = pkgs.writeShellApplication {
     name = "tmux-run-bandwhich";
     text = ''
-      bandwhich=${lib.getExe pkgs.bandwhich}
+      bandwhich=(${lib.getExe pkgs.bandwhich})
       # Prefer the NixOS capability wrapper even on tmux servers with a stale PATH.
       if [[ -x /run/wrappers/bin/bandwhich ]]; then
-        bandwhich=/run/wrappers/bin/bandwhich
+        bandwhich=(/run/wrappers/bin/bandwhich)
+      ${lib.optionalString (pkgs.stdenv.hostPlatform.isLinux && (cfg-meta.isStandalone or false)) ''
+        elif [[ -x /usr/bin/sudo ]]; then
+          bandwhich=(/usr/bin/sudo -- "''${bandwhich[@]}")
+      ''}
       fi
-      "$bandwhich" || {
+      "''${bandwhich[@]}" || {
         status=$?
-        printf '\nBandwhich failed (exit %d):\n%s\nPress Enter to close.\n' "$status" "$bandwhich" >&2
+        printf '\nBandwhich failed (exit %d):\n%s\nPress Enter to close.\n' "$status" "''${bandwhich[*]}" >&2
         IFS= read -r _ || true
         exit "$status"
       }
