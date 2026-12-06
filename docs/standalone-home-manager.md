@@ -17,6 +17,35 @@ existing files that would otherwise conflict with activation. Home Manager
 manages the user's dotfiles and packages; Ubuntu continues to manage system
 services and the login shell.
 
+## tmux network monitor
+
+The Ubuntu profile enables `smind.hm.tmux.installBandwhichHelper`. Other
+standalone Linux profiles can enable the same option. They need a trusted,
+root-owned multi-user Nix installation, native `/usr/bin/sudo`, and a filesystem
+for `/usr/local` that supports POSIX ACLs and honors file capabilities.
+
+Run the normal Home Manager switch in a terminal. On first installation or
+when the pinned Bandwhich changes, activation invokes native sudo and may ask
+for authentication. Unchanged activations and tmux clicks do not invoke sudo.
+Noninteractive switches, including `switch-hm --target-host` without a terminal,
+warn and defer provisioning without replacing any installed copy. Run an
+interactive switch on the target to install or upgrade it. Set the option to
+`false` on hosts where the login cannot install a system helper. Home Manager
+does not change sudoers. NixOS uses its system wrapper.
+
+Each login gets a root-owned copy at
+`/usr/local/libexec/smind-tmux-bandwhich/<uid>/bandwhich` that only that UID and
+root may execute. The only grant is `CAP_NET_RAW` (raw packet capture and
+transmission), not root or additional access to other users' process metadata.
+Bandwhich can report traffic whose process it cannot identify. Reload a running
+tmux server after switching with `tmux source-file ~/.config/tmux/tmux.conf`.
+
+The `gc-*` links next to each copy pin its Nix runtime libraries; an administrator
+can remove superseded links after the corresponding monitors exit. Disabling
+the option stops using the helper. To revoke the system grant, an administrator
+must run `setcap -r` on the copy before removing it and close any running
+monitors. Revoke the grant before reusing the login's UID.
+
 ## Switching from any working directory
 
 The repository-root `switch-hm` helper selects a configuration through the

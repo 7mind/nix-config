@@ -16,4 +16,6 @@
     "${cfg-meta.paths.users}/pavel/hm/home-pavel-generic.nix"
     "${cfg-meta.paths.users}/pavel/hm/home-pavel-generic-linux.nix"
   ];
+
+  smind.hm.tmux.installBandwhichHelper = lib.mkDefault (cfg-meta.isStandalone or false);
 }
