@@ -27,7 +27,7 @@ SOURCE = Path(os.environ["SETUP"]).read_text()
 
 MUTATIONS = {
     "rekey without a terminal no longer answers n": (
-        "                < <(while sleep 1; do echo n; done)", "                < /dev/null"),
+        " < <(while sleep 1; do echo n; done)", " < /dev/null"),
     "remote command words are not quoted": (
         """        out+="${out:+ }'${word//$single/$escaped}'\"""", """        out+="${out:+ }${word}\""""),
     "autosave does not look for private keys": (
@@ -42,15 +42,18 @@ MUTATIONS = {
     "the signing key is not compared with the declared public key": (
         """        [[ "$derived" == "$public" ]] || die""", """        [[ -n "$derived" ]] || die"""),
     "a key inside the checkout is accepted": (
-        """        [[ "$file" != "$FLAKE_DIR"/* ]] || die""", """        true || die"""),
+        '[[ "$file" != "$FLAKE_DIR" && "$file" != "$FLAKE_DIR"/* && "$canonical" != "$FLAKE_DIR" && "$canonical" != "$FLAKE_DIR"/* ]]',
+        "true"),
+    "the explicit signing key is not checked before staging": (
+        '    if [[ -n "$SYSTEM_SIGNING_KEY" ]]; then check_key_location "$SYSTEM_SIGNING_KEY"; fi\n', ""),
     "other accounts are activated without sudo": (
         """        as_owner=(sudo -H -u "$owner")""", """        as_owner=()"""),
     "no backup extension": ("export HOME_MANAGER_BACKUP_EXT=hmbak\n", ""),
-    "activation keeps the caller's directory": ("fi\ncd /\nexec", "fi\nexec"),
+    "activation keeps the caller's directory": ("fi\ncd /\nprogram", "fi\nprogram"),
     "nix is not put on the owner's PATH": (
         """export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"\n""", ""),
     "commit before the switch": (
-        "    do_build\n    do_switch\n    commit_and_push\n", "    do_build\n    commit_and_push\n    do_switch\n"),
+        "    release_attic\n    do_switch\n    commit_and_push\n", "    release_attic\n    commit_and_push\n    do_switch\n"),
     "system profile applied although ready": (
         """    if [[ "$state" == "ready" ]]; then""", """    if [[ "$state" == "never" ]]; then"""),
     "system profile applied without sudo": (
@@ -65,7 +68,7 @@ MUTATIONS = {
         """            die "the profiles of ${THISHOST} name different system profile installers""",
         """            echo "the profiles of ${THISHOST} name different system profile installers"""),
     "closures are copied unsigned": (
-        """        run nix store sign --key-file "${SIGNING_KEYS[n]}" --recursive "$closure"\n""", "        true\n"),
+        '        run nix store sign --key-file "$key" --recursive "$closure"\n', "        true\n"),
     "offline still pushes": (
         """    elif [[ "$DO_OFFLINE" == "true" ]]; then\n        echo "    ${LABEL}: not pushing (--offline)"\n""", ""),
     "-np still pushes": (
@@ -76,15 +79,23 @@ MUTATIONS = {
     "PEM private keys are not recognised": ("|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----", ""),
     "age identities are not recognised": ("AGE-SECRET-KEY-1[A-Z0-9]{58}|", ""),
     "the address names the host": (
-        """        host=$(sed -n 1p <<< "$report")""", """        host=${addr#*@}"""),
+        """    host=$(sed -n 1p <<< "$report")""", """    host=${addr#*@}"""),
+    "an address override does not check the expected host": (
+        '''    [[ -z "$expected" || "$host" == "$expected" ]] || die "expected host '$expected', but $addr reports '$host'"\n''', ""),
     "a branch without upstream is pushed": (
         """    elif [[ -z "$upstream" ]]; then\n        echo "    ${LABEL}: no upstream configured for the current branch, skipping push"\n""", ""),
     "a failed activation is ignored": (
-        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"\n    fi""",
-        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure" || true\n    fi"""),
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}"\n    fi""",
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}" || true\n    fi"""),
     "closures are copied after the first activation": (
         """    for n in "${!SELECTED[@]}"; do\n        activate_profile "$n"\n    done""",
         """    for n in "${!SELECTED[@]}"; do\n        activate_profile "$n"\n        if t=$(target_index "${PROFILE_HOSTS[${SELECTED[$n]}]}"); then copy_closure "$n" "${TARGET_ADDRS[$t]}"; fi\n    done"""),
+    "switch-package does not change the build output": (
+        "                PROFILE_OUTPUT=switchPackage\n", ""),
+    "switch-package invokes bare activate": (
+        "                PROFILE_COMMAND=(bin/switch-home /etc/smind/home-manager /etc/NIXOS)\n", ""),
+    "explicit remote builders do not disable local jobs": (
+        '        BUILD_ARGS+=(--max-jobs 0)\n', '        true\n'),
     "switch is on by default": ("DO_SWITCH=false\n", "DO_SWITCH=true\n"),
     "sync does not rebase": (
         """    if ! run git -C "$repo" rebase '@{u}'; then""", """    if ! true; then"""),
@@ -92,7 +103,7 @@ MUTATIONS = {
         """        run git -C "$repo" stash pop || {""", """        true || {"""),
     "offline is not passed to nix": ("                NIX_ARGS=(--offline)\n", ""),
     "rekey runs after the builds": (
-        "    do_refresh\n    do_rekey\n    do_build\n", "    do_refresh\n    do_build\n    do_rekey\n"),
+        "    do_rekey\n    inhibit_attic\n    do_build\n", "    inhibit_attic\n    do_build\n    do_rekey\n"),
     # From the review of 2026-12-07: its findings, and changes it found the tests blind to.
     "the key check does not look into files marked binary": (
         """    count=$(git diff --cached --text --no-color""", """    count=$(git diff --cached --no-color"""),
@@ -106,24 +117,23 @@ MUTATIONS = {
     "offline is not passed to the signing key lookup": (
         """ --apply "$SIGNING_KEY_LINE" "${NIX_ARGS[@]}")""", """ --apply "$SIGNING_KEY_LINE")"""),
     "offline is not passed to the system profile build": (
-        """        --out-link "${ROOTS}/system-${THISHOST}" "${NIX_ARGS[@]}\"""",
-        """        --out-link "${ROOTS}/system-${THISHOST}\""""),
+        """        --out-link "${ROOTS}/system-${THISHOST}" "${BUILD_ARGS[@]}" "${NIX_ARGS[@]}\"""",
+        """        --out-link "${ROOTS}/system-${THISHOST}" "${BUILD_ARGS[@]}\""""),
     "offline is not passed to the rekey app without a terminal": (
-        """            run nix run ".#agenix-rekey-homes.\\"${name}\\".${system}.rekey" "${NIX_ARGS[@]}" \\\n""",
-        """            run nix run ".#agenix-rekey-homes.\\"${name}\\".${system}.rekey" \\\n"""),
+        '        run nix run "$app" "${NIX_ARGS[@]}" <', '        run nix run "$app" <'),
     "a stash that saved nothing still counts as pushed": (
         """        if [[ "$(git -C "$repo" rev-parse --quiet --verify refs/stash || true)" != "$stash_before" ]]; then""",
         """        if true; then"""),
-    "unresolved conflicts are staged": ("    cd -- \"$FLAKE_DIR\"\n    check_no_conflicts\n", "    cd -- \"$FLAKE_DIR\"\n"),
+    "unresolved conflicts are staged": ("    check_no_conflicts\n", ""),
     "a failed build is ignored": (
-        """            --out-link "${ROOTS}/${name}" "${NIX_ARGS[@]}\"\n        CLOSURES""",
-        """            --out-link "${ROOTS}/${name}" "${NIX_ARGS[@]}" || true\n        CLOSURES"""),
+        '    run nix build "$attr" --out-link "$out" "${BUILD_ARGS[@]}" "${NIX_ARGS[@]}"\n',
+        '    run nix build "$attr" --out-link "$out" "${BUILD_ARGS[@]}" "${NIX_ARGS[@]}" || true\n'),
     "a failed remote activation is ignored": (
-        """        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure")\"\n""",
-        """        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure")" || true\n"""),
+        """        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}")\"\n""",
+        """        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}")" || true\n"""),
     "closures are signed after the copy": (
         """    echo "    Copying ${name} to ${addr}..."\n    run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"\n""",
-        """    echo "    Copying ${name} to ${addr}..."\n    run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"\n    if [[ -n "${SIGNING_KEYS[n]}" ]]; then run nix store sign --key-file "${SIGNING_KEYS[n]}" --recursive "$closure"; fi\n"""),
+        """    echo "    Copying ${name} to ${addr}..."\n    run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"\n    if [[ -n "$key" ]]; then run nix store sign --key-file "$key" --recursive "$closure"; fi\n"""),
     "fine-grained GitHub tokens are not recognised": ("|github_pat_[A-Za-z0-9_]{82}", ""),
     "a restarted tool loses its arguments": (
         """ exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir""",
@@ -153,11 +163,18 @@ MUTATIONS = {
     "the signing key check is not printed": (
         """        echo "    \\$ nix key convert-secret-to-public < ${file}"\n""", ""),
     "a failed selection is reported under the previous phase": (
-        """    PHASE="Selecting the profiles of: ${HOSTS[*]}"\n""", ""),
+        '        PHASE="Selecting the profiles of: ${HOSTS[*]}"\n', '        true\n'),
     "a failed sync is reported under the previous phase": (
         """    PHASE="Syncing ${LABEL} with upstream"\n""", ""),
     "a terminal is not passed on to ssh": (
-        """        if [[ -t 0 ]]; then\n            session=(ssh -t""", """        if false; then\n            session=(ssh -t"""),
+        '        TARGET_SESSION=(ssh -t)\n', '        TARGET_SESSION=(ssh -T -n -o BatchMode=yes)\n'),
+    "boot mode activates a Darwin system": (
+        '        if [[ "$action" != boot || "${HOST_PLATFORM[$host]}" != darwin ]]; then\n', '        if true; then\n'),
+    "the OS rekey policy can fail without stopping the build": (
+        '        run "$REKEY_WITH" "${NIX_ARGS[@]}" -- "${HOSTS[@]}"\n',
+        '        run "$REKEY_WITH" "${NIX_ARGS[@]}" -- "${HOSTS[@]}" || true\n'),
+    "offline builds still publish to Attic": (
+        ' || "$DO_OFFLINE" == true ]]; then return 0; fi\n', ' ]]; then return 0; fi\n'),
     # The package: the checkout is named, not where the program lies, and the
     # tool is pinned by the checkout.
     "--flake-dir is ignored": (
@@ -186,8 +203,8 @@ MUTATIONS = {
     "the error of a flake without the tool is shown": (
         """"${NIX_ARGS[@]}" 2>/dev/null); then""", """"${NIX_ARGS[@]}"); then"""),
     "an activation sees the programs of the package": (
-        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure\"""",
-        """        "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure\""""),
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}\"""",
+        """        "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}\""""),
     "a restarted tool starts with the programs of the first": (
         """    PATH="$CALLER_PATH" exec nix run""", """    exec nix run"""),
     "the agent socket is not probed inside tmux": (

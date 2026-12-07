@@ -1,4 +1,4 @@
-# Build and deploy the standalone Home Manager profiles of a configuration
+# Build and deploy systems or Home Manager profiles from a configuration
 # flake. README.md beside this file says which flake outputs it reads.
 #
 # The git, nix, ssh and sudo commands that change something are printed before
@@ -8,7 +8,7 @@
 #
 # default.nix packages this text: bash with errexit, nounset and pipefail, and
 # coreutils, grep, sed, git and resock on PATH ahead of the caller's. nix, ssh,
-# sudo and hostname are the caller's own. Three names between @ signs are
+# sudo and hostname are the caller's own. Names between @ signs are
 # replaced there, each by one shell word.
 
 usage() {
@@ -16,30 +16,50 @@ usage() {
 Usage: $(basename "$0") [OPTIONS] [HOST...]
 
 Build and deploy the standalone Home Manager profiles of a configuration flake.
+Use --system for NixOS or nix-darwin, or --hm-only for your persistent profile.
 
-A HOST is a hostname the flake declares profiles for; all of its profiles are
-selected, one per Unix account. If no HOST is specified, builds the current
-host (${THISHOST}).
+By default all profiles of a selected HOST are built, one per Unix account.
+If no HOST is specified, builds the current
+host (${THISHOST}). In --system or --hm-only mode, +GROUP expands to hosts
+of the current platform (the Home Manager group is the invoking username).
 
 Options:
   --flake-dir DIR   The checkout of the configuration flake (default:
                     \$NIX_CONFIG_FLAKE_DIR, else the current directory)
-  -s, --switch      Activate the profiles after building, each as its Unix
-                    account (through sudo for accounts other than yours)
+  --system          Build NixOS or nix-darwin systems instead of profiles
+  --hm-only         Build only your Home Manager profile using switchPackage;
+                    incompatible with --boot and --rekey
+  -s, --switch      Activate after building (profiles run as their Unix accounts)
+  -b, --boot        Stage Linux systems for next boot; build only on Darwin
+  --switch-package  Build the flake's switchPackage instead of activationPackage
+                    (persistent Home Manager and secret refresh on integrated NixOS)
   -t, --target-host [USER@]ADDR
-                    Deploy the host at this ssh address (repeatable). The host
+                    Deploy profiles at this ssh address (repeatable). The host
                     is asked for its hostname, which selects its profiles.
                     Builds stay here; -s copies the closures there (nix copy)
                     and activates them over ssh.
+  --host-override HOST=[USER@]ADDR
+                    Route the selected remote HOST to this address for -s
+                    (repeatable); refuse if it reports a different hostname.
+  --allow-short-host
+                    Use the host's short name when no deploy address is set.
   -u, --user NAME   Select only the profiles of this Unix account (repeatable)
-  -k, --rekey       Rekey the age secrets of the selected profiles before
-                    building (agenix-rekey; needs the master identity)
+  -k, --rekey       Rekey age secrets before building (requires a master identity)
+  --rekey-with PROGRAM
+                    With --system, delegate -k to this checkout's policy.
+  --sign-with-sudo NIX FILE
+                    Sign remote closures using a root-only key and system nix.
+  --attic FILE      Use attic-push-closure and the host's inhibit marker FILE.
+  -nc, --no-cache   Skip bulk Attic pushes, still inhibit installed build hooks.
   -r, --refresh     Update flake inputs before building
   -n, --no-git      Skip git sync, commit and push (the working tree is
                     still staged with git add: nix only sees what git knows)
   -np, --no-push    Sync and commit locally but skip git push
   -m, --message=MSG Custom git commit message (default: "autosave (<host> / <os>)")
-  -l, --list        List known profiles and exit
+  -l, --list        List known profiles or systems and exit
+  -q, --query       Probe known hosts for running system, deploy time and uptime
+  --build-on HOST   Restrict builds to this configured builder (repeatable).
+                    Local builds are disabled unless this host is selected.
   --offline         Pass --offline to nix (no network fetches); also skips
                     the upstream sync (fetch and rebase) and the push
   -nrs, --no-resock Skip SSH_AUTH_SOCK probing (keep whatever the shell set)
@@ -50,8 +70,8 @@ Options:
   -v, --verbose     Enable verbose output (set -x)
   -h, --help        Show this help message
 
-Without -s nothing is activated: the profiles are built and kept as GC roots
-under ${ROOTS}.
+Without -s or -b, built closures are kept as GC roots under ${STATE_DIR},
+without changing the running system or its boot generation.
 
 Git:
   Unless -n is given, setup first fetches upstream and rebases the current
@@ -92,8 +112,9 @@ CALLER_PATH="${PATH#"${TOOLS}:"}"
 # set by main.
 FLAKE_DIR="${NIX_CONFIG_FLAKE_DIR:-$PWD}"
 LABEL=""
-# Out-links of the builds: GC roots that keep the last build of every profile.
-ROOTS="${XDG_STATE_HOME:-${HOME}/.local/state}/nix-config/builds"
+# Out-links of the builds keep the last built generation rooted.
+STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/nix-config"
+ROOTS="$STATE_DIR/builds"
 ORIGINAL_ARGS=("$@")
 
 # Hosts whose nix.conf does not enable flakes yet can still run setup. The
@@ -104,12 +125,25 @@ warn-dirty = false"
 
 HOSTS=()
 USERS=()
-# --target-host addresses, and what each of them reported about itself.
+# Requested --target-host addresses. The three TARGET arrays contain only
+# identified targets, including selected --host-override entries.
+DISCOVER_ADDRS=()
+declare -A HOST_OVERRIDES=()
 TARGET_ADDRS=()
 TARGET_HOSTS=()
 TARGET_LOGINS=()
+MODE=profiles
 DO_SWITCH=false
+DO_BOOT=false
+DO_QUERY=false
+ALLOW_SHORT_HOST=false
 DO_REKEY=false
+REKEY_WITH=""
+SIGNING_NIX=""
+SYSTEM_SIGNING_KEY=""
+ATTIC_FILE=""
+ATTIC_HELD=false
+DO_CACHE_PUSH=true
 DO_REFRESH=false
 DO_GIT=true
 DO_PUSH=true
@@ -120,6 +154,10 @@ DO_CHECK_SIGS=true
 MESSAGE=""
 VERBOSE=false
 NIX_ARGS=()
+BUILDERS=()
+BUILD_ARGS=()
+PROFILE_OUTPUT=activationPackage
+PROFILE_COMMAND=(activate)
 
 # All declared profiles (flake output homeMeta), as parallel arrays; the last
 # one holds the installer of the system profile a profile comes with (empty:
@@ -139,14 +177,15 @@ SYSTEM_PROFILE=""
 SYSTEM_INSTALLER=""
 
 # The functions for nix eval --apply (meta-lines.nix, signing-key-line.nix):
-# homeMeta as lines of PROFILE<TAB>USER<TAB>HOST<TAB>INSTALLER, and the signing
-# key of one profile as SECRET_KEY_FILE<TAB>PUBLIC_KEY.
+# homeMeta as lines of PROFILE<TAB>USER<TAB>HOST<TAB>PLATFORM<TAB>INSTALLER,
+# and a profile's signing key as SECRET_KEY_FILE<TAB>PUBLIC_KEY.
 # shellcheck disable=SC2016
 META_LINES=@metaLines@
 # shellcheck disable=SC2016
 SIGNING_KEY_LINE=@signingKeyLine@
 
-# Runs as the owner of a profile, on the host of the profile; $1 is the closure.
+# Runs as the owner of a profile, on the host of the profile. Takes the closure,
+# the relative activation program, and its arguments.
 # sudo gives the owner neither nix on PATH nor a login session. The activation
 # needs both: nix to install the profile, and the owner's runtime directory and
 # session bus to reach the owner's systemd user manager (SYSTEMCTL_FORCE_BUS:
@@ -163,7 +202,9 @@ if [ -d "$runtime" ]; then
   fi
 fi
 cd /
-exec "$1/activate"'
+program=$1/$2
+shift 2
+exec "$program" "$@"'
 
 # Shapes of private keys that must not reach an autosave commit.
 PRIVATE_KEY_PATTERN='AGE-SECRET-KEY-1[A-Z0-9]{58}|-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}'
@@ -184,9 +225,15 @@ die() {
 # shellcheck disable=SC2329
 report_failure() {
     local status=$?
+    if [[ "$ATTIC_HELD" == true ]] && ! rm -f -- "$ATTIC_FILE"; then
+        echo "Error: could not remove Attic inhibit marker: $ATTIC_FILE" >&2
+        if [[ $status -eq 0 ]]; then status=1; fi
+    fi
+    if [[ -n "$QUERY_DIR" ]]; then rm -rf -- "$QUERY_DIR"; fi
     if [[ $status -ne 0 ]]; then
         echo "==> Failed (exit ${status}) during: ${PHASE}" >&2
     fi
+    exit "$status"
 }
 
 # Quote words for a shell: for the one that ssh starts on the other side, and
@@ -243,6 +290,15 @@ target_index() {
     return 1
 }
 
+add_host_override() {
+    local spec="$1" host addr
+    host=${spec%%=*}
+    addr=${spec#*=}
+    [[ "$spec" == *=* && "$host" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ && -n "$addr" && "$addr" != -* ]] \
+        || die "--host-override expects HOST=[USER@]ADDR"
+    HOST_OVERRIDES["$host"]="$addr"
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -256,18 +312,48 @@ parse_args() {
                 FLAKE_DIR="${1#*=}"
                 shift
                 ;;
+            --system)
+                MODE=system
+                shift
+                ;;
+            --hm-only)
+                MODE=hm
+                shift
+                ;;
             -s|--switch)
                 DO_SWITCH=true
                 shift
                 ;;
+            -b|--boot)
+                DO_BOOT=true
+                shift
+                ;;
+            --switch-package)
+                PROFILE_OUTPUT=switchPackage
+                PROFILE_COMMAND=(bin/switch-home /etc/smind/home-manager /etc/NIXOS)
+                shift
+                ;;
             -t|--target-host)
                 [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "--target-host expects [USER@]ADDR"
-                TARGET_ADDRS+=("$2")
+                DISCOVER_ADDRS+=("$2")
                 shift 2
                 ;;
             --target-host=*)
-                [[ -n "${1#*=}" ]] || die "--target-host expects [USER@]ADDR"
-                TARGET_ADDRS+=("${1#*=}")
+                [[ -n "${1#*=}" && "${1#*=}" != -* ]] || die "--target-host expects [USER@]ADDR"
+                DISCOVER_ADDRS+=("${1#*=}")
+                shift
+                ;;
+            --host-override)
+                [[ $# -ge 2 ]] || die "--host-override expects HOST=[USER@]ADDR"
+                add_host_override "$2"
+                shift 2
+                ;;
+            --host-override=*)
+                add_host_override "${1#*=}"
+                shift
+                ;;
+            --allow-short-host)
+                ALLOW_SHORT_HOST=true
                 shift
                 ;;
             -u|--user)
@@ -282,6 +368,26 @@ parse_args() {
                 ;;
             -k|--rekey)
                 DO_REKEY=true
+                shift
+                ;;
+            --rekey-with)
+                [[ $# -ge 2 && ( "$2" == /* || "$2" == ./* ) ]] || die "--rekey-with expects an absolute or checkout-relative program path"
+                REKEY_WITH="$2"
+                shift 2
+                ;;
+            --sign-with-sudo)
+                [[ $# -ge 3 && "$2" == /* && "$3" == /* ]] || die "--sign-with-sudo expects absolute paths to nix and the key file"
+                SIGNING_NIX="$2"
+                SYSTEM_SIGNING_KEY="$3"
+                shift 3
+                ;;
+            --attic)
+                [[ $# -ge 2 && "$2" == /* ]] || die "--attic expects an absolute path for the inhibit marker"
+                ATTIC_FILE="$2"
+                shift 2
+                ;;
+            -nc|--no-cache)
+                DO_CACHE_PUSH=false
                 shift
                 ;;
             -r|--refresh)
@@ -307,6 +413,20 @@ parse_args() {
                 ;;
             -l|--list)
                 DO_LIST=true
+                shift
+                ;;
+            -q|--query)
+                DO_QUERY=true
+                shift
+                ;;
+            --build-on)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "--build-on expects a host name"
+                BUILDERS+=("$2")
+                shift 2
+                ;;
+            --build-on=*)
+                [[ -n "${1#*=}" && "${1#*=}" != -* ]] || die "--build-on expects a host name"
+                BUILDERS+=("${1#*=}")
                 shift
                 ;;
             --offline)
@@ -335,6 +455,7 @@ parse_args() {
                 echo "Use --help for usage information." >&2
                 exit 1
                 ;;
+            '') die "host name must not be empty" ;;
             *)
                 if ! contains "$1" "${HOSTS[@]}"; then
                     HOSTS+=("$1")
@@ -344,6 +465,24 @@ parse_args() {
         esac
     done
 
+    [[ "$DO_SWITCH" != true || "$DO_BOOT" != true ]] || die "--switch and --boot are mutually exclusive"
+    case "$MODE" in
+        system)
+            [[ ${#USERS[@]} -eq 0 && "$PROFILE_OUTPUT" == activationPackage ]] || die "--system is incompatible with --user and --switch-package"
+            [[ ${#DISCOVER_ADDRS[@]} -eq 0 ]] || die "--system needs a host name and --host-override rather than --target-host"
+            ROOTS="$STATE_DIR/system-builds"
+            ;;
+        hm)
+            [[ "$DO_BOOT" != true && "$DO_REKEY" != true && ${#USERS[@]} -eq 0 ]] || die "--hm-only is incompatible with --boot/--rekey/--user"
+            USERS=("$(PATH="$CALLER_PATH" id -un)")
+            PROFILE_OUTPUT=switchPackage
+            PROFILE_COMMAND=(bin/switch-home /etc/smind/home-manager /etc/NIXOS)
+            ROOTS="$STATE_DIR/home-builds"
+            ;;
+        profiles)
+            [[ "$DO_BOOT" != true && "$DO_QUERY" != true ]] || die "--boot requires --system; --query requires --system or --hm-only"
+            ;;
+    esac
     if [[ -z "$MESSAGE" ]]; then
         MESSAGE="autosave ($(hostname) / $(uname))"
     fi
@@ -369,20 +508,31 @@ check_no_conflicts() {
 load_profiles() {
     phase "Loading Home Manager profile metadata"
     add_all
-    local lines name user host installer
+    local lines name user host platform installer
     lines=$(nix eval --raw ".#homeMeta" --apply "$META_LINES" "${NIX_ARGS[@]}")
-    while IFS=$'\t' read -r name user host installer; do
-        if [[ -n "$name" ]]; then
-            PROFILES+=("$name")
-            PROFILE_USERS+=("$user")
-            PROFILE_HOSTS+=("$host")
-            PROFILE_INSTALLERS+=("$installer")
+    while IFS=$'\t' read -r name user host platform installer; do
+        [[ -n "$name" ]] || continue
+        [[ "$host" =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]] || die "invalid hostname '$host' in homeMeta for '$name'"
+        if [[ "$MODE" == hm ]]; then
+            [[ "$user" == "${USERS[0]}" ]] || continue
+            [[ -z "${HOST_PLATFORM[$host]:-}" ]] || die "Ambiguous standalone Home Manager exports for the same host '$host'"
         fi
+        if ! contains "$host" "${INVENTORY[@]}"; then INVENTORY+=("$host"); fi
+        HOST_PLATFORM["$host"]="$platform"
+        HOST_GROUP["$host"]="$user"
+        HOST_FQN["$host"]=""
+        PROFILES+=("$name")
+        PROFILE_USERS+=("$user")
+        PROFILE_HOSTS+=("$host")
+        PROFILE_INSTALLERS+=("$installer")
     done <<< "$lines"
 }
 
+load_inventory() {
+    if [[ "$MODE" == system ]]; then load_systems; else load_profiles; fi
+}
+
 list_profiles() {
-    load_profiles
     echo "Known profiles:"
     printf "  %-36s %-18s %s\n" "HOST" "USER" "PROFILE"
     printf "  %-36s %-18s %s\n" "----" "----" "-------"
@@ -392,47 +542,101 @@ list_profiles() {
     done | sort
 }
 
-# Ask every --target-host which host it is: the address is only a route, the
-# profiles belong to the hostname the machine itself reports.
-resolve_targets() {
-    local addr report host login
-    local identify='hostname -s && id -un'
-    for addr in "${TARGET_ADDRS[@]}"; do
-        phase "Asking ${addr} which host it is"
-        show ssh "$addr" "$identify"
-        # shellcheck disable=SC2029  # a fixed command for the remote shell
-        report=$(ssh "$addr" "$identify" | tail -n 2)
-        host=$(sed -n 1p <<< "$report")
-        login=$(sed -n 2p <<< "$report")
-        [[ -n "$host" && -n "$login" ]] || die "unexpected answer from ${addr}: ${report}"
-        if contains "$host" "${TARGET_HOSTS[@]}"; then
-            die "two --target-host addresses lead to the same host '${host}'"
-        fi
-        echo "    ${addr} is ${host}, logged in as ${login}"
-        TARGET_HOSTS+=("$host")
-        TARGET_LOGINS+=("$login")
-        if ! contains "$host" "${HOSTS[@]}"; then
-            HOSTS+=("$host")
-        fi
-    done
+# An address is a route. The selected profiles belong to the hostname of
+# the machine itself, not to the address of an SSH service.
+identify_target() {
+    local addr="$1" expected="$2" report host login
+    local identify='hostname -s && id -un' probe_opts=()
+    if [[ -n "$expected" && ! -t 0 ]]; then probe_opts=(-T -n -o BatchMode=yes); fi
+    phase "Asking ${addr} which host it is"
+    show ssh "${probe_opts[@]}" "$addr" "$identify"
+    # shellcheck disable=SC2029  # a fixed command for the remote shell
+    report=$(ssh "${probe_opts[@]}" "$addr" "$identify" | tail -n 2)
+    host=$(sed -n 1p <<< "$report")
+    login=$(sed -n 2p <<< "$report")
+    [[ -n "$host" && -n "$login" ]] || die "unexpected answer from ${addr}: ${report}"
+    [[ -z "$expected" || "$host" == "$expected" ]] || die "expected host '$expected', but $addr reports '$host'"
+    if [[ "$MODE" == system && "${HOST_PLATFORM[$host]}" == linux && "$login" != root ]]; then
+        die "system deployment of '$host' requires root SSH, but '$addr' logged in as '$login'"
+    fi
+    if contains "$host" "${TARGET_HOSTS[@]}"; then
+        die "two target addresses lead to the same host '${host}'"
+    fi
+    echo "    ${addr} is ${host}, logged in as ${login}"
+    TARGET_ADDRS+=("$addr")
+    TARGET_HOSTS+=("$host")
+    TARGET_LOGINS+=("$login")
+    if ! contains "$host" "${HOSTS[@]}"; then
+        HOSTS+=("$host")
+    fi
+}
 
+resolve_targets() {
+    local addr
+    for addr in "${DISCOVER_ADDRS[@]}"; do
+        identify_target "$addr" ""
+    done
     if [[ ${#HOSTS[@]} -eq 0 ]]; then
         HOSTS=("$THISHOST")
     fi
+}
+
+validate_host_selection() {
+    local host
+    for host in "${!HOST_OVERRIDES[@]}"; do
+        contains "$host" "${INVENTORY[@]}" || die "--host-override for unknown host '$host'"
+        if ! contains "$host" "${HOSTS[@]}"; then
+            echo "    Warning: ignoring --host-override for unselected host '$host'" >&2
+        fi
+    done
+    for host in "${HOSTS[@]}"; do
+        if ! contains "$host" "${INVENTORY[@]}"; then
+            echo "Error: Unknown host '$host'" >&2
+            echo "Use --list to see known hosts." >&2
+            exit 1
+        fi
+    done
+}
+
+resolve_deploy_targets() {
+    [[ "$DO_SWITCH" == true || "$DO_BOOT" == true ]] || return 0
+    local host addr
+    for host in "${HOSTS[@]}"; do
+        if [[ "$host" == "$THISHOST" || ( "$DO_BOOT" == true && "${HOST_PLATFORM[$host]}" == darwin ) ]]; then
+            continue
+        fi
+        if target_index "$host" >/dev/null; then
+            [[ -z "${HOST_OVERRIDES[$host]:-}" ]] || die "two target addresses lead to the same host '$host'"
+            continue
+        fi
+        addr=${HOST_OVERRIDES[$host]:-${HOST_FQN[$host]}}
+        if [[ -z "$addr" && "$ALLOW_SHORT_HOST" == true ]]; then
+            echo "    Warning: using short host name for '$host'"
+            addr=$host
+        fi
+        if [[ -z "$addr" ]]; then
+            if [[ "$MODE" == profiles ]]; then continue; fi
+            die "Host '$host' has no deploy address; use --host-override or --allow-short-host"
+        fi
+        [[ "$addr" != -* && "$addr" != *[[:space:]]* ]] || die "invalid SSH address for '$host'"
+        if [[ "$addr" != *@* ]]; then
+            if [[ "$MODE" == system && "${HOST_PLATFORM[$host]}" == linux ]]; then
+                addr="root@$addr"
+            elif [[ "$MODE" == hm ]]; then
+                addr="${USERS[0]}@$addr"
+            fi
+        fi
+        identify_target "$addr" "$host"
+    done
 }
 
 select_profiles() {
     PHASE="Selecting the profiles of: ${HOSTS[*]}"
     local host user i found
     for host in "${HOSTS[@]}"; do
-        if ! contains "$host" "${PROFILE_HOSTS[@]}"; then
-            echo "Error: Unknown host '$host'" >&2
-            echo "Use --list to see known hosts." >&2
-            exit 1
-        fi
         if [[ "$DO_SWITCH" == "true" && "$host" != "$THISHOST" ]] && ! target_index "$host" >/dev/null; then
             echo "Error: Host '$host' is not this machine (${THISHOST}), refusing to activate its profiles here" >&2
-            echo "Use --target-host [USER@]ADDR to deploy it over ssh." >&2
+            echo "Use --host-override '$host=[USER@]ADDR' or --target-host [USER@]ADDR to deploy it over ssh." >&2
             exit 1
         fi
         found=false
@@ -461,6 +665,7 @@ select_profiles() {
 }
 
 selected_names() {
+    if [[ "$MODE" == system ]]; then echo "${HOSTS[*]}"; return; fi
     local i names=()
     for i in "${SELECTED[@]}"; do
         names+=("${PROFILES[$i]}")
@@ -468,11 +673,19 @@ selected_names() {
     echo "${names[*]}"
 }
 
+check_key_location() {
+    local file="$1" canonical
+    [[ "$file" == /* ]] || die "signing key must be an absolute path: $file"
+    canonical=$(realpath -m -- "$file")
+    [[ "$file" != "$FLAKE_DIR" && "$file" != "$FLAKE_DIR"/* && "$canonical" != "$FLAKE_DIR" && "$canonical" != "$FLAKE_DIR"/* ]] \
+        || die "signing key $file is inside the checkout, where the autosave could commit it"
+}
+
 # Before anything is built: this machine holds the key that the flake names for
 # every profile about to be copied, so a missing or wrong key does not surface
 # after the builds, as a copy the target rejects.
 check_signing_keys() {
-    if [[ "$DO_SWITCH" != "true" || "$DO_CHECK_SIGS" != "true" || ${#TARGET_HOSTS[@]} -eq 0 ]]; then
+    if [[ "$DO_SWITCH" != "true" || "$DO_CHECK_SIGS" != "true" || ${#TARGET_HOSTS[@]} -eq 0 || -n "$SYSTEM_SIGNING_KEY" ]]; then
         return 0
     fi
     phase "Checking the signing keys of the profiles to copy"
@@ -491,7 +704,7 @@ check_signing_keys() {
         fi
         file="${line%%$'\t'*}"
         public="${line#*$'\t'}"
-        [[ "$file" != "$FLAKE_DIR"/* ]] || die "signing key ${file} of ${name} is inside the checkout, where the autosave would commit it"
+        check_key_location "$file"
         [[ -r "$file" ]] || die "signing key ${file} of ${name} is not readable on this machine"
         echo "    \$ nix key convert-secret-to-public < ${file}"
         derived=$(nix key convert-secret-to-public < "$file")
@@ -709,42 +922,149 @@ do_rekey() {
     fi
 
     phase "Rekeying secrets for: $(selected_names)"
+    add_all
+    if [[ "$MODE" == system && -n "$REKEY_WITH" ]]; then
+        [[ -x "$REKEY_WITH" ]] || die "rekey policy is not executable: $REKEY_WITH"
+        run "$REKEY_WITH" "${NIX_ARGS[@]}" -- "${HOSTS[@]}"
+        return
+    fi
 
     local system i name
     system=$(nix eval --impure --raw --expr builtins.currentSystem "${NIX_ARGS[@]}")
+    if [[ "$MODE" == system ]]; then
+        for name in "${HOSTS[@]}"; do
+            run_rekey_app ".#agenix-rekey-hosts.\"${name}\".${system}.rekey"
+        done
+    else
+        for i in "${SELECTED[@]}"; do
+            name="${PROFILES[$i]}"
+            run_rekey_app ".#agenix-rekey-homes.\"${name}\".${system}.rekey"
+        done
+    fi
+}
 
-    for i in "${SELECTED[@]}"; do
-        name="${PROFILES[$i]}"
-        echo "    Rekeying ${name}..."
-        if [[ -t 0 ]]; then
-            run nix run ".#agenix-rekey-homes.\"${name}\".${system}.rekey" "${NIX_ARGS[@]}"
-        else
-            # agenix-rekey asks what to do with a secret it cannot decrypt, and
-            # reads end of input as "retry". Without a terminal, answer "n"
-            # (abort) instead of retrying forever.
-            run nix run ".#agenix-rekey-homes.\"${name}\".${system}.rekey" "${NIX_ARGS[@]}" \
-                < <(while sleep 1; do echo n; done)
+run_rekey_app() {
+    local app="$1"
+    if [[ -t 0 ]]; then
+        run nix run "$app" "${NIX_ARGS[@]}"
+    else
+        # agenix-rekey takes end of input for "retry". Answer "n" instead.
+        run nix run "$app" "${NIX_ARGS[@]}" < <(while sleep 1; do echo n; done)
+    fi
+}
+
+configured_builders() {
+    local configured file
+    configured=$(nix config show builders "${NIX_ARGS[@]}") || return
+    if [[ "$configured" == @* ]]; then
+        file=${configured#@}
+        [[ -r "$file" ]] || die "configured builders file '$file' is not readable"
+        configured=$(< "$file")
+    fi
+    printf '%s\n' "$configured" | tr ';' '\n'
+}
+
+configure_builders() {
+    [[ ${#BUILDERS[@]} -gt 0 ]] || return 0
+    phase "Restricting builds to: ${BUILDERS[*]}"
+
+    local configured fqdn row uri host choice match selected_config
+    configured=$(configured_builders)
+    fqdn=$(hostname -f 2>/dev/null || hostname)
+    local -a specs=() hosts=() selected=()
+    while IFS= read -r row; do
+        row=${row#"${row%%[![:space:]]*}"}
+        [[ -n "$row" && "$row" != \#* ]] || continue
+        read -r uri _ <<< "$row"
+        host=${uri#*://}
+        host=${host#*@}
+        host=${host%%/*}
+        hosts+=("${host%%:*}")
+        specs+=("$row")
+    done <<< "$configured"
+
+    local allow_local=false i
+    for choice in "${BUILDERS[@]}"; do
+        if [[ "$choice" == "$THISHOST" || "$choice" == "$fqdn" ]]; then
+            allow_local=true
+            continue
         fi
+        match=""
+        for i in "${!hosts[@]}"; do
+            host=${hosts[$i]}
+            if [[ "$choice" == "$host" || ( "$choice" != *.* && "$choice" == "${host%%.*}" ) ]]; then
+                [[ -z "$match" || "$match" == "$host" ]] || die "--build-on '$choice' is ambiguous; use a fully qualified builder name"
+                match=$host
+                if ! contains "${specs[$i]}" "${selected[@]}"; then
+                    selected+=("${specs[$i]}")
+                fi
+            fi
+        done
+        [[ -n "$match" ]] || die "--build-on '$choice' is not a configured builder on this machine (remote builders: ${hosts[*]})"
     done
+
+    selected_config=$(IFS=';'; printf '%s' "${selected[*]}")
+    BUILD_ARGS=(--builders "$selected_config")
+    if [[ "$allow_local" != "true" ]]; then
+        BUILD_ARGS+=(--max-jobs 0)
+    fi
+}
+
+build_closure() {
+    local n="$1" name="$2" attr="$3" out="$ROOTS/$4"
+    echo "    Building ${name}..."
+    run nix build "$attr" --out-link "$out" "${BUILD_ARGS[@]}" "${NIX_ARGS[@]}"
+    CLOSURES[n]=$(readlink "$out")
+    echo "    ${name}: ${CLOSURES[n]}"
 }
 
 do_build() {
-    phase "Building: $(selected_names)"
+    local kind=Building n i name host out_name
+    if [[ "$MODE" == hm ]]; then kind="Building Home Manager"; fi
+    phase "$kind: $(selected_names)"
     add_all
     mkdir -p "$ROOTS"
 
-    local n i name
+    if [[ "$MODE" == system ]]; then
+        for n in "${!HOSTS[@]}"; do
+            host=${HOSTS[$n]}
+            build_closure "$n" "$host" "$(system_build_attr "$host")" "$host"
+        done
+        return
+    fi
     for n in "${!SELECTED[@]}"; do
         i="${SELECTED[$n]}"
         name="${PROFILES[$i]}"
-        echo "    Building ${name}..."
-        run nix build ".#homeConfigurations.\"${name}\".activationPackage" \
-            --out-link "${ROOTS}/${name}" "${NIX_ARGS[@]}"
-        CLOSURES[n]=$(readlink "${ROOTS}/${name}")
-        echo "    ${name}: ${CLOSURES[n]}"
+        out_name=$name
+        if [[ "$MODE" == hm ]]; then out_name=${PROFILE_HOSTS[$i]}; fi
+        build_closure "$n" "$name" ".#homeConfigurations.\"${name}\".${PROFILE_OUTPUT}" "$out_name"
     done
-
     build_system_profile
+}
+
+inhibit_attic() {
+    [[ -n "$ATTIC_FILE" && -d "$(dirname -- "$ATTIC_FILE")" ]] || return 0
+    # Claim the marker under noclobber so another run's marker is not removed.
+    if ! (set -o noclobber; : > "$ATTIC_FILE"); then
+        die "cannot claim Attic inhibit marker (already exists or is inaccessible): $ATTIC_FILE"
+    fi
+    ATTIC_HELD=true
+}
+
+push_attic() {
+    if [[ -z "$ATTIC_FILE" || "$DO_CACHE_PUSH" != true || "$DO_OFFLINE" == true ]]; then return 0; fi
+    command -v attic-push-closure >/dev/null || return 0
+    local closures=("${CLOSURES[@]}")
+    if [[ -n "$SYSTEM_PROFILE" ]]; then closures+=("$SYSTEM_PROFILE"); fi
+    phase "Pushing ${#closures[@]} closure(s) to Attic"
+    run attic-push-closure "${closures[@]}" || echo "    Warning: Attic push failed (non-fatal)" >&2
+}
+
+release_attic() {
+    if [[ "$ATTIC_HELD" == true ]]; then
+        rm -f -- "$ATTIC_FILE"
+        ATTIC_HELD=false
+    fi
 }
 
 # A profile can come with a system profile: what its host needs in place as
@@ -770,30 +1090,45 @@ build_system_profile() {
     fi
     echo "    Building the system profile of ${THISHOST}..."
     run nix build ".#systemConfigs.\"${THISHOST}\"" \
-        --out-link "${ROOTS}/system-${THISHOST}" "${NIX_ARGS[@]}"
+        --out-link "${ROOTS}/system-${THISHOST}" "${BUILD_ARGS[@]}" "${NIX_ARGS[@]}"
     SYSTEM_PROFILE=$(readlink "${ROOTS}/system-${THISHOST}")
     SYSTEM_INSTALLER="${SYSTEM_PROFILE}/${installer}"
     echo "    system profile: ${SYSTEM_PROFILE}"
 }
 
 # Remote copies enforce require-sigs on the target, and paths built here carry
-# no signature the target trusts. Sign the closure with the key the flake names
-# for its profile (the target lists the public half in trusted-public-keys),
-# then copy. NARs travel uncompressed; ssh compression helps on slow links.
-copy_closure() {
-    local n="$1" addr="$2"
-    local name="${PROFILES[${SELECTED[$n]}]}" closure="${CLOSURES[$n]}"
-    local copy_args=()
-
+# no signature the target trusts. Sign before copying: the checkout can name
+# a system root key or a validated key for a standalone profile.
+copy_built_closure() {
+    local addr="$1" name="$2" closure="$3" key="$4" copy_args=()
     if [[ "$DO_CHECK_SIGS" != "true" ]]; then
         copy_args+=(--no-check-sigs)
-    elif [[ -n "${SIGNING_KEYS[n]:-}" ]]; then
+    elif [[ -n "$SYSTEM_SIGNING_KEY" ]]; then
+        if [[ -e "$SYSTEM_SIGNING_KEY" ]]; then
+            run sudo "$SIGNING_NIX" store sign --key-file "$SYSTEM_SIGNING_KEY" --recursive "$closure"
+        else
+            echo "    Warning: signing key $SYSTEM_SIGNING_KEY not found; the target must already trust the closure." >&2
+        fi
+    elif [[ -n "$key" ]]; then
         echo "    Signing the closure of ${name}..."
-        run nix store sign --key-file "${SIGNING_KEYS[n]}" --recursive "$closure"
+        run nix store sign --key-file "$key" --recursive "$closure"
     fi
 
     echo "    Copying ${name} to ${addr}..."
     run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"
+}
+
+copy_closure() {
+    local n="$1" addr="$2"
+    copy_built_closure "$addr" "${PROFILES[${SELECTED[$n]}]}" "${CLOSURES[$n]}" "${SIGNING_KEYS[n]:-}"
+}
+
+configure_session() {
+    if [[ -t 0 ]]; then
+        TARGET_SESSION=(ssh -t)
+    else
+        TARGET_SESSION=(ssh -T -n -o BatchMode=yes)
+    fi
 }
 
 # The installer says whether its profile is in place: --check exits 0 and
@@ -824,13 +1159,11 @@ activate_profile() {
 
     if t=$(target_index "${PROFILE_HOSTS[$i]}"); then
         login="${TARGET_LOGINS[$t]}"
-        # A terminal lets sudo on the target ask for a password; without one,
-        # ssh must not wait for input at all.
-        if [[ -t 0 ]]; then
-            session=(ssh -t "${TARGET_ADDRS[$t]}")
-        else
-            session=(ssh -T -n -o BatchMode=yes "${TARGET_ADDRS[$t]}")
+        if [[ ! -t 0 && "$PROFILE_OUTPUT" == switchPackage ]]; then
+            echo "    Noninteractive remote HM activation: any target secret refresh requires existing noninteractive sudo authorization." >&2
         fi
+        configure_session
+        session=("${TARGET_SESSION[@]}" "${TARGET_ADDRS[$t]}")
     else
         # The machine's own id: one from the store cannot ask the host's
         # directory services for the name of an account that is not in
@@ -841,24 +1174,28 @@ activate_profile() {
         as_owner=(sudo -H -u "$owner")
     fi
 
+    local -a arguments=(activate "$closure" "${PROFILE_COMMAND[@]}")
     # The script in ACTIVATE is shown by its name, not printed in full.
     # shellcheck disable=SC2016
-    shown=("${session[@]}" "${as_owner[@]}" sh -c '"$ACTIVATE"' activate "$closure")
+    shown=("${session[@]}" "${as_owner[@]}" sh -c '"$ACTIVATE"' "${arguments[@]}")
     echo "    Activating ${name} as ${owner}..."
     echo "    \$ ${shown[*]}"
     if [[ ${#session[@]} -gt 0 ]]; then
-        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure")"
+        "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}")"
     else
-        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"
+        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" "${arguments[@]}"
     fi
 }
 
 do_switch() {
-    if [[ "$DO_SWITCH" != "true" ]]; then
-        return 0
-    fi
+    [[ "$DO_SWITCH" == true || "$DO_BOOT" == true ]] || return 0
+    if [[ "$MODE" == system ]]; then deploy_systems; return; fi
 
-    phase "Switching: $(selected_names)"
+    if [[ "$MODE" == hm ]]; then
+        phase "Switching Home Manager: $(selected_names)"
+    else
+        phase "Switching: $(selected_names)"
+    fi
 
     # Everything is in place on every host before the first activation.
     local n t
@@ -884,33 +1221,51 @@ main() {
     FLAKE_DIR="$(CDPATH='' cd -- "$FLAKE_DIR" && pwd -P)"
     LABEL="$(basename -- "$FLAKE_DIR")"
     cd -- "$FLAKE_DIR"
+    if [[ -n "$SYSTEM_SIGNING_KEY" ]]; then check_key_location "$SYSTEM_SIGNING_KEY"; fi
     check_no_conflicts
 
-    if [[ "$DO_LIST" == "true" ]]; then
-        list_profiles
-        exit 0
-    fi
-
-    if [[ "$VERBOSE" == "true" ]]; then
-        set -x
-    fi
+    if [[ "$VERBOSE" == "true" ]]; then set -x; fi
 
     trap report_failure EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ "$DO_LIST" == true || "$DO_QUERY" == true ]]; then
+        load_inventory
+        if [[ "$DO_LIST" == true ]]; then
+            if [[ "$MODE" == system ]]; then list_systems; else list_profiles; fi
+        else
+            query_systems
+        fi
+        return
+    fi
 
     do_resock
     resolve_targets
     do_git_sync
-    load_profiles
-    select_profiles
+    load_inventory
+    if [[ "$MODE" != profiles ]]; then expand_host_groups; fi
+    if [[ "$MODE" == system ]]; then
+        PHASE="Selecting systems: ${HOSTS[*]}"
+    else
+        PHASE="Selecting the profiles of: ${HOSTS[*]}"
+    fi
+    validate_host_selection
+    resolve_deploy_targets
+    if [[ "$MODE" != system ]]; then select_profiles; fi
+    configure_builders
     check_signing_keys
 
     do_refresh
     do_rekey
+    inhibit_attic
     do_build
+    push_attic
+    release_attic
     do_switch
     commit_and_push
 
-    if [[ "$DO_SWITCH" == "true" ]]; then
+    if [[ "$DO_SWITCH" == true || "$DO_BOOT" == true ]]; then
         echo "==> Done!"
     else
         echo "==> Done! Built only: nothing was activated (-s activates)."

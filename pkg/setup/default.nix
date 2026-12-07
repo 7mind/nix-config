@@ -11,17 +11,16 @@ in
 writeShellApplication {
   name = "setup";
   runtimeInputs = tools;
-  # setup.sh names three things that are put in here, each as one shell word:
-  # the part of PATH that the line above adds, and the two functions it hands
-  # to nix eval (files of their own, so that tests/default.nix can apply them).
+  # Embed the tools path and the nix eval --apply functions as shell words.
   text = builtins.replaceStrings
-    [ "@tools@" "@metaLines@" "@signingKeyLine@" ]
+    [ "@tools@" "@metaLines@" "@signingKeyLine@" "@hostLines@" ]
     (map lib.escapeShellArg [
       (lib.makeBinPath tools)
       (builtins.readFile ./meta-lines.nix)
       (builtins.readFile ./signing-key-line.nix)
+      (builtins.readFile ./host-lines.nix)
     ])
-    (builtins.readFile ./setup.sh);
+    (builtins.readFile ./system.sh + "\n" + builtins.readFile ./setup.sh);
   # Only the syntax check is part of the build. ShellCheck runs in the flake
   # check (tests/default.nix): a newer ShellCheck with a new finding must fail
   # that check, not keep a checkout from building the tool that deploys it.
@@ -30,5 +29,5 @@ writeShellApplication {
     ${stdenv.shellDryRun} "$target"
     runHook postCheck
   '';
-  meta.description = "Build and deploy the standalone Home Manager profiles of a configuration flake";
+  meta.description = "Build and deploy systems and Home Manager profiles from a configuration flake";
 }

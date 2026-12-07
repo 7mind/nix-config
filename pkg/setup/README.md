@@ -1,20 +1,34 @@
 # setup
 
-Builds and deploys the standalone Home Manager profiles of a configuration
-flake: every profile of a host, each activated as its own Unix account, on the
-machine it runs on or on another one over ssh. `setup --help` lists the options.
+Builds and deploys a configuration flake, locally or over SSH. `setup --help`
+lists the options. The default builds each selected host’s standalone Home
+Manager profiles. `--system` builds NixOS and nix-darwin systems, and `--hm-only`
+selects the invoking user’s persistent Home Manager profile.
 
 It prints the git, nix, ssh and sudo commands that change something before it
 runs them, and what those commands print stays on the terminal. Lookups (`nix
 eval` of the metadata, `git rev-parse` and the like) are not printed.
 
-This is the Home Manager half of a deployment. Switching NixOS and nix-darwin
-systems, staging for the next boot, querying hosts, choosing builders, host
-groups and address overrides, the attic cache, unlocking the master key and
-submodules are not in it. Profiles are activated with Home Manager's own
-`activate`; setup does not run `switch-home` (`lib/home-switch.nix`), through
-which a NixOS host with the persistent Home Manager integration switches a
-profile.
+With `--system`, `-s` updates the system generation and activates the built
+closure; `-b` sets up the next boot on Linux and only builds Darwin targets.
+Linux system deployments over SSH use root; Darwin uses `sudo` on the target.
+`--list` lists hosts, `--query` probes their running systems without switching,
+and `+GROUP` expands to the group’s hosts on the invoking machine’s platform.
+In `--hm-only` mode the group is the invoking username.
+
+Profiles use Home Manager’s own `activate` by default. `--switch-package`
+(and `--hm-only`) instead builds and runs `switchPackage/bin/switch-home`.
+On an integrated NixOS host it refreshes target secrets before selecting the
+persistent profile; a full NixOS switch must have installed the integration.
+`--hm-only` cannot be combined with `--boot` or `--rekey`.
+
+`-t [USER@]ADDR` discovers the host to build or switch in a Home Manager mode.
+`--host-override HOST=[USER@]ADDR` routes a selected remote host during a switch
+or boot and refuses a different hostname. `--query` also honors the address.
+Without a configured address,
+`--allow-short-host` explicitly permits SSH by short name. Remote activation
+uses a PTY with terminal stdin; in batch mode, SSH and any target sudo must
+already be authorized noninteractively.
 
 ## Running it from a configuration flake
 
@@ -36,7 +50,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # a flake reference.
 cd -- "$root"
 exec nix --extra-experimental-features 'nix-command flakes' --option warn-dirty false \
-  run .#setup -- --flake-dir "$root" "$@"
+  run --no-write-lock-file .#setup -- --flake-dir "$root" "$@"
 ```
 
 What follows from starting it through the flake:
@@ -62,14 +76,19 @@ Without a launcher: `nix run .#setup -- -s` in the checkout, or anywhere with
 
 | Output | Read | Content |
 | --- | --- | --- |
-| `homeMeta.<profile>` | on every run | `hostname`, `username`, and optionally `signingKey`, `systemProfile` (below) |
-| `homeConfigurations.<profile>.activationPackage` | for each selected profile | built here; its `activate` runs as the profile's account |
+| `hostMeta.<hostname>` | `--system` | `platform` (`linux` or `darwin`), `group`, and optionally `fqn` |
+| `nixosConfigurations.<hostname>.config.system.build.toplevel` | for each selected Linux system | the NixOS closure |
+| `darwinConfigurations.<hostname>.system` | for each selected Darwin system | the nix-darwin closure |
+| `agenix-rekey-hosts.<hostname>.<system>.rekey` | `--system --rekey` without a policy program | the host’s agenix-rekey app |
+| `homeMeta.<profile>` | profile modes | `hostname`, `username`, `platform` for `--hm-only` group expansion, and optionally `signingKey` or `systemProfile` (below) |
+| `homeConfigurations.<profile>.activationPackage` | for each selected profile, by default | built here; its `activate` runs as the profile's account |
+| `homeConfigurations.<profile>.switchPackage` | for each selected profile with `--switch-package` or `--hm-only` | built instead of `activationPackage`; its `bin/switch-home /etc/smind/home-manager /etc/NIXOS` runs as the profile's account |
 | `agenix-rekey-homes.<profile>.<system>.rekey` | with `--rekey` | the agenix-rekey app configured for that one profile |
 | `systemConfigs.<hostname>` | for a selected profile of this host that has a `systemProfile` | a derivation that holds the installer |
 | `packages.<system>.setup` | after a sync that brought commits | the tool the checkout pins |
 
-`lib.mkFlake` provides `homeMeta` (without the optional attributes),
-`homeConfigurations`, `agenix-rekey-homes` and the package.
+`lib.mkFlake` provides the system and Home Manager outputs and the setup
+package; the optional Home Manager attributes are not added automatically.
 
 `homeMeta.<profile>`:
 
@@ -96,6 +115,28 @@ Without a launcher: `nix run .#setup -- -s` in the checkout, or anywhere with
   profile that names it. This attribute is read for all profiles at once, so it
   must not depend on a profile's configuration.
 
+## Checkout policy
+
+- `--rekey-with PROGRAM` delegates `--system --rekey` to a trusted checkout
+  program. It runs with the selected checkout as cwd and receives
+  `[--offline] -- HOST...`. Setup stages files before the hook and again
+  before building. The hook owns unlocking and cleaning up its master
+  identities; without one, rekey uses the configured agenix apps directly.
+- `--sign-with-sudo NIX FILE` uses the named system Nix executable and local
+  root-only key to sign closures before copying. The target still verifies
+  signatures; `--no-check-sigs` explicitly skips both signing and that check.
+  Keep the key file outside the checkout. A missing local key produces a
+  warning and lets the target decide whether it already trusts the closure. Without this option, profile-specific
+  signing uses `homeMeta` as described above.
+- `--attic FILE` uses the host’s `attic-push-closure` command and the configured
+  local inhibit marker to suppress per-build pushes. A pre-existing marker is
+  not replaced. `--no-cache` and `--offline` disable bulk publishing; the
+  marker is still used during builds when its parent directory exists.
+- Operations target the selected Git checkout, not a nested submodule.
+  `--no-git` disables sync, commit and push but still stages files for Nix.
+  With autosave enabled, commits only happen after a successful build and any
+  requested activation.
+
 ## What comes from where
 
 The package brings bash, coreutils, grep, sed, git and `resock` and puts them
@@ -112,14 +153,18 @@ ShellCheck is part of the flake check, not of the package's build: a newer
 ShellCheck with a new finding fails the check and leaves the tool buildable.
 
 Out-links of the builds are kept as GC roots under
-`${XDG_STATE_HOME:-~/.local/state}/nix-config/builds`.
+`${XDG_STATE_HOME:-~/.local/state}/nix-config/`: `builds` for standalone
+profiles, `home-builds` for `--hm-only`, and `system-builds` for `--system`.
+Repeat `--build-on HOST` to restrict the builds to the selected configured
+builders. A short name must identify a single remote builder; name the local
+host explicitly to allow local build jobs as well.
 
 ## Tests
 
 The flake check `setup` runs ShellCheck and `tests/test_setup.py` against the
 built package, with stand-ins for `nix`, `ssh`, `sudo`, `hostname` and `id`
-and a real git. The stand-in for `nix` does not apply the two functions that
-setup hands to `nix eval` (`meta-lines.nix`, `signing-key-line.nix`); what they
+and a real git. The stand-in for `nix` does not apply the functions that
+setup hands to `nix eval` (`host-lines.nix`, `meta-lines.nix`, `signing-key-line.nix`); what they
 make of a flake's metadata is asserted in `tests/default.nix`, when the check
 is evaluated. For work on `setup.sh`:
 

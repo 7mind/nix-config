@@ -47,6 +47,7 @@ case "$1" in
   eval)
     case "$3" in
       .#homeMeta) cat "$FIXTURE/home-meta" ;;
+      .#hostMeta) cat "$FIXTURE/host-meta" ;;
       .#homeMeta.*)
         profile=${3#*homeMeta.\"}
         cat "$FIXTURE/signing/${profile%%\"*}" 2>/dev/null || true ;;
@@ -77,13 +78,31 @@ case "$1" in
 esac
 INSTALLER
     chmod +x "$closure/activate" "$closure/installer"
+    if [[ "$2" == *.switchPackage ]]; then
+      mkdir -p "$closure/bin"
+      printf '#!%s\n' "$BASH" > "$closure/bin/switch-home"
+      cat >> "$closure/bin/switch-home" <<'SWITCH'
+[[ $# == 2 && "$1" == /etc/smind/home-manager && "$2" == /etc/NIXOS ]] || exit 64
+echo "switch-home as=${STUB_SUDO_USER:-self} via=${STUB_REMOTE:-local}" >> "$LOG"
+[[ ! -e "$FIXTURE/fail-switch-home" ]] || exit 23
+SWITCH
+      chmod +x "$closure/bin/switch-home"
+      rm "$closure/activate"
+    fi
     # Every closure holds every installer the metadata names, where it names it.
-    cut -f4 "$FIXTURE/home-meta" | while read -r installer; do
+    cut -f5 "$FIXTURE/home-meta" | while read -r installer; do
       if [[ -n "$installer" ]]; then
         mkdir -p "$closure/$(dirname "$installer")"
         cp "$closure/installer" "$closure/$installer"
       fi
     done
+    if [[ "$2" == .#nixosConfigurations.* || "$2" == .#darwinConfigurations.* ]]; then
+      mkdir -p "$closure/bin" "$closure/sw/bin"
+      for program in "$closure/bin/switch-to-configuration" "$closure/sw/bin/darwin-rebuild"; do
+        printf '#!%s\nprintf "system-activate %%s %%s as=%%s\\n" "$0" "$*" "${STUB_SUDO_USER:-self}" >> "$LOG"\n' "$BASH" > "$program"
+        chmod +x "$program"
+      done
+    fi
     while [[ $# -gt 0 ]]; do
       if [[ "$1" == --out-link ]]; then ln -sfn "$closure" "$2"; fi
       shift
@@ -111,6 +130,9 @@ INSTALLER
       echo "rekey retried" >> "$LOG"
     fi ;;
   copy) [[ ! -e "$FIXTURE/fail-copy" ]] || exit 1 ;;
+  config)
+    [[ "$2" == show && "$3" == builders ]] || exit 64
+    cat "$FIXTURE/builders" ;;
   store|flake) ;;
   *) echo "stand-in nix: unexpected call: $*" >&2; exit 64 ;;
 esac
@@ -126,6 +148,9 @@ address=$1
 shift
 if [[ "$1" == "hostname -s && id -un" ]]; then
   cat "$FIXTURE/remote/$address"
+elif [[ "$1" == 'if [ ! -e /run/current-system ];'* ]]; then
+  [[ -f "$FIXTURE/query/$address" ]] || exit 1
+  cat "$FIXTURE/query/$address"
 else
   STUB_REMOTE=$address exec sh -c "$1"
 fi
@@ -138,6 +163,8 @@ while [[ "$1" == -* ]]; do
   if [[ "$1" == -u ]]; then user=$2; shift; fi
   shift
 done
+if [[ "$1" == env && "$2" == nix-env ]] || [[ "$1" == nix-env ]]; then exit 0; fi
+if [[ "$1" == /fixture/system/nix ]]; then exit 0; fi
 STUB_SUDO_USER=$user exec "$@"
 """
 
@@ -146,6 +173,10 @@ cat "$FIXTURE/hostname"
 """
 
 # The machine's id: it knows a login that the id of the package would not.
+UNAME = r"""#!BASH
+if [[ "$1" == -s && -e "$FIXTURE/os" ]]; then cat "$FIXTURE/os"; else exec "$REAL_UNAME" "$@"; fi
+"""
+
 ID = r"""#!BASH
 if [[ "$*" == -un && -e "$FIXTURE/login" ]]; then
   cat "$FIXTURE/login"
@@ -174,7 +205,7 @@ class SetupCase(unittest.TestCase):
         self.log.write_text("")
         stand_ins = self.tmp / "bin"
         stand_ins.mkdir()
-        for name, text in (("nix", NIX), ("ssh", SSH), ("sudo", SUDO), ("hostname", HOSTNAME), ("id", ID)):
+        for name, text in (("nix", NIX), ("ssh", SSH), ("sudo", SUDO), ("hostname", HOSTNAME), ("id", ID), ("uname", UNAME)):
             (stand_ins / name).write_text(text.replace("#!BASH", "#!" + shutil.which("bash"), 1))
             (stand_ins / name).chmod(0o755)
         (self.fixture / "hostname").write_text("here\n")
@@ -190,6 +221,7 @@ class SetupCase(unittest.TestCase):
             "FIXTURE": str(self.fixture),
             "SETUP_PACKAGE": str(PACKAGE),
             "REAL_ID": shutil.which("id"),
+            "REAL_UNAME": shutil.which("uname"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -210,7 +242,7 @@ class SetupCase(unittest.TestCase):
         """What the flake's homeMeta says; installers maps a profile to its system profile's installer."""
         installers = installers or {}
         (self.fixture / "home-meta").write_text("".join(
-            f"{name}\t{user}\t{host}\t{installers.get(name, '')}\n" for name, user, host in (
+            f"{name}\t{user}\t{host}\tlinux\t{installers.get(name, '')}\n" for name, user, host in (
                 (f"{ME}@here-x86_64", ME, "here"),
                 ("other@here-x86_64", "other", "here"),
                 ("deploy@far-x86_64", "deploy", "far"),
@@ -349,6 +381,47 @@ class LocalDeployment(SetupCase):
         # An activation gets the PATH setup was started with behind its account's
         # profile, without the programs the package brings for itself.
         self.assertEqual(self.calls("activation-path"), 2 * [self.activation_path()])
+
+    def test_switch_package_builds_without_activation_until_switch_is_requested(self):
+        self.setup("-n", "--switch-package", "-u", ME)
+        builds = self.calls("nix build")
+        self.assertEqual(len(builds), 1)
+        self.assertIn(".switchPackage", builds[0])
+        self.assertEqual(self.calls("switch-home") + self.calls("activate"), [])
+
+        self.log.write_text("")
+        self.setup("-n", "-s", "--switch-package", "-u", ME)
+        self.assertIn(".switchPackage", self.calls("nix build")[0])
+        self.assertEqual(self.calls("switch-home"), ["switch-home as=self via=local"])
+        self.assertEqual(self.calls("activate"), [])
+
+    def test_build_on_restricts_profile_and_system_builds_to_the_selected_builder(self):
+        chosen = "ssh-ng://root@worker.example:2222 x86_64-linux /keys/builder 2 1"
+        builders_file = self.fixture / "machines"
+        builders_file.write_text(f"# fixture\n  {chosen}\nssh://other.example aarch64-linux\n")
+        (self.fixture / "builders").write_text(f"@{builders_file}\n")
+        self.declare_profiles({f"{ME}@here-x86_64": "bin/system-installer"})
+        self.setup("-n", "--offline", "-u", ME, "--build-on", "worker")
+        builds = [shlex.split(call) for call in self.calls("nix build")]
+        self.assertEqual(len(builds), 2)
+        for build in builds:
+            self.assertEqual(build[build.index("--builders") + 1], chosen)
+            self.assertEqual(build[build.index("--max-jobs") + 1], "0")
+            self.assertIn("--offline", build)
+
+    def test_build_on_keeps_local_jobs_only_if_requested(self):
+        chosen = "ssh-ng://root@worker.example x86_64-linux"
+        (self.fixture / "builders").write_text(f"{chosen}; ssh://other.example aarch64-linux\n")
+        self.setup("-n", "-u", ME, "--build-on=worker.example", "--build-on", "here")
+        build = shlex.split(self.calls("nix build")[0])
+        self.assertEqual(build[build.index("--builders") + 1], chosen)
+        self.assertNotIn("--max-jobs", build)
+
+    def test_build_on_rejects_an_ambiguous_or_unknown_builder_before_building(self):
+        (self.fixture / "builders").write_text("ssh://worker.one x86_64-linux; ssh://worker.two x86_64-linux\n")
+        self.assertIn("is ambiguous", self.setup("-n", "--build-on", "worker", status=1))
+        self.assertIn("is not a configured builder", self.setup("-n", "--build-on", "unknown", status=1))
+        self.assertEqual(self.calls("nix build"), [])
 
     def test_who_runs_setup_is_what_the_machine_says_not_what_the_package_can_look_up(self):
         # An account that only the host's directory service knows: the id that
@@ -566,6 +639,38 @@ class RemoteDeployment(SetupCase):
         self.assertTrue(all(call.startswith("ssh -T -n -o BatchMode=yes deploy@far-address ") for call in sessions), sessions)
         self.assertEqual(len(self.calls("sudo -H -u other sh -c")), 1)
 
+    def test_host_override_routes_the_named_host_only_when_switching(self):
+        self.setup("-n", "far", "--host-override=far=deploy@far-address", "-u", "deploy")
+        self.assertEqual(self.calls("ssh"), [])
+        self.log.write_text("")
+        self.setup("-n", "-s", "far", "--host-override", "far=deploy@far-address", "-u", "deploy")
+        self.assertEqual(len(self.calls("nix copy")), 1)
+        self.assertEqual(len(self.calls("activate")), 1)
+        self.assertIn("via=deploy@far-address", self.calls("activate")[0])
+
+    def test_host_override_for_the_local_host_leaves_activation_local(self):
+        self.setup("-n", "-s", "--host-override=here=deploy@far-address", "-u", ME)
+        self.assertEqual(self.calls("ssh") + self.calls("nix copy"), [])
+        self.assertIn("via=local", self.calls("activate")[0])
+
+    def test_host_override_mismatching_ssh_identity_refuses_to_build_or_deploy(self):
+        (self.fixture / "remote" / "wrong-address").write_text("elsewhere\nalice\n")
+        output = self.setup("-n", "-s", "far", "elsewhere", "--host-override", "far=wrong-address", status=1)
+        self.assertIn("expected host 'far', but wrong-address reports 'elsewhere'", output)
+        self.assertEqual(self.calls("nix build") + self.calls("nix copy") + self.calls("activate"), [])
+
+    def test_remote_switch_package_copies_the_persistent_closure_and_propagates_failure(self):
+        (self.fixture / "fail-switch-home").touch()
+        (self.checkout / "change").touch()
+        head = self.git(self.checkout, "rev-parse", "HEAD")
+        self.setup("-np", "-s", "--switch-package", "-t", "deploy@far-address", "-u", "deploy", status=23)
+        self.assertEqual(len(self.calls("nix build")), 1)
+        self.assertIn(".switchPackage", self.calls("nix build")[0])
+        self.assertIn(".switchPackage", self.calls("nix copy")[0])
+        self.assertEqual(self.calls("switch-home"), ["switch-home as=self via=deploy@far-address"])
+        self.assertEqual(self.calls("activate"), [])
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), head)
+
     def test_without_switch_the_target_is_only_asked_and_its_profiles_built(self):
         self.setup("-n", "-t", "deploy@far-address")
         self.assertEqual(len(self.calls("ssh")), 1)
@@ -629,6 +734,139 @@ class RemoteDeployment(SetupCase):
         self.setup("-n", "-s", "here", "-t", "deploy@far-address", "-u", ME, "-u", "deploy")
         self.assertEqual([call.split()[2:4] for call in self.calls("activate")],
                          [["as=self", "via=local"], ["as=self", "via=deploy@far-address"]])
+
+
+class SystemDeployment(SetupCase):
+    def setUp(self):
+        super().setUp()
+        (self.fixture / "os").write_text("Linux\n")
+        (self.fixture / "host-meta").write_text(
+            "here\tlinux\tfleet\t\nfar\tlinux\tfleet\tfar.example\nmac\tdarwin\tfleet\tmac.example\n")
+        (self.fixture / "remote" / "root@far.example").write_text("far\nroot\n")
+        (self.fixture / "remote" / "mac.example").write_text("mac\nadmin\n")
+
+    def test_build_only_expands_the_current_platform_in_a_group_and_builds_no_homes(self):
+        self.setup("--system", "-n", "+fleet")
+        builds = self.calls("nix build")
+        self.assertEqual(len(builds), 2)
+        self.assertTrue(all(".config.system.build.toplevel" in call for call in builds))
+        self.assertEqual(self.calls("ssh") + self.calls("sudo"), [])
+
+    def test_local_nixos_switch_and_boot_set_the_profile_and_run_the_matching_action(self):
+        for option, action in [("-s", "switch"), ("-b", "boot")]:
+            with self.subTest(action=action):
+                self.log.write_text("")
+                self.setup("--system", "-n", option)
+                sudo = self.calls("sudo")
+                self.assertEqual(len(sudo), 2)
+                self.assertIn("nix-env -p /nix/var/nix/profiles/system --set", sudo[0])
+                self.assertTrue(sudo[1].endswith(f"/bin/switch-to-configuration {action}"), sudo[1])
+                self.assertEqual(self.calls("nix copy"), [])
+
+    def test_darwin_builds_system_and_does_not_activate_for_boot(self):
+        (self.fixture / "hostname").write_text("mac\n")
+        self.setup("--system", "-n", "-b")
+        self.assertIn('.#darwinConfigurations.\\"mac\\".system', self.calls("nix build")[0])
+        self.assertEqual(self.calls("sudo") + self.calls("ssh") + self.calls("system-activate"), [])
+        self.log.write_text("")
+        self.setup("--system", "-n", "-s")
+        self.assertEqual(len(self.calls("system-activate")), 1)
+        self.assertIn("activate as=root", self.calls("system-activate")[0])
+
+    def test_remote_linux_uses_checked_root_route_signs_then_copies_before_activation(self):
+        stub = self.tmp / "bin" / "nix-env"
+        stub.write_text(f'#!{shutil.which("bash")}\nprintf "profile-set %s\\n" "$*" >> "$LOG"\n')
+        stub.chmod(0o755)
+        key = self.tmp / "sign-key"
+        key.touch()
+        self.setup("--system", "-n", "-s", "far", "--sign-with-sudo", "/fixture/system/nix", str(key))
+        log = self.calls()
+        sign = next(call for call in log if call.startswith("sudo /fixture/system/nix store sign"))
+        copy, = self.calls("nix copy")
+        self.assertIn("ssh-ng://root@far.example", copy)
+        self.assertLess(log.index(sign), log.index(copy))
+        self.assertLess(log.index(copy), log.index(self.calls("profile-set")[0]))
+        self.assertIn("switch as=self", self.calls("system-activate")[0])
+
+    def test_explicit_root_signing_key_in_the_checkout_is_rejected_before_staging(self):
+        inside = self.checkout / "sign-key"
+        inside.write_text("inert fixture file\n")
+        alias = self.tmp / "alias"
+        alias.symlink_to(inside)
+        for path in (inside, alias):
+            with self.subTest(path=path):
+                out = self.setup("--system", "--list", "--sign-with-sudo", "/fixture/system/nix", str(path), status=1)
+                self.assertIn("is inside the checkout", out)
+                self.assertEqual(self.git(self.checkout, "diff", "--cached", "--name-only"), "")
+                self.assertEqual(self.calls(), [])
+
+    def test_remote_darwin_selects_the_copied_profile_and_activates_it_as_root(self):
+        self.setup("--system", "-n", "-ncs", "-s", "mac")
+        self.assertIn("ssh-ng://mac.example", self.calls("nix copy")[0])
+        first, second = self.calls("sudo")
+        self.assertIn("sudo -H --preserve-env=PATH env nix-env -p /nix/var/nix/profiles/system --set", first)
+        self.assertTrue(second.endswith("/sw/bin/darwin-rebuild activate"), second)
+        self.assertIn("activate as=root", self.calls("system-activate")[0])
+
+    def test_linux_target_must_report_the_expected_root_login(self):
+        (self.fixture / "remote" / "root@far.example").write_text("far\nother\n")
+        self.assertIn("requires root SSH", self.setup("--system", "-n", "-s", "far", status=1))
+        self.assertEqual(self.calls("nix build") + self.calls("nix copy") + self.calls("system-activate"), [])
+
+    def test_system_rekey_hook_receives_selected_hosts_and_failure_stops_build(self):
+        hook = self.tmp / "rekey-policy"
+        hook.write_text(f'#!{shutil.which("bash")}\nprintf "rekey-policy %s %s\\n" "$PWD" "$*" >> "$LOG"\nexit 17\n')
+        hook.chmod(0o755)
+        self.setup("--system", "-n", "--offline", "-k", "--rekey-with", str(hook), "far", status=17)
+        self.assertEqual(self.calls("rekey-policy"), [f"rekey-policy {self.checkout} --offline -- far"])
+        self.assertEqual(self.calls("nix build"), [])
+
+    def test_query_reports_a_remote_host_and_an_unreachable_one_without_builds(self):
+        (self.fixture / "query").mkdir()
+        (self.fixture / "query" / "far.example").write_text("fixture-version\tfixture-time\tfixture-uptime\n")
+        output = self.setup("--system", "--query")
+        self.assertRegex(output, r"far\s+linux\s+fleet\s+far.example\s+fixture-version\s+fixture-time\s+fixture-uptime")
+        self.assertRegex(output, r"mac\s+darwin\s+fleet\s+mac.example\s+unreachable")
+        self.assertEqual(self.calls("nix build") + self.calls("sudo"), [])
+
+    def test_invalid_activation_modes_are_rejected_before_nix(self):
+        self.assertIn("mutually exclusive", self.setup("--system", "-s", "-b", status=1))
+        self.assertIn("--hm-only is incompatible", self.setup("--system", "--hm-only", "-k", status=1))
+        self.assertEqual(self.calls(), [])
+
+    def test_family_hm_filters_current_user_and_uses_switch_package_without_system_evaluation(self):
+        self.setup("--system", "--hm-only", "-n", "-s", f"+{ME}")
+        builds = self.calls("nix build")
+        self.assertEqual(len(builds), 1)
+        self.assertIn(f'{ME}@here-x86_64', builds[0])
+        self.assertIn(".switchPackage", builds[0])
+        self.assertEqual(self.calls("switch-home"), ["switch-home as=self via=local"])
+        self.assertNotIn("hostMeta", self.log.read_text())
+
+    def test_attic_inhibits_builds_and_bulk_pushes_only_when_enabled(self):
+        inhibit = self.tmp / "inhibit"
+        attic = self.tmp / "bin" / "attic-push-closure"
+        attic.write_text(f'#!{shutil.which("bash")}\n[[ -f "{inhibit}" && $# == 1 ]] || exit 66\nprintf "attic %s\\n" "$1" >> "$LOG"\n')
+        attic.chmod(0o755)
+        self.setup("--system", "-n", "--attic", str(inhibit))
+        self.assertFalse(inhibit.exists())
+        self.assertEqual(len(self.calls("attic")), 1)
+        self.log.write_text("")
+        self.setup("--system", "-n", "--attic", str(inhibit), "--no-cache")
+        self.assertFalse(inhibit.exists())
+        self.assertEqual(self.calls("attic"), [])
+        self.log.write_text("")
+        self.setup("--system", "-n", "--attic", str(inhibit), "--offline")
+        self.assertFalse(inhibit.exists())
+        self.assertEqual(self.calls("attic"), [])
+        (self.fixture / "fail-build").touch()
+        self.setup("--system", "-n", "--attic", str(inhibit), status=1)
+        self.assertFalse(inhibit.exists())
+        inhibit.write_text("active other run\n")
+        self.log.write_text("")
+        self.assertIn("already exists", self.setup("--system", "-n", "--attic", str(inhibit), status=1))
+        self.assertEqual(inhibit.read_text(), "active other run\n")
+        self.assertEqual(self.calls("nix build"), [])
 
 
 class Restart(SetupCase):
