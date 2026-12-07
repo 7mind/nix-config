@@ -133,6 +133,13 @@ class PullPlanningTests(unittest.TestCase):
         self.assertFalse(plan.complete)
         self.assertEqual(plan.issues, (f"lock graph of {self.checkout}: input 'library' of lock node provider: Invalid lock follows path False",))
 
+    def test_unreadable_lock_graph_names_the_root_reference(self):
+        pull, _, _ = self.planner({}, {})
+        plan = pull.plan("root", self.root, (), {})
+        self.assertFalse(plan.complete)
+        self.assertEqual(len(plan.issues), 1)
+        self.assertTrue(plan.issues[0].startswith(f"lock graph of {self.checkout}: Missing or invalid lock graph"), plan.issues[0])
+
     def test_traverses_readonly_and_excluded_nodes_and_follows(self):
         graph = lock({"readonly": node("readonly", {"child": "writable"}, None),
                       "writable": node("writable", {}, None),

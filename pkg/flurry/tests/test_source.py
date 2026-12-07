@@ -95,7 +95,9 @@ class SourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(FlurryError, "Credentials in source URLs are forbidden") as refusal:
                     parse_source(value, Path.cwd())
                 self.assertNotIn("MOCK", str(refusal.exception))
-        for value in ("hg+ssh://hg@example.com/repository", {"type": "tarball", "url": "https://user:MOCK@example.com/archive.tar.gz"}):
+        # Not URLs with credentials: a user name alone over SSH, an attribute set Flurry never reads, a path that starts with "//".
+        for value in ("hg+ssh://hg@example.com/repository", {"type": "tarball", "url": "https://user:MOCK@example.com/archive.tar.gz"},
+                      "//account:name@directory/flake"):
             with self.subTest(value=value):
                 self.assertIsNone(parse_source(value, Path.cwd()))
 

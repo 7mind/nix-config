@@ -171,6 +171,11 @@ class WorkspaceTests(unittest.TestCase):
              f"{local}: repositories.dep: path '..' escapes workspace children"),
             ({base: 'gitlab_hosts = ["gitlab.example.com"]\n', local: 'gitlab_hosts = ["bad host"]\n'}, (),
              f"{local}: gitlab_hosts entry 'bad host': "),
+            # Both colliding paths come from the base file; the overlay only adds an unrelated setting.
+            ({base: '[repositories.aaa]\npath = "bbb"\n[repositories.bbb]\n', local: '[repositories.bbb]\nsource = "github:example/bbb"\n'}, (),
+             f"{base}: repositories.bbb: path {self.root / 'bbb'} is already configured as repositories.aaa in {base}"),
+            ({base: '[repositories.aaa]\n', local: '[repositories.bbb]\npath = "aaa"\n'}, (),
+             f"{local}: repositories.bbb: path {self.root / 'aaa'} is already configured as repositories.aaa in {base}"),
         ):
             with self.subTest(expected=expected):
                 for file in (base, local):

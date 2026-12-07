@@ -149,8 +149,8 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
         raise FlurryError(f"Malformed source URL: {error}") from error
     if parsed.scheme == "indirect":
         raise FlurryError("Registry source resolution is unsupported; use an explicit Git source")
-    # Whatever fetches it: a URL that Flurry reads, prints or hands to Nix carries no secret.
-    if parsed.password is not None or (parsed.username is not None and parsed.scheme.rpartition("+")[2] in ("http", "https")):
+    # Whatever fetches it: a URL that Flurry reads, prints or hands to Nix carries no secret. Without a scheme it is a path.
+    if parsed.scheme and (parsed.password is not None or (parsed.username is not None and parsed.scheme.rpartition("+")[2] in ("http", "https"))):
         raise FlurryError("Credentials in source URLs are forbidden; use a credential helper or SSH")
     if parsed.scheme in NON_GIT_SCHEMES:
         return None

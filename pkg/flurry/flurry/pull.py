@@ -272,7 +272,8 @@ class Pull:
                 raise FlurryError(f"Unknown root name {root_ref!r}: neither a flake directory in {root} nor a configured repository; "
                                   "use an existing local flake or an explicit source reference")
             metadata = self._metadata(reference, local and (candidate / "flake.lock").is_file())
-            sources, closure_issues, skipped = self._closure(metadata.get("locks"), candidate if local else root)
+            with error_context(redact(f"lock graph of {reference}")):
+                sources, closure_issues, skipped = self._closure(metadata.get("locks"), candidate if local else root)
             issues.extend(redact(f"lock graph of {reference}: {issue}") for issue in closure_issues)
             warnings.extend(skipped)
             if not local:

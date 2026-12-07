@@ -69,8 +69,9 @@ class LockGraph:
         for part in reference:
             children = self._inputs(current)
             if part not in children:
-                raise FlurryError(f"Unresolved lock follows {'/'.join(key)} in {self.path}")
-            current = self._resolve(children[part], visiting | {key})
+                raise FlurryError(f"Unresolved lock follows {'/'.join(key)} in {self.path}: lock node {current!r} has no input {part!r}")
+            with error_context(f"input {part!r} of lock node {current!r}"):
+                current = self._resolve(children[part], visiting | {key})
         return current
 
     def children(self, key: str) -> dict[str, str]:

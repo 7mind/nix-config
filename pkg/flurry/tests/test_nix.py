@@ -91,6 +91,15 @@ class NixLockTests(unittest.TestCase):
             LockGraph.read(lock).children("provider")
         self.assertEqual(str(refusal.exception), f"input 'library' of lock node 'provider': Malformed lock follows reference False in {lock}")
 
+    def test_malformed_edge_behind_a_follows_path_names_where_it_was_read(self):
+        self.lock({"root": {"inputs": {"bridge": "bridge", "alias": ["bridge", "library"]}},
+                   "bridge": {"locked": {"type": "github", "owner": "owner", "repo": "bridge", "rev": "a" * 40}, "inputs": {"library": False}}})
+        lock = self.path / "flake.lock"
+        with self.assertRaises(FlurryError) as refusal:
+            self.nix.locked_inputs(self.path)
+        self.assertEqual(str(refusal.exception),
+                         f"input 'alias' of lock node 'root': input 'library' of lock node 'bridge': Malformed lock follows reference False in {lock}")
+
     def test_direct_locked_sources_resolve_nested_follows_and_nonflake(self):
         self.lock({
             "root": {"inputs": {"provider": "provider", "alias": ["provider", "nested"], "nonflake": "source", "tarball": "tarball"}},

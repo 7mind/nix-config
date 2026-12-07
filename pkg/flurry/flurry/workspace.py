@@ -151,23 +151,30 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
             patterns.extend(_exclude(value) for value in values)
     excludes = tuple(dict.fromkeys(patterns))
     repositories: dict[str, dict[str, object]] = {}
-    # The file that has the last word on each setting, for errors found only after the overlay.
+    # For errors found only after the overlay: the file that wrote each setting, and the one that introduced each table.
     written: dict[str, dict[str, Path]] = {}
+    introduced: dict[str, Path] = {}
     for file, table in tables.items():
         for name, settings in table.get("repositories", {}).items():
             repositories[name] = repositories.get(name, {}) | settings
-            written.setdefault(name, {}).update(dict.fromkeys(("", *settings), file))
+            written.setdefault(name, {}).update(dict.fromkeys(settings, file))
+            introduced.setdefault(name, file)
+
+    def origin(name: str, setting: str) -> Path:
+        # A path that no file states is the table's name, which is as old as the table.
+        return written[name].get(setting, introduced[name])
+
     configured: list[RepoSettings] = []
     paths: dict[Path, str] = {}
     for name, settings in sorted(repositories.items()):
-        with error_context(f"{written[name].get('path', written[name][''])}: repositories.{name}"):
+        with error_context(f"{origin(name, 'path')}: repositories.{name}"):
             path = (root / settings.get("path", name)).resolve()
             if not path.is_relative_to(root) or path == root:
                 raise FlurryError(f"path {settings.get('path', name)!r} escapes workspace children: it resolves to {path}")
             if path in paths:
-                raise FlurryError(f"path {path} is already configured as repositories.{paths[path]}")
+                raise FlurryError(f"path {path} is already configured as repositories.{paths[path]} in {origin(paths[path], 'path')}")
             paths[path] = name
-        with error_context(f"{written[name].get('source', written[name][''])}: repositories.{name}"):
+        with error_context(f"{origin(name, 'source')}: repositories.{name}"):
             source = parse_source(settings["source"], root) if "source" in settings else None
             if "source" in settings and source is None:
                 raise FlurryError(f"source {describe(settings['source'])} is not a Git source")

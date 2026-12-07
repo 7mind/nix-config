@@ -5,7 +5,6 @@ import re
 import shlex
 import signal
 import subprocess
-import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,9 +40,12 @@ def error_context(subject: str) -> Iterator[None]:
 
 
 def redact(text: str) -> str:
-    """Remove URL credentials: all user information of HTTP(S) URLs, the password of any other URL."""
-    text = re.sub(r"(https?://)[^\s/@]+@", r"\1[redacted]@", text, flags=re.IGNORECASE)
-    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/@:]*):[^\s/@]+@", r"\1:[redacted]@", text, flags=re.IGNORECASE)
+    """Remove URL credentials: all user information of HTTP(S) URLs, the password of any other URL.
+
+    User information ends at the last "@" of the authority, and the authority at the first "/", "?" or "#".
+    """
+    text = re.sub(r"(https?://)[^\s/?#]*@", r"\1[redacted]@", text, flags=re.IGNORECASE)
+    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/?#:@]*):[^\s/?#]*@", r"\1:[redacted]@", text, flags=re.IGNORECASE)
 
 
 def printable(text: str) -> str:
@@ -82,13 +84,6 @@ class Timing:
     seconds: float
     args: tuple[str, ...]
     cwd: Path | None
-
-
-@dataclass(frozen=True)
-class Advertisement:
-    """What a remote reported at one moment: the branch its HEAD names and the tip of one ref."""
-    default_branch: str | None
-    tip: str | None
 
 
 class Runner:
@@ -151,10 +146,6 @@ class Runner:
             raise self.failure(args, cwd, result)
         return result
 
-    def background(self, commands: Sequence[Sequence[str]], limit: int) -> Background:
-        """Start commands that only read, at most `limit` at a time, to collect their results later."""
-        return Background(self, [list(command) for command in commands], limit)
-
     def slowest(self, limit: int, at_least: float) -> tuple[Timing, ...]:
         """The commands that ran longest so far, among those that took `at_least` seconds."""
         with self._trace_lock:
@@ -215,98 +206,6 @@ class Runner:
         return result.returncode
 
 
-@dataclass
-class _Started:
-    process: subprocess.Popen[bytes]
-    output: tuple[tempfile._TemporaryFileWrapper, tempfile._TemporaryFileWrapper]
-    started: float
-    command_id: int | None
-
-
-class Background:
-    """Commands that run while their starter does something else.
-
-    They belong to the thread that started them: leaving the block for any reason, Ctrl-C included,
-    stops whatever still runs, as an interrupted foreground command is stopped.
-    """
-
-    def __init__(self, runner: Runner, commands: list[list[str]], limit: int):
-        self._runner = runner
-        self._commands = commands
-        self._limit = limit
-        self._running: dict[int, _Started] = {}
-        self._results: dict[int, Result] = {}
-
-    def __enter__(self) -> Background:
-        try:
-            self._start()
-        except BaseException:
-            self._stop()
-            raise
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self._stop()
-
-    def _start(self) -> None:
-        runner = self._runner
-        while len(self._running) < self._limit and len(self._running) + len(self._results) < len(self._commands):
-            index = len(self._running) + len(self._results)
-            args = self._commands[index]
-            command_id = None
-            if runner._trace is not None:
-                with runner._trace_lock:
-                    command_id = next(runner._trace_ids)
-                    runner._trace(f"[cmd {command_id}] start: {command_line(args, None)}")
-            output = (tempfile.TemporaryFile(), tempfile.TemporaryFile())
-            started = monotonic()
-            try:
-                process = subprocess.Popen(args, env=runner.environment | {"GIT_TERMINAL_PROMPT": "0"}, stdin=subprocess.DEVNULL,
-                                           stdout=output[0], stderr=output[1], start_new_session=True)
-            except OSError as error:
-                for stream in output:
-                    stream.close()
-                runner._finished(args, None, started, command_id, "launch failed")
-                raise FlurryError(redact(f"Cannot execute {args[0]}: {error}") + "\n" + reproduction(args, None)) from error
-            self._running[index] = _Started(process, output, started, command_id)
-
-    def _collect(self, index: int, outcome: str | None) -> None:
-        item = self._running.pop(index)
-        streams = []
-        for stream in item.output:
-            stream.seek(0)
-            streams.append(stream.read())
-            stream.close()
-        self._results[index] = Result(streams[0], streams[1], item.process.returncode)
-        self._runner._finished(self._commands[index], None, item.started, item.command_id, outcome or f"exit {item.process.returncode}")
-
-    def _stop(self) -> None:
-        for index, item in list(self._running.items()):
-            if item.process.poll() is None:
-                try:
-                    os.killpg(item.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            item.process.wait()
-            self._collect(index, "stopped")
-
-    def results(self) -> list[Result]:
-        """Every command's result, in the order given; a command is not an error here, whatever its status."""
-        while self._running:
-            index = min(self._running)
-            item = self._running[index]
-            try:
-                item.process.wait(max(0.0, item.started + self._runner.timeout - monotonic()))
-            except subprocess.TimeoutExpired as error:
-                args = self._commands[index]
-                self._stop()
-                raise FlurryError(f"{args[0]} timed out after {self._runner.timeout:g} seconds (--timeout); its process group was stopped\n"
-                                  + reproduction(args, None)) from error
-            self._collect(index, None)
-            self._start()
-        return [self._results[index] for index in range(len(self._commands))]
-
-
 OBJECT_ID = rb"[0-9a-f]{40}|[0-9a-f]{64}"
 REF_NAME = rb"[^\x00-\x20\x7f]+"
 
@@ -329,40 +228,3 @@ def remote_head(runner: Runner, repo: Path, url: str, ref: str) -> str | None:
         elif not match[2].endswith(b"/" + exact_ref):
             raise _malformed(url, ref, row)
     return head
-
-
-def advertisement_query(url: str, ref: str) -> tuple[str, ...]:
-    """Git arguments of the one round trip that reads a remote's default branch and the tip of `ref`."""
-    return "ls-remote", "--symref", "--", url, "HEAD", ref
-
-
-def remote_advertisement(runner: Runner, repo: Path, url: str, ref: str) -> Advertisement:
-    return parse_advertisement(runner.git(repo, *advertisement_query(url, ref)), url, ref)
-
-
-def parse_advertisement(output: bytes, url: str, ref: str) -> Advertisement:
-    exact_ref = os.fsencode(ref)
-    # Git matches patterns against trailing path components: other refs can end in /HEAD or /<ref>.
-    suffixes = (b"/HEAD", b"/" + exact_ref)
-    default = tip = None
-    for row in output.splitlines(keepends=True):
-        symbolic = re.fullmatch(rb"ref: (" + REF_NAME + rb")\t(" + REF_NAME + rb")\n", row)
-        if symbolic is not None:
-            if symbolic[2] == b"HEAD":
-                if default is not None:
-                    raise _malformed(url, ref, row)
-                default = os.fsdecode(symbolic[1])
-            elif not symbolic[2].endswith(suffixes):
-                raise _malformed(url, ref, row)
-            continue
-        match = re.fullmatch(rb"(" + OBJECT_ID + rb")\t(" + REF_NAME + rb")\n", row)
-        if match is None or not match[1].strip(b"0"):
-            raise _malformed(url, ref, row)
-        name = match[2].removesuffix(b"^{}")
-        if name == exact_ref:
-            if tip is not None or match[2] != name:
-                raise _malformed(url, ref, row)
-            tip = match[1].decode("ascii")
-        elif name != b"HEAD" and not name.endswith(suffixes):
-            raise _malformed(url, ref, row)
-    return Advertisement(default, tip)

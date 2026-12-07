@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -13,15 +12,13 @@ from .clean import CleanCheckout, Context, clean_checkout, config_values, physic
 from .git import Git, Prepared, Recovery
 from .input_updates import InputUpdate, select_input_updates
 from .nix import Input, LockGraph, Nix
-from .process import (Advertisement, FlurryError, Runner, advertisement_query, error_context, parse_advertisement, redact,
-                      remote_advertisement, remote_head)
+from .process import FlurryError, Runner, error_context, redact, remote_head
 from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
 from .workspace import Config, Edge, Repository, WorkspaceGraph, build_graph, discover, provider_identities
 
 
 MAX_PREPARATIONS = 4
-MAX_REMOTE_QUERIES = 8
 FLAKE_FILES = (":(top,literal)flake.nix", ":(top,literal)flake.lock")
 LISTED_CHANGES = 20
 
@@ -230,53 +227,31 @@ def plan_sync(config: Config, runner: Runner, nix: Nix, options: SyncOptions, *,
     return SyncPlan(graph, targets, options, repositories, updates)
 
 
-class DefaultBranches:
-    """The branch an input without a ref follows, as one round of advertisements observed it."""
-
-    def __init__(self, runner: Runner, advertised: Mapping[str, Advertisement]):
-        self._runner = runner
-        self._advertised = advertised
-        self._asked: dict[str, str | None] = {}
-        self._contacted: dict[tuple[Path, str], str | None] = {}
-
-    def _contacts(self, repo: Path, url: str) -> str | None:
-        """The repository Git would really read for `url` in this checkout, URL rewriting (insteadOf) applied."""
-        key = (repo, url)
-        if key not in self._contacted:
-            try:
-                effective = parse_source(self._runner.git_text(repo, "ls-remote", "--get-url", url), repo)
-            except FlurryError:
-                effective = None
-            self._contacted[key] = None if effective is None else effective.repository_id
-        return self._contacted[key]
-
-    def followed_by(self, edge: Edge, target: Target) -> str:
-        source = edge.input.source
-        if source is None or source.clone_url is None:
-            raise FlurryError(f"{edge.consumer.name}.{edge.input.name}: cannot resolve a default branch for a non-Git source")
-        if source.repository_id == target.repository_id == self._contacts(target.repository.path, source.clone_url):
-            # Reading the input reaches the repository that is published to: its advertisement already names HEAD.
-            url, branch = target.push_url, self._advertised[target.repository.name].default_branch
-        else:
-            # Another identity (the checkout's own path) or a rewritten URL: ask what the input reads.
-            url = source.clone_url
-            if url not in self._asked:
-                self._asked[url] = remote_advertisement(self._runner, target.repository.path, url, target.push_ref).default_branch
-            branch = self._asked[url]
-        if branch is None or not branch.startswith("refs/heads/"):
-            raise FlurryError(redact(f"{edge.consumer.name}.{edge.input.name}: cannot resolve the default branch of {source.repository_id} "
-                                     f"(HEAD of {url} names {branch or 'no branch'}); declare an explicit ref for this input"))
-        return branch
+def default_branch(runner: Runner, edge: Edge) -> str:
+    """The branch that HEAD of the input's repository names, read where Git reads the input from."""
+    source = edge.input.source
+    if source is None or source.clone_url is None:
+        raise FlurryError(f"{edge.consumer.name}.{edge.input.name}: cannot resolve a default branch for a non-Git source")
+    text = runner.git_text(edge.provider.path, "ls-remote", "--symref", source.clone_url, "HEAD")
+    refs = [line.split()[1] for line in text.splitlines() if line.startswith("ref: ") and line.endswith("\tHEAD")]
+    if len(refs) != 1 or not refs[0].startswith("refs/heads/"):
+        raise FlurryError(redact(f"{edge.consumer.name}.{edge.input.name}: cannot resolve the default branch of {source.repository_id} "
+                                 f"(HEAD of {source.clone_url} names {', '.join(refs) or 'no branch'}); declare an explicit ref for this input"))
+    return refs[0]
 
 
-def validate_edges(graph: WorkspaceGraph, targets: dict[str, Target], defaults: DefaultBranches) -> None:
+def validate_edges(graph: WorkspaceGraph, targets: dict[str, Target], runner: Runner) -> None:
+    defaults: dict[tuple[Path, str | None], str] = {}
     for edge in graph.edges:
         if edge.consumer.excluded or edge.provider.excluded or edge.input.source is None or edge.input.fixed:
             continue
         source = edge.input.source
         target = targets[edge.provider.name]
         if source.ref is None:
-            expected = defaults.followed_by(edge, target)
+            key = (edge.provider.path, source.clone_url)
+            if key not in defaults:
+                defaults[key] = default_branch(runner, edge)
+            expected = defaults[key]
         else:
             expected = f"refs/heads/{source.ref.removeprefix('refs/heads/')}"
         if expected != target.push_ref:
@@ -396,27 +371,19 @@ class Sync:
                      selected_inventory: tuple[InventoryEntry, ...], guard: ResumeGuard | None, run: _Run) -> None:
         options, journal, targets = run.options, run.journal, run.targets
 
-        def record_checkpoints() -> None:
-            for target in plan.targets:
-                repo = target.repository
-                journal.repository(repo.name, {
-                    "path": os.fspath(repo.path), "state": "original",
-                    "checkpoint": witnesses[repo.name].checkpoint if repo.name in witnesses else full_checkpoint(repo.path, self.runner),
-                    "push_ref": target.push_ref, "push_remote": target.push_remote,
-                })
-
-        # Each gate reads the remotes afresh: this round, before any rehearsal, serves the first one.
-        validate_edges(plan.graph, targets, DefaultBranches(self.runner, self._advertisements(plan.targets, record_checkpoints)))
+        for target in plan.targets:
+            repo = target.repository
+            journal.repository(repo.name, {
+                "path": os.fspath(repo.path), "state": "original",
+                "checkpoint": witnesses[repo.name].checkpoint if repo.name in witnesses else full_checkpoint(repo.path, self.runner),
+                "push_ref": target.push_ref, "push_remote": target.push_remote,
+            })
+        validate_edges(plan.graph, targets, self.runner)
         prepared = run.prepared = self._prepare_all(plan.targets, options, journal, witnesses)
         declarations: dict[Path, tuple[Input, ...]] = {}
-        rehearsed: list[tuple[tuple[Repository, ...], WorkspaceGraph]] = []
-        # The second round, after every rehearsal and before any publication: what the remotes hold now.
-        advertised = self._advertisements(plan.targets, lambda: rehearsed.append(
-            self._rehearsed_graph(config, plan, witnesses, prepared, selected_inventory, declarations)))
-        (trial_repositories, graph), = rehearsed
-        for target in plan.targets:
-            self._check_push_base(target, prepared[target.repository.name], advertised[target.repository.name].tip)
-        validate_edges(graph, targets, DefaultBranches(self.runner, advertised))
+        trial_repositories, graph = self._rehearsed_graph(config, plan, witnesses, prepared, selected_inventory, declarations)
+        # Asked again: a default branch may have moved while the rehearsals ran.
+        validate_edges(graph, targets, self.runner)
         updates = select_input_updates(options.update_inputs, graph, declarations)
         for name, item in prepared.items():
             with error_context(name):
@@ -457,20 +424,6 @@ class Sync:
             for repo in current
         )
         return trial_repositories, build_graph(trial_repositories, self.nix, declarations=declarations)
-
-    def _advertisements(self, targets: tuple[Target, ...], meanwhile: Callable[[], None]) -> dict[str, Advertisement]:
-        """Default branch and branch tip of every push remote, asked side by side while `meanwhile` runs here."""
-        queries = [Runner.git_command(target.repository.path, *advertisement_query(target.push_url, target.push_ref)) for target in targets]
-        with self.runner.background(queries, MAX_REMOTE_QUERIES) as asked:
-            meanwhile()
-            results = asked.results()
-        advertised: dict[str, Advertisement] = {}
-        for target, query, result in zip(targets, queries, results):
-            with error_context(f"{target.repository.name}: asking {target.push_remote} for its default branch and {target.push_ref}"):
-                if result.returncode:
-                    raise Runner.failure(query, None, result)
-                advertised[target.repository.name] = parse_advertisement(result.stdout, target.push_url, target.push_ref)
-        return advertised
 
     def _update_lock(self, run: _Run, name: str, edges: list[Edge], pins: dict[str, tuple[Source, str]], frozen_ids: set[str]) -> None:
         """Refresh the inputs this repository takes from published providers, then validate the result."""
@@ -520,7 +473,7 @@ class Sync:
         journal, target, item = run.journal, run.targets[name], run.prepared[name]
         with error_context("committing flake.lock"):
             self.git.commit_lock(item)
-        self._check_push_base(target, item, remote_head(self.runner, item.trial, target.push_url, target.push_ref))
+        self._check_push_base(target, item)
         if self.git.requires_promotion(item):
             def before_source_write() -> None:
                 journal.repository(name, {"head": item.head}, action=f"promoting:{name}")
@@ -597,6 +550,7 @@ class Sync:
             with error_context(name), storage_locks[target.repository.common_dir]:
                 item = self.git.prepare(target.repository.path, journal.directory / f"trial-{index}", target.baseline, options.dirty_mode, options.message, options.commit_scope, remote=target.remote, witness=witnesses.get(name), remote_url=target.baseline_url)
                 item.lock_state = physical_file(item.trial / "flake.lock")
+                self._check_push_base(target, item)
                 return item
 
         prepared: dict[str, Prepared] = {}
@@ -619,14 +573,14 @@ class Sync:
                 raise
         return {target.repository.name: prepared[target.repository.name] for target in targets}
 
-    def _check_push_base(self, target: Target, item: Prepared, remote: str | None) -> None:
-        """Refuse a push that would not fast-forward `remote`, the tip last advertised for the destination."""
+    def _check_push_base(self, target: Target, item: Prepared) -> None:
+        """Refuse a push that would not fast-forward the tip its destination holds now."""
+        remote = remote_head(self.runner, item.trial, target.push_url, target.push_ref)
         if remote is None or remote == item.head:
             return
         if remote != item.baseline:
             self.runner.git(item.trial, "fetch", "--no-tags", "--no-recurse-submodules", target.push_url, f"+{target.push_ref}:refs/flurry/push-base")
-        # 128: the remote moved again and the rehearsal never received `remote`; it cannot contain it either.
-        if self.runner.git_status(item.trial, "merge-base", "--is-ancestor", remote, item.head, allowed=(0, 1, 128)):
+        if self.runner.git_status(item.trial, "merge-base", "--is-ancestor", remote, item.head, allowed=(0, 1)):
             raise FlurryError(f"{target.repository.name}: planned push is not fast-forward: {target.push_remote}/{target.push_ref} is at {remote}, "
                               f"which the prepared commit {item.head} does not contain; reconcile published history manually (no force pushes)")
 
