@@ -139,10 +139,10 @@ def target_for(repo: Repository, runner: Runner, config: bytes | None = None) ->
             raise FlurryError(f"branch {repo.branch} has no upstream; set one (git branch --set-upstream-to=REMOTE/BRANCH) or configure rebase_onto")
         upstream = upstream.removeprefix("refs/remotes/")
         if "/" not in upstream:
-            raise FlurryError(f"rebase_onto must name a remote branch as REMOTE/BRANCH, got {upstream!r}")
+            raise FlurryError(f"rebase_onto must name a remote branch as REMOTE/BRANCH, got {shown_url(upstream)!r}")
         remote, branch = upstream.split("/", 1)
         if not remote or not branch:
-            raise FlurryError(f"invalid rebase remote/branch {upstream!r}")
+            raise FlurryError(f"invalid rebase remote/branch {shown_url(upstream)!r}")
         baseline_url = repo.origin if remote == "origin" else runner.git_text(repo.path, "remote", "get-url", remote)
         with error_context(f"rebase remote {remote}"):
             if parse_source(baseline_url, repo.path) is None:
@@ -152,11 +152,14 @@ def target_for(repo: Repository, runner: Runner, config: bytes | None = None) ->
                        or values.get(f"branch.{repo.branch}.remote") or remote)
         push_ref = repo.settings.push_ref or f"refs/heads/{repo.branch}"
         if not push_ref.startswith("refs/heads/"):
-            raise FlurryError(f"push_ref must be a full refs/heads/ branch, got {push_ref!r}")
+            raise FlurryError(f"push_ref must be a full refs/heads/ branch, got {shown_url(push_ref)!r}")
         runner.check_branch(repo.path, push_ref)
+        # Git gives a remote no name with these characters; a URL in this place would be echoed in plans and journals.
+        if not push_remote or ":" in push_remote or any(char.isspace() or not char.isprintable() for char in push_remote):
+            raise FlurryError(f"the push remote must be the name of a configured remote, not {shown_url(push_remote)!r}")
         urls = runner.git_text(repo.path, "remote", "get-url", "--push", "--all", push_remote).splitlines()
         if len(urls) != 1:
-            raise FlurryError(f"exactly one push URL is required for remote {push_remote}, found {len(urls)}: {', '.join(map(redact, urls)) or 'none'}")
+            raise FlurryError(f"exactly one push URL is required for remote {push_remote}, found {len(urls)}: {', '.join(map(shown_url, urls)) or 'none'}")
         with error_context(f"push remote {push_remote}"):
             push_source = parse_source(urls[0], repo.path)
         if push_source is None or push_source.repository_id != source.repository_id:

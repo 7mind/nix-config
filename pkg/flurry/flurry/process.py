@@ -40,14 +40,18 @@ def error_context(subject: str) -> Iterator[None]:
 
 
 def redact(text: str) -> str:
-    """Remove URL credentials: all user information of HTTP(S) URLs, the password of any other URL.
+    """Remove URL credentials from free text: all user information of HTTP(S) URLs, the password of any other URL.
 
-    User information reaches the first "@" of the authority, and further ones while what lies between
-    could still belong to a URL (no quote or angle bracket); the authority ends at "/", "?" or "#".
+    Text does not say where a URL ends, so this is a net, not a parser: it never removes less than
+    `(https?://)[^\\s/@]+@`, the pattern it grew from, and like that pattern it can take text up to a
+    later "@" on the same line for user information. A whole URL value is formatted exactly by `shown_url`.
     """
+    # A password may hold spaces, which Git accepts: after "user:" it runs to the next "@" of its line.
+    password = r":[^/@\n]*@"
+    # After the first "@": further ones while what lies between could still belong to a URL.
     more = r"(?:[^\s/?#@\"<>]*@)*"
-    text = re.sub(r"(https?://)[^\s/?#@]*@" + more, r"\1[redacted]@", text, flags=re.IGNORECASE)
-    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/?#:@]*):[^\s/?#@]*@" + more, r"\1:[redacted]@", text, flags=re.IGNORECASE)
+    text = re.sub(r"(https?://)(?:[^\s/@]+@|[^\s/@:]*" + password + ")" + more, r"\1[redacted]@", text, flags=re.IGNORECASE)
+    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/:@]*)" + password + more, r"\1:[redacted]@", text, flags=re.IGNORECASE)
 
 
 URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")

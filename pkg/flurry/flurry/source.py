@@ -43,16 +43,21 @@ def is_full_revision(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value) is not None
 
 
+def shown(value: object) -> str:
+    """A value quoted for a message; a string is read as a possible URL and loses its credentials."""
+    return repr(shown_url(value) if isinstance(value, str) else value)
+
+
 def _text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise FlurryError(f"Invalid {label} {_shown(value)}: expected a non-empty string without control characters or a leading '-'")
+        raise FlurryError(f"Invalid {label} {shown(value)}: expected a non-empty string without control characters or a leading '-'")
     return value
 
 
 def _ref(value: object) -> str:
     ref = _text(value, "source ref")
     if any(c.isspace() for c in ref) or any(c in ref for c in "~^:?*[\\") or ".." in ref or "@{" in ref:
-        raise FlurryError(f"Invalid source ref {ref!r}")
+        raise FlurryError(f"Invalid source ref {shown(ref)}")
     return ref
 
 
@@ -60,7 +65,7 @@ def _user(value: str | None) -> str:
     if value is None:
         return ""
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value):
-        raise FlurryError(f"Invalid SSH username {value!r}")
+        raise FlurryError(f"Invalid SSH username {shown(value)}")
     return value + "@"
 
 
@@ -70,14 +75,14 @@ def _directory(value: object) -> str:
     text = _text(value, "source directory")
     path = PurePosixPath(text)
     if path.is_absolute() or ".." in path.parts or "\\" in text:
-        raise FlurryError(f"Source directory {text!r} must stay inside its repository")
+        raise FlurryError(f"Source directory {shown(text)} must stay inside its repository")
     return path.as_posix() if path.as_posix() != "." else ""
 
 
 def _host(value: object) -> str:
     host = _text(value, "source host").lower()
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?", host):
-        raise FlurryError(f"Invalid source host {host!r}")
+        raise FlurryError(f"Invalid source host {shown(host)}")
     return host
 
 
@@ -86,19 +91,15 @@ def _project(value: str) -> str:
     if project.endswith(".git"):
         project = project[:-4]
     if not project or any(part in ("", ".", "..") or part.startswith("-") for part in project.split("/")) or any(c.isspace() for c in project) or any(c in project for c in "\\?#@:"):
-        raise FlurryError(f"Invalid Git project path {project!r}")
+        raise FlurryError(f"Invalid Git project path {shown(project)}")
     _text(project, "Git project path")
     return project
-
-
-def _shown(value: object) -> str:
-    return repr(shown_url(value) if isinstance(value, str) else value)
 
 
 def describe(value: object) -> str:
     """A source as its owner wrote it, for an error message: without credentials, control characters as escapes."""
     if isinstance(value, Mapping):
-        return printable("{" + ", ".join(f"{key} = {_shown(item)}" for key, item in sorted(value.items())) + "}")
+        return printable("{" + ", ".join(f"{key} = {shown(item)}" for key, item in sorted(value.items())) + "}")
     return printable(shown_url(value) if isinstance(value, str) else str(value))
 
 
@@ -132,7 +133,7 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
     if kind in NON_GIT_TYPES:
         return None
     if kind is not None and kind not in ("git", "github", "gitlab"):
-        raise FlurryError(f"Unsupported source type: {kind!r}")
+        raise FlurryError(f"Unsupported source type: {shown(kind)}")
     if "url" not in attributes:
         if kind not in ("github", "gitlab"):
             raise FlurryError("a Git source needs a url, or type github/gitlab with owner and repo")
@@ -169,12 +170,12 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
     for key in ("ref", "rev", "dir", "host"):
         if key in attributes:
             if key in fields and fields[key] != attributes[key]:
-                raise FlurryError(f"Conflicting source {key}: {fields[key]!r} in the URL, {attributes[key]!r} as an attribute")
+                raise FlurryError(f"Conflicting source {key}: {shown(fields[key])} in the URL, {shown(attributes[key])} as an attribute")
             fields[key] = attributes[key]
     ref = _ref(fields["ref"]) if "ref" in fields else None
     rev = _text(fields["rev"], "source revision") if "rev" in fields else None
     if rev is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", rev):
-        raise FlurryError(f"Source revision {rev!r} must be a hexadecimal commit identifier")
+        raise FlurryError(f"Source revision {shown(rev)} must be a hexadecimal commit identifier")
     directory = _directory(fields.get("dir"))
     host: str | None
     project: str | None
@@ -189,7 +190,7 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
         if len(parts) > 2:
             suffix = unquote("/".join(parts[2:]))
             if ref is not None or rev is not None:
-                raise FlurryError(f"Duplicate hosted source revision/ref: {suffix!r} in the path and a ref/rev parameter")
+                raise FlurryError(f"Duplicate hosted source revision/ref: {shown(suffix)} in the path and a ref/rev parameter")
             if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", suffix):
                 rev = suffix
             else:
@@ -234,7 +235,7 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
             fetch_url = urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
         elif scheme == "file":
             if parsed.netloc not in ("", "localhost"):
-                raise FlurryError(f"a file Git source must be local, not on host {parsed.netloc!r}")
+                raise FlurryError(f"a file Git source must be local, not on host {shown(parsed.netloc)}")
             local = Path(_text(unquote(parsed.path), "file Git path"))
             if not local.is_absolute():
                 local = base / local

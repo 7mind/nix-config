@@ -10,8 +10,8 @@ from pathlib import Path, PurePosixPath
 
 from .clean import REFS, CheckoutRefs, Context
 from .nix import Input, Nix
-from .process import FlurryError, Runner, error_context
-from .source import Source, describe, parse_source
+from .process import FlurryError, Runner, error_context, shown_url
+from .source import Source, describe, parse_source, shown
 
 CONFIG_FILES = ("flurry.toml", "flurry.local.toml")
 
@@ -63,14 +63,14 @@ class WorkspaceGraph:
 
 def _value(value: object, label: str) -> str:
     if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise FlurryError(f"Invalid {label} {value!r}: expected a non-empty string without control characters or a leading '-'")
+        raise FlurryError(f"Invalid {label} {shown(value)}: expected a non-empty string without control characters or a leading '-'")
     return value
 
 
 def _exclude(value: object) -> str:
     pattern = _value(value, "exclusion pattern")
     if PurePosixPath(pattern).is_absolute() or any(part in ("", ".", "..") for part in pattern.split("/")) or "\\" in pattern:
-        raise FlurryError(f"Exclusion pattern {pattern!r} must be a normalized workspace-relative path (no leading '/', '.', '..' or backslash)")
+        raise FlurryError(f"Exclusion pattern {shown(pattern)} must be a normalized workspace-relative path (no leading '/', '.', '..' or backslash)")
     return pattern
 
 
@@ -95,16 +95,16 @@ def _table(path: Path) -> dict[str, object]:
         raise FlurryError(f"repositories must be a table in {path}")
     known = {"path", "rebase_onto", "push_remote", "push_ref", "source"}
     for name, settings in repositories.items():
-        with error_context(f"{path}: repositories.{name}"):
+        with error_context(f"{path}: repositories.{shown_url(name) if isinstance(name, str) else name}"):
             _value(name, "repository name")
             if not isinstance(settings, dict):
-                raise FlurryError(f"expected a table of settings, got {settings!r}")
+                raise FlurryError(f"expected a table of settings, got {shown(settings)}")
             if set(settings) - known:
                 raise FlurryError(f"unknown settings {', '.join(sorted(set(settings) - known))}; known: {', '.join(sorted(known))}")
             for key, value in settings.items():
                 if key == "source":
                     if not isinstance(value, (dict, str)):
-                        raise FlurryError(f"source must be a flake reference or an attribute set, got {value!r}")
+                        raise FlurryError(f"source must be a flake reference or an attribute set, got {shown(value)}")
                 else:
                     _value(value, key)
     return data
@@ -170,7 +170,7 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
         with error_context(f"{origin(name, 'path')}: repositories.{name}"):
             path = (root / settings.get("path", name)).resolve()
             if not path.is_relative_to(root) or path == root:
-                raise FlurryError(f"path {settings.get('path', name)!r} escapes workspace children: it resolves to {path}")
+                raise FlurryError(f"path {shown(settings.get('path', name))} escapes workspace children: it resolves to {path}")
             if path in paths:
                 raise FlurryError(f"path {path} is already configured as repositories.{paths[path]} in {origin(paths[path], 'path')}")
             paths[path] = name
@@ -182,7 +182,7 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
     hosts: list[str] = []
     file = next((file for file in reversed(tables) if "gitlab_hosts" in tables[file]), root / CONFIG_FILES[0])
     for value in tables[file].get("gitlab_hosts", []):
-        with error_context(f"{file}: gitlab_hosts entry {value!r}"):
+        with error_context(f"{file}: gitlab_hosts entry {shown(value)}"):
             source = parse_source({"type": "gitlab", "owner": "validation", "repo": "validation", "host": value}, root)
         hosts.append(source.host)
     return Config(root, excludes, tuple(configured), tuple(dict.fromkeys(hosts)))

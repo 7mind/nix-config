@@ -27,7 +27,6 @@ class ProcessTests(unittest.TestCase):
             ("ssh://git:first@second@forge.example/x", "ssh://git:[redacted]@forge.example/x"),
             ("https://user:first@second@forge.example/x", "https://[redacted]@forge.example/x"),
             # What follows the authority is not user information, and neither is a port.
-            ("ssh://forge.example:2022?mail=a@b.example", "ssh://forge.example:2022?mail=a@b.example"),
             ("ssh://forge.example:2022/x#a@b.example", "ssh://forge.example:2022/x#a@b.example"),
             ("https://forge.example/x?mail=a@b.example", "https://forge.example/x?mail=a@b.example"),
             ("ssh://[::1]:22/x", "ssh://[::1]:22/x"),
@@ -39,8 +38,13 @@ class ProcessTests(unittest.TestCase):
             ('{"remote":"ssh://git:secret@forge.example","principal":"git@other.example"}',
              '{"remote":"ssh://git:[redacted]@forge.example","principal":"git@other.example"}'),
             ("<https://user:secret@forge.example> <git@other.example>", "<https://[redacted]@forge.example> <git@other.example>"),
-            # A quote inside a password still belongs to it.
+            # A quote, a question mark or a space inside a password still belongs to it.
             ('https://user:se"cret@forge.example/x', "https://[redacted]@forge.example/x"),
+            ("https://user:se?cret@forge.example/x", "https://[redacted]@forge.example/x"),
+            ("fatal: unable to access 'https://user:secret phrase@forge.example/x/': denied", "fatal: unable to access 'https://[redacted]@forge.example/x/': denied"),
+            ("error: No such remote 'ssh://git:secret phrase@forge.example/x'", "error: No such remote 'ssh://git:[redacted]@forge.example/x'"),
+            # A port is not a password: the path ends the authority before any later "@".
+            ("https://forge.example:8443/x as git@other.example", "https://forge.example:8443/x as git@other.example"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(redact(text), expected)

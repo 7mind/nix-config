@@ -198,6 +198,18 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("https://[redacted]@forge.example/owner/app", str(refusal.exception))
         self.assertIn("app", str(refusal.exception))
 
+    def test_a_url_with_a_spaced_password_in_any_setting_is_not_echoed(self):
+        secret = "https://fixture:secret phrase@forge.example/owner/app"
+        for text in (f'[repositories.app]\npush_ref = "{secret}"\n-oops = 1\n', f'gitlab_hosts = ["{secret}"]\n',
+                     f'exclude = ["{secret}"]\n', f'[repositories."-{secret}"]\n'):
+            with self.subTest(text=text):
+                (self.root / "flurry.toml").write_text(text)
+                with self.assertRaises(FlurryError) as refusal:
+                    load_config(self.root, ())
+                self.assertNotIn("secret", str(refusal.exception))
+                self.assertNotIn("phrase", str(refusal.exception))
+        (self.root / "flurry.toml").unlink()
+
     def test_unmatched_exclusion_does_not_block_discovery(self):
         self.assertEqual(discover(load_config(self.root, ("*worktree*",)), self.runner), ())
 
