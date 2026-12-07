@@ -182,6 +182,7 @@ in
               assert builtins.deepSeq [ capabilities contexts explicitModules darwinModules credentials unifiedServices ] true;
               pkgs.runCommand "home-configurations" { } "touch $out";
             home-shell = import ../tests/home-shell.nix { inherit pkgs; home-manager = inputs.home-manager; };
+            home-ssh = import ../tests/home-ssh.nix { inherit pkgs; home-manager = inputs.home-manager; };
             nix-access-tokens = import ../tests/nix-access-tokens.nix { inherit pkgs; home-manager = inputs.home-manager; };
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };

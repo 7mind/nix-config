@@ -35,6 +35,18 @@
           IgnoreUnknown = "UseKeychain";
           UseKeychain = "yes";
         };
+        # Git hosting is reached as user "git". One shared connection per host removes the
+        # SSH handshake (about a second) from every Git command after the first. "final"
+        # also covers hosts whose "User git" is set by another block, and lets any earlier
+        # value win. Keepalives end a shared connection that died silently.
+        settings.git-hosting = {
+          header = "Match final user git";
+          ControlMaster = "auto";
+          ControlPath = "~/.ssh/control-%C";
+          ControlPersist = "5m";
+          ServerAliveInterval = 15;
+          ServerAliveCountMax = 2;
+        };
       };
 
       programs.zsh.envExtra = lib.mkIf (cfg-meta.isLinux && config.services.ssh-agent.enable) ''
