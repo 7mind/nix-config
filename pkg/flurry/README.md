@@ -61,14 +61,20 @@ before releasing the workspace lock; subprocess timeouts still apply. Intentiona
 user-commit hooks in different repositories may therefore run concurrently.
 Lock updates, validation, promotion and publication remain dependency-ordered.
 
-Before the rehearsals Flurry asks the push remote of every selected repository
-once, all of them side by side, for the branch its `HEAD` names and for the tip of
-the branch to publish. An input declared without a `ref` follows its provider's
-default branch, and that one answer serves it: no separate lookup is made over the
-input's own URL. Only an input that names a checkout by another identity than its
-origin (its local path, for instance) is asked separately, once per run. A remote
-whose `HEAD` names no branch needs an explicit `ref` on the inputs that follow it.
-The tip is read again immediately before each promotion and after each push.
+Flurry reads the push remote of every selected repository twice, each time all
+of them side by side in one round trip per repository: before the rehearsals, and
+again after all of them and before anything is published. A round reports the
+branch each remote's `HEAD` names and the tip of the branch to publish. The second
+round is the gate: every destination must still be a fast-forward target of what
+was rehearsed, or nothing is published. An input declared without a `ref` follows
+its provider's default branch, which each round supplies: no separate lookup is
+made over the input's own URL when Git, with any `url.*.insteadOf` rewriting
+applied, would read that input from the repository that is published to. An input
+that names its provider otherwise (by the checkout's local path, or through a URL
+that Git rewrites to another repository) is asked by itself, once per round. A
+remote whose `HEAD` names no branch needs an explicit `ref` on the inputs that
+follow it. Each tip is read once more immediately before its promotion and after
+its push. Ctrl-C stops a round at once; it does not wait for a remote to answer.
 
 For A → B → C, Flurry rehearses all Git rebases/restorations first, then publishes
 A, updates/checks/commits B's lock and publishes B, then does the same for C.
@@ -92,14 +98,17 @@ in other arguments. Subprocess output, environment variables, and stdin are not
 logged. `--json` still writes only the JSON document to stdout.
 
 `sync` and `resume` end with a line on stderr that gives the elapsed time and,
-slowest first, up to five commands that took a second or longer, each as it can
-be pasted into a shell. A `git push` includes the checkout's own push hooks, and a
-`nix flake update` the download of every newly published provider revision; these
-two usually account for most of a run.
+slowest first, up to five commands that took a second or longer. A `git push`
+includes the checkout's own push hooks, and a `nix flake update` the download of
+every newly published provider revision; these two usually account for most of a
+run.
 
 An error names what it is about: the repository and the step, the file and the
-input of a declaration, the configuration or journal file. A command that failed
-is reported with its exit status, its output and its command line:
+input of a declaration, the configuration file that holds a setting, the journal.
+A command that failed is reported with its exit status, its output and its
+command line, shell-quoted and without URL credentials. The line can be pasted
+into a shell unless an argument holds a control character; it then says that
+control characters are shown as escapes:
 
 ```text
 flurry: application: publishing to origin/refs/heads/main: git failed (1): <output of git>
@@ -205,8 +214,11 @@ repository entries can include other workspace-relative checkouts. It deduplicat
 physical aliases, not independent linked worktrees. Ambiguous provider worktrees
 require a branch selection or exclusion; merely finding a topic worktree does not
 make its HEAD the correct version for an input tracking `main`. Inputs that Nix
-fetches without Git (`path:`, `file+…`, `tarball+…`, plain archive URLs and
-Mercurial) are never providers and are left as they are.
+fetches without Git are never providers and are left as they are: `path:`,
+`file+…`, `tarball+…`, Mercurial (`hg+…`) and attribute sets of those types. A
+bare `https://` URL is read as a Git repository, as a remote's URL is; write an
+archive as `tarball+https://…`. A reference written as a URL is refused when the
+URL carries credentials, whatever would fetch it.
 
 Rebase targets default to each branch's upstream. Push destinations default to the
 current branch on its configured push remote/upstream remote. Explicit overrides

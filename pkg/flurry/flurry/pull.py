@@ -54,7 +54,7 @@ class PullPlan:
         return not self.issues and all(entry.action != "blocked" for entry in self.entries)
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self) | {"complete": self.complete}
+        return asdict(self) | {"root_ref": redact(self.root_ref), "complete": self.complete}
 
 
 @dataclass(frozen=True)
@@ -203,11 +203,11 @@ class Pull:
             if not isinstance(edges, dict):
                 issues.append(f"Invalid inputs at lock node {node_id}")
                 continue
-            for edge in edges.values():
+            for name, edge in edges.items():
                 try:
                     pending.append(resolve(edge))
                 except FlurryError as error:
-                    issues.append(str(error))
+                    issues.append(f"input {name!r} of lock node {node_id}: {error}")
         return sources, issues, skipped
 
     def _identity(self, path: Path) -> str:
@@ -273,7 +273,7 @@ class Pull:
                                   "use an existing local flake or an explicit source reference")
             metadata = self._metadata(reference, local and (candidate / "flake.lock").is_file())
             sources, closure_issues, skipped = self._closure(metadata.get("locks"), candidate if local else root)
-            issues.extend(closure_issues)
+            issues.extend(redact(f"lock graph of {reference}: {issue}") for issue in closure_issues)
             warnings.extend(skipped)
             if not local:
                 original = metadata.get("original")

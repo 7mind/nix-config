@@ -134,6 +134,34 @@ class SyncFixture:
     def run_sync(self, options):
         return self.sync.run(load_config(self.root, options.excludes), options, None)
 
+    @contextlib.contextmanager
+    def observed(self, after_round=lambda number: None, after_command=lambda args: None):
+        """Rounds of remote queries and single commands, in the order they ended; the callbacks run right after each."""
+        events = []
+        background, call = self.runner.background, self.runner.call
+
+        def rounds(commands, limit):
+            started = background(commands, limit)
+            collect = started.results
+
+            def results():
+                collected = collect()
+                events.append(("round", [list(command) for command in commands]))
+                after_round(sum(1 for kind, _ in events if kind == "round"))
+                return collected
+
+            started.results = results
+            return started
+
+        def commands(args, *rest):
+            result = call(args, *rest)
+            events.append(("command", list(args)))
+            after_command(args)
+            return result
+
+        with patch.object(self.runner, "background", side_effect=rounds), patch.object(self.runner, "call", side_effect=commands):
+            yield events
+
     def remote_head(self, name):
         return self.git(self.repos[name][1], "rev-parse", "refs/heads/main")
 
@@ -178,8 +206,9 @@ class PushAdvertisementTests(unittest.TestCase):
                 self.assertIn("Malformed/ambiguous remote ref response for refs/heads/main at https://[redacted]@forge.example/x", str(refusal.exception))
 
 
+@unittest.skipUnless(shutil.which("nix") and os.environ.get("FLURRY_REAL_NIX") != "0", "real-Nix leg explicitly disabled or Nix unavailable")
 class DefaultBranchTests(SyncFixture, unittest.TestCase):
-    """An input without a ref follows its provider's default branch; each remote is asked for it once."""
+    """An input without a ref follows its provider's default branch, which each gate reads afresh from the push remotes."""
 
     def follow(self, url):
         a = self.add_repo("a", {})
@@ -196,34 +225,68 @@ class DefaultBranchTests(SyncFixture, unittest.TestCase):
     def follow_origin(self):
         return self.follow(lambda checkout: "git+" + self.origins.joinpath("a.git").as_uri())
 
-    def traced_sync(self):
-        with patch.object(self.runner, "call", wraps=self.runner.call) as trace:
-            journal = self.run_sync(self.options("preserve"))
-        self.assertEqual(journal.document["status"], "complete")
-        return [entry.args[0] for entry in trace.call_args_list]
-
-    def test_default_branch_comes_with_the_one_advertisement_of_each_remote(self):
+    def test_default_branches_come_with_the_two_rounds_and_no_query_of_their_own(self):
         a, b = self.follow_origin()
         self.git(a, "commit", "--allow-empty", "-m", "provider work")
-        commands = self.traced_sync()
+        with self.observed() as events:
+            journal = self.run_sync(self.options("preserve"))
+        self.assertEqual(journal.document["status"], "complete")
         self.assertEqual(self.nix.locked_inputs(b)["a"].rev, self.remote_head("a"))
         self.assertEqual(self.git(a, "rev-parse", "HEAD"), self.remote_head("a"))
-        asked = [args for args in commands if "ls-remote" in args and "--symref" in args]
-        self.assertCountEqual([args[2] for args in asked], [str(a), str(b)])
-        for args in asked:
-            self.assertEqual(args[-2:], ["HEAD", "refs/heads/main"])
-        first_clone = next(index for index, args in enumerate(commands) if "clone" in args)
-        self.assertTrue(all(commands.index(args) < first_clone for args in asked))
+        kinds = ["round" if kind == "round" else "clone" if "clone" in value
+                 else "push" if "push" in value and "--recurse-submodules=no" in value else None for kind, value in events]
+        self.assertEqual([kind for kind in kinds if kind], ["round", "clone", "clone", "round", "push", "push"])
+        for kind, queries in events:
+            if kind == "round":
+                self.assertCountEqual([query[2] for query in queries], [str(a), str(b)])
+                for query in queries:
+                    self.assertEqual(query[-6:-4], ["ls-remote", "--symref"])
+                    self.assertEqual(query[-2:], ["HEAD", "refs/heads/main"])
+        # Each rehearsal fetched what the first round could not have fetched for it, and no input was asked by itself.
+        self.assertFalse(any(kind == "command" and "--symref" in value for kind, value in events))
 
-    def test_input_naming_the_checkout_itself_asks_that_checkout_once(self):
+    def test_input_naming_the_checkout_itself_is_asked_at_each_gate(self):
         a, b = self.follow(lambda checkout: "git+" + checkout.as_uri())
         (a / "feature.txt").write_text("new provider commit\n")
         self.git(a, "add", "feature.txt")
         self.git(a, "commit", "-m", "provider feature")
-        commands = self.traced_sync()
+        with self.observed() as events:
+            self.assertEqual(self.run_sync(self.options("preserve")).document["status"], "complete")
         self.assertEqual(self.nix.locked_inputs(b)["a"].rev, self.remote_head("a"))
-        asked = [args for args in commands if "ls-remote" in args and "--symref" in args and a.as_uri() in args]
-        self.assertEqual(len(asked), 1)
+        asked = [value for kind, value in events if kind == "command" and "--symref" in value and a.as_uri() in value]
+        self.assertEqual(len(asked), 2)
+
+    def test_default_branch_that_moves_during_the_rehearsals_is_refused_before_any_publication(self):
+        a, _ = self.follow_origin()
+        origin = self.repos["a"][1]
+        self.git(origin, "branch", "other", "main")
+        self.git(a, "commit", "--allow-empty", "-m", "provider work")
+        published = self.remote_head("a")
+
+        def move_after_first_round(number):
+            if number == 1:
+                self.git(origin, "symbolic-ref", "HEAD", "refs/heads/other")
+
+        with self.observed(after_round=move_after_first_round):
+            with self.assertRaisesRegex(FlurryError, r"^b\.a tracks refs/heads/other, but a would push refs/heads/main to origin; "):
+                self.run_sync(self.options("preserve"))
+        self.assertEqual(self.remote_head("a"), published)
+
+    def test_input_whose_url_git_rewrites_to_another_repository_is_asked_itself(self):
+        a, _ = self.follow_origin()
+        origin = self.repos["a"][1]
+        self.git(origin, "branch", "topic", "main")
+        self.git(a, "fetch", "origin")
+        self.git(a, "switch", "-c", "topic", "--track", "origin/topic")
+        mirror = self.origins / "read-mirror.git"
+        self.runner.run(["git", "clone", "--bare", origin.as_uri(), str(mirror)], None)
+        self.git(mirror, "symbolic-ref", "HEAD", "refs/heads/topic")
+        self.runner.environment["GIT_CONFIG_GLOBAL"] = str(self.directory / "git-config")
+        self.git(a, "config", "--global", f"url.{mirror.as_uri()}.insteadOf", origin.as_uri())
+        with self.observed() as events:
+            self.assertEqual(self.run_sync(self.options("preserve")).document["status"], "complete")
+        asked = [value for kind, value in events if kind == "command" and "--symref" in value and origin.as_uri() + ".git" not in value]
+        self.assertEqual([value[-3] for value in asked], [origin.as_uri()] * 2)
 
     def test_provider_on_another_branch_is_refused_before_any_rehearsal(self):
         a, _ = self.follow_origin()
@@ -266,25 +329,21 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
                 if advancing:
                     self.git(self.repo, "commit", "--allow-empty", "-m", "local work")
                 head = self.git(self.repo, "rev-parse", "HEAD")
-                call = self.runner.call
-                with patch.object(self.runner, "call", wraps=call) as trace:
+                with self.observed() as events:
                     result = self.run_sync(self.preserve)
                 self.assertEqual(result.document["status"], "complete")
-                commands = [entry.args[0] for entry in trace.call_args_list]
-                observations = [args for args in commands if "ls-remote" in args]
-                self.assertEqual(len(observations), 3)
-                clone, = (args for args in commands if "clone" in args)
-                self.assertLess(commands.index(observations[0]), commands.index(clone))
-                self.assertEqual(observations[0][2], str(self.repo))
-                self.assertNotEqual(observations[1][2], str(self.repo))
-                push, = (args for args in commands if "push" in args and "--recurse-submodules=no" in args)
-                self.assertLess(commands.index(observations[1]), commands.index(push))
-                self.assertLess(commands.index(push), commands.index(observations[-1]))
-                self.assertEqual(observations[-1][2], str(self.repo))
+                commands = [value for kind, value in events if kind == "command"]
+                steps = ["round" if kind == "round" else "clone" if "clone" in value else "tip" if "ls-remote" in value
+                         else "push" if "push" in value and "--recurse-submodules=no" in value else None for kind, value in events]
+                # Both gates read the remote, then the tip is read immediately before the push and once after it.
+                self.assertEqual([step for step in steps if step], ["round", "clone", "round", "tip", "push", "tip"])
+                before, after = (value for kind, value in events if kind == "command" and "ls-remote" in value)
+                self.assertNotEqual(before[2], str(self.repo))
+                self.assertEqual(after[2], str(self.repo))
                 self.assertFalse(any(args[-1].endswith(":refs/flurry/push-base") for args in commands))
-                # Each advertisement of an older tip is checked for containment; an equal tip needs no check.
-                pushes = [args for args in commands if "merge-base" in args and args[-1] == head and args[2] != str(self.repo)]
-                self.assertEqual(len(pushes), 3 if advancing else 0)
+                # The rehearsal and each later observation of an older tip check containment; an equal tip needs no check.
+                contained = [args for args in commands if "merge-base" in args and args[-1] == head and args[2] != str(self.repo)]
+                self.assertEqual(len(contained), 3 if advancing else 0)
                 self.assertFalse(any("stash" in args and "push" in args for args in commands))
                 self.assertEqual(self.remote_head("a"), head)
         self.assertEqual(audit.read_text().splitlines(), ["push", "push"])
@@ -330,55 +389,55 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual(len(fetches), 2)
         self.assertEqual(self.remote_head("a"), self.git(self.repo, "rev-parse", "HEAD"))
 
-    def test_second_advertisement_rejects_a_remote_move_before_promotion(self):
+    def independent_remote_work(self):
+        """A commit the remote does not hold yet; `publish()` moves the remote branch to it."""
         _, _, seed = self.repos["a"]
-        self.git(self.repo, "commit", "--allow-empty", "-m", "local work")
-        local = self.git(self.repo, "rev-parse", "HEAD")
-        self.git(seed, "commit", "--allow-empty", "-m", "independent work")
-        remote = self.git(seed, "rev-parse", "HEAD")
-        call = self.runner.call
-        advertised = 0
+        (seed / "remote.txt").write_text("independent work\n")
+        self.git(seed, "add", "remote.txt")
+        self.git(seed, "commit", "-m", "independent work")
+        return self.git(seed, "rev-parse", "HEAD"), lambda: self.git(seed, "push", "--force", "origin", "main")
 
-        def advance_after_baseline_fetch(args, *rest):
-            nonlocal advertised
-            result = call(args, *rest)
-            if "ls-remote" in args:
-                advertised += 1
+    def local_work(self):
+        (self.repo / "local.txt").write_text("local work\n")
+        self.git(self.repo, "add", "local.txt")
+        self.git(self.repo, "commit", "-m", "local work")
+        return self.git(self.repo, "rev-parse", "HEAD")
+
+    def test_gate_after_the_rehearsal_rejects_a_remote_move_since_the_baseline_fetch(self):
+        local = self.local_work()
+        remote, publish = self.independent_remote_work()
+
+        def after_baseline_fetch(args):
             if args[-1].endswith(":refs/flurry/baseline"):
-                self.git(seed, "push", "origin", "main")
-            return result
+                publish()
 
-        with patch.object(self.runner, "call", side_effect=advance_after_baseline_fetch):
+        with self.observed(after_command=after_baseline_fetch) as events:
             with self.assertRaisesRegex(FlurryError, "a: planned push is not fast-forward: origin/refs/heads/main is at " + remote):
                 self.run_sync(self.preserve)
-        self.assertEqual(advertised, 2)
+        self.assertEqual([kind for kind, _ in events].count("round"), 2)
+        self.assertFalse(any(kind == "command" and "ls-remote" in value for kind, value in events))
+        self.assertEqual(self.remote_head("a"), remote)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), local)
+        self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")
+        self.assertEqual(self.journal()["action"], "preparing")
+
+    def test_check_before_promotion_rejects_a_remote_move_since_the_gate(self):
+        local = self.local_work()
+        remote, publish = self.independent_remote_work()
+
+        with self.observed(after_round=lambda number: publish() if number == 2 else None) as events:
+            with self.assertRaisesRegex(FlurryError, "a: planned push is not fast-forward: origin/refs/heads/main is at " + remote):
+                self.run_sync(self.preserve)
+        self.assertEqual(sum(1 for kind, value in events if kind == "command" and "ls-remote" in value), 1)
         self.assertEqual(self.remote_head("a"), remote)
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), local)
         self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")
         self.assertEqual(self.journal()["action"], "locking:a")
 
     def test_remote_move_before_the_baseline_fetch_is_rehearsed_and_published(self):
-        _, _, seed = self.repos["a"]
-        (self.repo / "local.txt").write_text("local work\n")
-        self.git(self.repo, "add", "local.txt")
-        self.git(self.repo, "commit", "-m", "local work")
-        (seed / "remote.txt").write_text("independent work\n")
-        self.git(seed, "add", "remote.txt")
-        self.git(seed, "commit", "-m", "independent work")
-        remote = self.git(seed, "rev-parse", "HEAD")
-        call = self.runner.call
-        advertised = 0
-
-        def advance_after_first_advertisement(args, *rest):
-            nonlocal advertised
-            result = call(args, *rest)
-            if "ls-remote" in args:
-                advertised += 1
-                if advertised == 1:
-                    self.git(seed, "push", "origin", "main")
-            return result
-
-        with patch.object(self.runner, "call", side_effect=advance_after_first_advertisement):
+        self.local_work()
+        remote, publish = self.independent_remote_work()
+        with self.observed(after_round=lambda number: publish() if number == 1 else None):
             self.assertEqual(self.run_sync(self.preserve).document["status"], "complete")
         head = self.git(self.repo, "rev-parse", "HEAD")
         self.assertEqual(self.remote_head("a"), head)
@@ -386,25 +445,35 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual((self.repo / "local.txt").read_text(), "local work\n")
         self.assertEqual((self.repo / "remote.txt").read_text(), "independent work\n")
 
+    def test_remote_rewritten_before_the_baseline_fetch_is_rehearsed_and_published(self):
+        _, origin, seed = self.repos["a"]
+        base = self.remote_head("a")
+        (seed / "replaced.txt").write_text("to be replaced\n")
+        self.git(seed, "add", "replaced.txt")
+        self.git(seed, "commit", "-m", "published, then replaced")
+        self.git(seed, "push", "origin", "main")
+        replaced = self.git(seed, "rev-parse", "HEAD")
+        self.git(seed, "reset", "--hard", base)
+        rewritten, publish = self.independent_remote_work()
+        self.local_work()
+        with self.observed(after_round=lambda number: publish() if number == 1 else None):
+            self.assertEqual(self.run_sync(self.preserve).document["status"], "complete")
+        self.assertEqual(self.remote_head("a"), self.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD^"), rewritten)
+        self.assertEqual(self.runner.git_status(origin, "merge-base", "--is-ancestor", replaced, "main", allowed=(0, 1)), 1)
+        self.assertEqual(self.git(origin, "ls-tree", "--name-only", "main"), "edit.txt\nlocal.txt\nremote.txt")
+
     def test_final_rehearsal_failure_remains_resumable_with_dirty_work_preserved(self):
         (self.repo / "edit.txt").write_text("staged\n")
         self.git(self.repo, "add", "edit.txt")
         (self.repo / "edit.txt").write_text("unstaged\n")
         untracked = self.repo / "untracked"
         untracked.write_bytes(b"private\x00\xff")
-        call = self.runner.call
-        advertised = 0
+        def dirty_trial_at_the_check_before_promotion(args):
+            if "ls-remote" in args and args[2] != str(self.repo):
+                (Path(args[2]) / "late-file").write_text("trial changed\n")
 
-        def dirty_trial_after_second_advertisement(args, *rest):
-            nonlocal advertised
-            result = call(args, *rest)
-            if "ls-remote" in args:
-                advertised += 1
-                if advertised == 2:
-                    (Path(args[2]) / "late-file").write_text("trial changed\n")
-            return result
-
-        with patch.object(self.runner, "call", side_effect=dirty_trial_after_second_advertisement):
+        with self.observed(after_command=dirty_trial_at_the_check_before_promotion):
             with self.assertRaisesRegex(FlurryError, "Restore rehearsal requires a clean trial"):
                 self.run_sync(self.preserve)
         failed = self.journal()
@@ -1550,6 +1619,29 @@ class SyncTests(SyncFixture, unittest.TestCase):
             self.run_sync(self.options("preserve"))
         self.assertEqual(before, self.git(a, "rev-parse", "HEAD"))
         self.assertEqual(before, self.remote_head("a"))
+
+    def test_gate_refuses_a_stale_consumer_before_its_provider_is_published(self):
+        a = self.add_repo("a", {})
+        b = self.add_repo("b", {"a": "a"})
+        seed = self.repos["b"][2]
+        published = self.remote_head("a")
+        self.git(a, "commit", "--allow-empty", "-m", "provider work")
+        self.git(b, "commit", "--allow-empty", "-m", "consumer work")
+        self.git(seed, "commit", "--allow-empty", "-m", "independent work")
+        moved = self.git(seed, "rev-parse", "HEAD")
+
+        def after_baseline_fetch_of_b(args):
+            if args[-1].endswith(":refs/flurry/baseline") and args[2].endswith("/trial-1"):
+                self.git(seed, "push", "origin", "main")
+
+        with self.observed(after_command=after_baseline_fetch_of_b):
+            with self.assertRaises(FlurryError) as refusal:
+                self.run_sync(self.options("preserve"))
+        lines = str(refusal.exception).splitlines()
+        self.assertTrue(lines[0].startswith(f"b: planned push is not fast-forward: origin/refs/heads/main is at {moved}, "), lines[0])
+        self.assertTrue(lines[-2].startswith("Published: none. Not published: a, b. "), lines[-2])
+        self.assertEqual(self.remote_head("a"), published)
+        self.assertEqual(self.remote_head("b"), moved)
 
     def test_commit_all_publishes_user_work_before_lock_cascade(self):
         a = self.add_repo("a", {})

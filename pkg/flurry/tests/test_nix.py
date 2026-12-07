@@ -81,6 +81,16 @@ class NixLockTests(unittest.TestCase):
     def lock(self, nodes):
         (self.path / "flake.lock").write_text(json.dumps({"version": 7, "root": "root", "nodes": nodes}))
 
+    def test_malformed_lock_edge_names_its_node_and_input(self):
+        self.lock({"root": {"inputs": {"provider": "provider"}},
+                   "provider": {"locked": {"type": "github", "owner": "owner", "repo": "provider", "rev": "a" * 40}, "inputs": {"library": False}}})
+        lock = self.path / "flake.lock"
+        self.assertEqual(set(self.nix.locked_inputs(self.path)), {"provider"})
+        from flurry.nix import LockGraph
+        with self.assertRaises(FlurryError) as refusal:
+            LockGraph.read(lock).children("provider")
+        self.assertEqual(str(refusal.exception), f"input 'library' of lock node 'provider': Malformed lock follows reference False in {lock}")
+
     def test_direct_locked_sources_resolve_nested_follows_and_nonflake(self):
         self.lock({
             "root": {"inputs": {"provider": "provider", "alias": ["provider", "nested"], "nonflake": "source", "tarball": "tarball"}},

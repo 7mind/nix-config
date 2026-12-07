@@ -103,6 +103,17 @@ class CliTests(unittest.TestCase):
             self.assertIn("Unknown configuration", errors.getvalue())
             self.assertFalse((root / ".flurry").exists())
 
+    def test_error_output_shows_control_characters_as_escapes_and_keeps_its_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / "flurry.toml").write_text('[repositories.dep]\nsource = "github:owner/repo\\u001b[2J"\n')
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                result = main(["status", "--root", temporary])
+        self.assertEqual(result, 1)
+        self.assertNotIn("\x1b", errors.getvalue())
+        self.assertIn("source github:owner/repo\\x1b[2J: ", errors.getvalue())
+        self.assertTrue(errors.getvalue().endswith("\n"))
+
     def test_nonpositive_timeout_is_rejected(self):
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):

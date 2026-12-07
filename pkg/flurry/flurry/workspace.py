@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from .clean import REFS, CheckoutRefs, Context
 from .nix import Input, Nix
 from .process import FlurryError, Runner, error_context
-from .source import Source, parse_source
+from .source import Source, describe, parse_source
 
 CONFIG_FILES = ("flurry.toml", "flurry.local.toml")
 
@@ -144,29 +144,38 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
     root = root.resolve()
     if not root.is_dir():
         raise FlurryError(f"Workspace root is not a directory: {root}")
-    base, local = (_table(root / name) for name in CONFIG_FILES)
-    excludes = tuple(dict.fromkeys(_exclude(value) for value in (*base.get("exclude", []), *local.get("exclude", []), *extra_excludes)))
+    tables = {root / name: _table(root / name) for name in CONFIG_FILES}
+    patterns: list[str] = []
+    for origin, values in (*((str(file), table.get("exclude", [])) for file, table in tables.items()), ("--exclude", extra_excludes)):
+        with error_context(origin):
+            patterns.extend(_exclude(value) for value in values)
+    excludes = tuple(dict.fromkeys(patterns))
     repositories: dict[str, dict[str, object]] = {}
-    for table in (base, local):
+    # The file that has the last word on each setting, for errors found only after the overlay.
+    written: dict[str, dict[str, Path]] = {}
+    for file, table in tables.items():
         for name, settings in table.get("repositories", {}).items():
             repositories[name] = repositories.get(name, {}) | settings
+            written.setdefault(name, {}).update(dict.fromkeys(("", *settings), file))
     configured: list[RepoSettings] = []
     paths: dict[Path, str] = {}
     for name, settings in sorted(repositories.items()):
-        with error_context(f"configuration of {root}: repositories.{name}"):
+        with error_context(f"{written[name].get('path', written[name][''])}: repositories.{name}"):
             path = (root / settings.get("path", name)).resolve()
             if not path.is_relative_to(root) or path == root:
                 raise FlurryError(f"path {settings.get('path', name)!r} escapes workspace children: it resolves to {path}")
             if path in paths:
                 raise FlurryError(f"path {path} is already configured as repositories.{paths[path]}")
             paths[path] = name
+        with error_context(f"{written[name].get('source', written[name][''])}: repositories.{name}"):
             source = parse_source(settings["source"], root) if "source" in settings else None
             if "source" in settings and source is None:
-                raise FlurryError(f"source {settings['source']!r} is not a Git source")
-            configured.append(RepoSettings(name, path, settings.get("rebase_onto"), settings.get("push_remote"), settings.get("push_ref"), source))
+                raise FlurryError(f"source {describe(settings['source'])} is not a Git source")
+        configured.append(RepoSettings(name, path, settings.get("rebase_onto"), settings.get("push_remote"), settings.get("push_ref"), source))
     hosts: list[str] = []
-    for value in local.get("gitlab_hosts", base.get("gitlab_hosts", [])):
-        with error_context(f"configuration of {root}: gitlab_hosts entry {value!r}"):
+    file = next((file for file in reversed(tables) if "gitlab_hosts" in tables[file]), root / CONFIG_FILES[0])
+    for value in tables[file].get("gitlab_hosts", []):
+        with error_context(f"{file}: gitlab_hosts entry {value!r}"):
             source = parse_source({"type": "gitlab", "owner": "validation", "repo": "validation", "host": value}, root)
         hosts.append(source.host)
     return Config(root, excludes, tuple(configured), tuple(dict.fromkeys(hosts)))

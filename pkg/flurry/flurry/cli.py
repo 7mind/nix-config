@@ -13,7 +13,7 @@ from .git import Git
 from .nix import Nix
 from .output import ColourMode, Console, Tone
 from .permissions import Permissions
-from .process import FlurryError, Runner, command_line, redact
+from .process import FlurryError, Runner, command_line, printable, redact
 from .pull import Pull
 from .state import Journal, workspace_lock
 from .sync import Sync, SyncOptions, plan_sync
@@ -253,7 +253,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return execute(args, console)
     except (FlurryError, OSError, ValueError) as error:
-        console.diagnostic(f"flurry: {redact(str(error))}", Tone.ERROR)
+        # Messages quote file names, refs and the output of other programs: nothing of that may steer the terminal.
+        message = "\n".join("\t".join(map(printable, line.split("\t"))) for line in redact(str(error)).split("\n"))
+        console.diagnostic(f"flurry: {message}", Tone.ERROR)
         return 1
     except KeyboardInterrupt:
         console.diagnostic("flurry: interrupted; inspect retained run/recovery data before retrying", Tone.ERROR)

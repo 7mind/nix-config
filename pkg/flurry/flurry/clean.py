@@ -105,9 +105,13 @@ class SymlinkedParents:
 
     def above(self, name: str) -> bool:
         directory = name.rpartition('/')[0]
-        below = self._below.get(directory)
-        if below is None:
-            below = self._below[directory] = self.above(directory) or os.path.islink(os.path.join(self._root, directory))
+        unknown = []
+        while directory not in self._below:
+            unknown.append(directory)
+            directory = directory.rpartition('/')[0]
+        below = self._below[directory]
+        for directory in reversed(unknown):
+            below = self._below[directory] = below or os.path.islink(os.path.join(self._root, directory))
         return below
 
 

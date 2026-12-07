@@ -9,13 +9,89 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from flurry.process import FlurryError, Runner, error_context, redact
+from flurry.process import FlurryError, Runner, error_context, redact, reproduction
 
 
 class ProcessTests(unittest.TestCase):
     def test_redacts_url_credentials_including_token_only_userinfo(self):
         self.assertEqual(redact("https://secret@forge.example/x"), "https://[redacted]@forge.example/x")
         self.assertEqual(redact("https://user:secret@forge.example/x"), "https://[redacted]@forge.example/x")
+
+    def test_redacts_the_password_of_any_other_url_and_keeps_its_user(self):
+        for url, shown in (("ssh://git:secret@forge.example/x", "ssh://git:[redacted]@forge.example/x"),
+                           ("git+ssh://git:secret@forge.example:22/x", "git+ssh://git:[redacted]@forge.example:22/x"),
+                           ("source tarball+https://user:secret@forge.example/x.tar.gz: refused", "source tarball+https://[redacted]@forge.example/x.tar.gz: refused"),
+                           ("ftp://user:secret@forge.example/x and ssh://git@forge.example/y", "ftp://user:[redacted]@forge.example/x and ssh://git@forge.example/y"),
+                           ("git@forge.example:team/x.git at 12:30", "git@forge.example:team/x.git at 12:30")):
+            with self.subTest(url=url):
+                self.assertEqual(redact(url), shown)
+
+    def test_command_with_a_control_character_is_not_offered_for_pasting(self):
+        self.assertEqual(reproduction(["git", "-C", "/work/a b", "status"], None), "  command: git -C '/work/a b' status")
+        self.assertEqual(reproduction(["git", "-C", "/work/new\nline", "status"], None),
+                         "  command (control characters shown as escapes): git -C '/work/new\\nline' status")
+        self.assertEqual(reproduction(["git", "status"], Path("/work/\x1b[0m")),
+                         "  command (control characters shown as escapes): cd '/work/\\x1b[0m' && git status")
+
+    def test_background_commands_overlap_and_keep_their_order_status_and_output(self):
+        runner = Runner(os.environ, 10)
+        script = "import sys,time;time.sleep(0.4);print(sys.argv[1]);sys.stderr.write('note');sys.exit(int(sys.argv[2]))"
+        commands = [[sys.executable, "-c", script, name, status] for name, status in (("first", "0"), ("second", "3"), ("third", "0"))]
+        started = time.monotonic()
+        with runner.background(commands, 3) as asked:
+            results = asked.results()
+        self.assertLess(time.monotonic() - started, 1.1)
+        self.assertEqual([(result.stdout, result.stderr, result.returncode) for result in results],
+                         [(b"first\n", b"note", 0), (b"second\n", b"note", 3), (b"third\n", b"note", 0)])
+        self.assertEqual({timing.args[3] for timing in runner.slowest(5, 0.3)}, {"first", "second", "third"})
+
+    def test_background_commands_start_no_more_than_the_limit_at_a_time(self):
+        runner = Runner(os.environ, 10)
+        with tempfile.TemporaryDirectory() as temporary:
+            script = ("import os,sys,time;d=sys.argv[1];open(os.path.join(d,'s'+sys.argv[2]),'w').close();"
+                      "print(len(os.listdir(d)));time.sleep(0.3);os.remove(os.path.join(d,'s'+sys.argv[2]))")
+            with runner.background([[sys.executable, "-c", script, temporary, str(index)] for index in range(4)], 2) as asked:
+                running = [int(result.stdout) for result in asked.results()]
+        self.assertEqual(max(running), 2)
+
+    def test_leaving_the_block_stops_background_commands_whatever_the_reason(self):
+        for reason in (KeyboardInterrupt, FlurryError("abandoned")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temporary:
+                marker = Path(temporary) / "pid"
+                script = f"import os,time;open({str(marker)!r},'w').write(str(os.getpid()));time.sleep(30)"
+                started = time.monotonic()
+                with self.assertRaises(type(reason) if isinstance(reason, Exception) else reason):
+                    with Runner(os.environ, 60).background([[sys.executable, "-c", script]] * 1, 4):
+                        while not marker.exists() or not marker.read_text():
+                            time.sleep(0.01)
+                        raise reason
+                self.assertLess(time.monotonic() - started, 5)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(marker.read_text()), 0)
+
+    def test_background_timeout_and_launch_failure_stop_the_other_commands(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = Path(temporary) / "pid"
+            sleeper = [sys.executable, "-c", f"import os,time;open({str(marker)!r},'w').write(str(os.getpid()));time.sleep(30)"]
+            with self.assertRaisesRegex(FlurryError, r"timed out after 0\.5 seconds \(--timeout\).*\n  command: "):
+                with Runner(os.environ, 0.5).background([sleeper], 1) as asked:
+                    asked.results()
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(marker.read_text()), 0)
+            marker.unlink()
+            missing = str(Path(temporary) / "missing-program")
+            with self.assertRaisesRegex(FlurryError, rf"^Cannot execute {re.escape(missing)}: "):
+                with Runner(os.environ, 60).background([sleeper, [missing]], 2):
+                    self.fail("the block must not run")
+            deadline = time.monotonic() + 5
+            while marker.exists() and marker.read_text() and time.monotonic() < deadline:
+                try:
+                    os.kill(int(marker.read_text()), 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.assertFalse(marker.exists() and marker.read_text(), "a started command outlived the failed launch of its sibling")
 
     def test_arguments_are_not_shell_evaluated(self):
         runner = Runner(os.environ, 10)

@@ -86,6 +86,26 @@ class SourceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(parse_source(value, Path.cwd()))
 
+    def test_credentials_are_refused_in_any_url_and_never_echoed(self):
+        for value in ("tarball+https://user:MOCK@example.com/archive.tar.gz", "file+https://MOCK@example.com/data.json",
+                      "hg+ssh://hg:MOCK@example.com/repository", "git+ssh://git:MOCK@example.com/repo.git",
+                      "https://user:MOCK@example.com/repo.git", "http://MOCK@example.com/archive.tar.gz",
+                      {"type": "git", "url": "ssh://git:MOCK@example.com/repo.git"}):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(FlurryError, "Credentials in source URLs are forbidden") as refusal:
+                    parse_source(value, Path.cwd())
+                self.assertNotIn("MOCK", str(refusal.exception))
+        for value in ("hg+ssh://hg@example.com/repository", {"type": "tarball", "url": "https://user:MOCK@example.com/archive.tar.gz"}):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_source(value, Path.cwd()))
+
+    def test_a_source_label_cannot_steer_the_terminal(self):
+        with self.assertRaises(FlurryError) as refusal:
+            parse_source("github:owner/repo\x1b[2J\x9b0m", Path.cwd())
+        self.assertNotIn("\x1b", str(refusal.exception))
+        self.assertNotIn("\x9b", str(refusal.exception))
+        self.assertIn("source github:owner/repo\\x1b[2J\\x9b0m: ", str(refusal.exception))
+
     def test_refusals_name_the_source_and_the_offending_part_without_credentials(self):
         for value, expected in (
             ("ftp://example.com/repo", ("source ftp://example.com/repo: ", "scheme 'ftp'")),

@@ -74,7 +74,11 @@ class LockGraph:
         return current
 
     def children(self, key: str) -> dict[str, str]:
-        return {name: self._resolve(reference, frozenset()) for name, reference in self._inputs(key).items()}
+        resolved = {}
+        for name, reference in self._inputs(key).items():
+            with error_context(f"input {name!r} of lock node {key!r}"):
+                resolved[name] = self._resolve(reference, frozenset())
+        return resolved
 
 
 class Nix:

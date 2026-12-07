@@ -158,6 +158,30 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(FlurryError, "escapes workspace"):
             load_config(self.root, ())
 
+    def test_configuration_errors_name_the_file_that_holds_the_setting(self):
+        base, local = self.root / "flurry.toml", self.root / "flurry.local.toml"
+        for files, extra, expected in (
+            ({local: 'exclude = ["../outside"]\n'}, (), f"{local}: Exclusion pattern '../outside' "),
+            ({}, ("../outside",), "--exclude: Exclusion pattern '../outside' "),
+            ({base: '[repositories.dep]\npath = "dep"\n', local: '[repositories.dep]\nsource = "git+ssh://git:MOCK@example.com/dep.git"\n'}, (),
+             f"{local}: repositories.dep: source git+ssh://git:[redacted]@example.com/dep.git: Credentials"),
+            ({base: '[repositories.dep]\nsource = "tarball+https://example.com/dep.tar.gz"\n', local: '[repositories.dep]\npath = "dep"\n'}, (),
+             f"{base}: repositories.dep: source tarball+https://example.com/dep.tar.gz is not a Git source"),
+            ({base: '[repositories.dep]\nsource = "github:example/dep"\n', local: '[repositories.dep]\npath = ".."\n'}, (),
+             f"{local}: repositories.dep: path '..' escapes workspace children"),
+            ({base: 'gitlab_hosts = ["gitlab.example.com"]\n', local: 'gitlab_hosts = ["bad host"]\n'}, (),
+             f"{local}: gitlab_hosts entry 'bad host': "),
+        ):
+            with self.subTest(expected=expected):
+                for file in (base, local):
+                    file.unlink(missing_ok=True)
+                for file, text in files.items():
+                    file.write_text(text)
+                with self.assertRaises(FlurryError) as refusal:
+                    load_config(self.root, extra)
+                self.assertTrue(str(refusal.exception).startswith(expected), str(refusal.exception))
+                self.assertNotIn("MOCK", str(refusal.exception))
+
     def test_unmatched_exclusion_does_not_block_discovery(self):
         self.assertEqual(discover(load_config(self.root, ("*worktree*",)), self.runner), ())
 

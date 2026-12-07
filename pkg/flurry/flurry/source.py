@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypeGuard
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
-from .process import FlurryError, error_context, redact
+from .process import FlurryError, error_context, printable, redact
 
 # What Nix fetches without Git: these never name a workspace provider.
 NON_GIT_TYPES = ("path", "tarball", "file", "hg", "mercurial", "sourcehut")
@@ -95,7 +95,7 @@ def describe(value: object) -> str:
     """A source as its owner wrote it, short enough for an error message and without credentials."""
     if isinstance(value, Mapping):
         value = "{" + ", ".join(f"{key} = {item!r}" for key, item in sorted(value.items())) + "}"
-    return redact(str(value))
+    return printable(redact(str(value)))
 
 
 def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None:
@@ -149,6 +149,9 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
         raise FlurryError(f"Malformed source URL: {error}") from error
     if parsed.scheme == "indirect":
         raise FlurryError("Registry source resolution is unsupported; use an explicit Git source")
+    # Whatever fetches it: a URL that Flurry reads, prints or hands to Nix carries no secret.
+    if parsed.password is not None or (parsed.username is not None and parsed.scheme.rpartition("+")[2] in ("http", "https")):
+        raise FlurryError("Credentials in source URLs are forbidden; use a credential helper or SSH")
     if parsed.scheme in NON_GIT_SCHEMES:
         return None
     if parsed.fragment:
@@ -209,8 +212,6 @@ def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
             clone_url = f"ssh://{_user(user)}{host}/{quote(project, safe='/')}.git"
             fetch_url = clone_url
         elif scheme in ("https", "ssh"):
-            if parsed.password is not None or (scheme == "https" and parsed.username is not None):
-                raise FlurryError("Credentials in source URLs are forbidden; use a credential helper or SSH")
             if not parsed.hostname:
                 raise FlurryError("the Git URL has no host")
             try:

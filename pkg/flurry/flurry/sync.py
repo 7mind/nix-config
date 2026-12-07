@@ -13,7 +13,8 @@ from .clean import CleanCheckout, Context, clean_checkout, config_values, physic
 from .git import Git, Prepared, Recovery
 from .input_updates import InputUpdate, select_input_updates
 from .nix import Input, LockGraph, Nix
-from .process import Advertisement, FlurryError, Runner, error_context, redact, remote_advertisement, remote_head
+from .process import (Advertisement, FlurryError, Runner, advertisement_query, error_context, parse_advertisement, redact,
+                      remote_advertisement, remote_head)
 from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
 from .workspace import Config, Edge, Repository, WorkspaceGraph, build_graph, discover, provider_identities
@@ -230,22 +231,34 @@ def plan_sync(config: Config, runner: Runner, nix: Nix, options: SyncOptions, *,
 
 
 class DefaultBranches:
-    """The branch an input without a ref follows: each remote's HEAD, asked once per run."""
+    """The branch an input without a ref follows, as one round of advertisements observed it."""
 
     def __init__(self, runner: Runner, advertised: Mapping[str, Advertisement]):
         self._runner = runner
         self._advertised = advertised
         self._asked: dict[str, str | None] = {}
+        self._contacted: dict[tuple[Path, str], str | None] = {}
+
+    def _contacts(self, repo: Path, url: str) -> str | None:
+        """The repository Git would really read for `url` in this checkout, URL rewriting (insteadOf) applied."""
+        key = (repo, url)
+        if key not in self._contacted:
+            try:
+                effective = parse_source(self._runner.git_text(repo, "ls-remote", "--get-url", url), repo)
+            except FlurryError:
+                effective = None
+            self._contacted[key] = None if effective is None else effective.repository_id
+        return self._contacted[key]
 
     def followed_by(self, edge: Edge, target: Target) -> str:
         source = edge.input.source
         if source is None or source.clone_url is None:
             raise FlurryError(f"{edge.consumer.name}.{edge.input.name}: cannot resolve a default branch for a non-Git source")
-        if source.repository_id == target.repository_id:
-            # The same repository as the one published to: its advertisement already names HEAD.
+        if source.repository_id == target.repository_id == self._contacts(target.repository.path, source.clone_url):
+            # Reading the input reaches the repository that is published to: its advertisement already names HEAD.
             url, branch = target.push_url, self._advertised[target.repository.name].default_branch
         else:
-            # The input names this checkout by another identity (its path): ask what the input reads.
+            # Another identity (the checkout's own path) or a rewritten URL: ask what the input reads.
             url = source.clone_url
             if url not in self._asked:
                 self._asked[url] = remote_advertisement(self._runner, target.repository.path, url, target.push_ref).default_branch
@@ -382,9 +395,8 @@ class Sync:
     def _synchronize(self, config: Config, plan: SyncPlan, witnesses: dict[str, CleanCheckout],
                      selected_inventory: tuple[InventoryEntry, ...], guard: ResumeGuard | None, run: _Run) -> None:
         options, journal, targets = run.options, run.journal, run.targets
-        with ThreadPoolExecutor(max_workers=min(MAX_REMOTE_QUERIES, len(plan.targets))) as remotes:
-            # The remotes answer while the initial checkpoints are computed.
-            advertising = {target.repository.name: remotes.submit(self._advertise, target) for target in plan.targets}
+
+        def record_checkpoints() -> None:
             for target in plan.targets:
                 repo = target.repository
                 journal.repository(repo.name, {
@@ -392,25 +404,19 @@ class Sync:
                     "checkpoint": witnesses[repo.name].checkpoint if repo.name in witnesses else full_checkpoint(repo.path, self.runner),
                     "push_ref": target.push_ref, "push_remote": target.push_remote,
                 })
-            advertised = {name: future.result() for name, future in advertising.items()}
-        defaults = DefaultBranches(self.runner, advertised)
-        validate_edges(plan.graph, targets, defaults)
-        prepared = run.prepared = self._prepare_all(plan.targets, options, journal, witnesses, advertised)
-        proven = {repo.path: repo for repo in plan.repositories if repo.name in witnesses} if all(
-            item.clean_trial is not None for item in prepared.values()) else {}
+
+        # Each gate reads the remotes afresh: this round, before any rehearsal, serves the first one.
+        validate_edges(plan.graph, targets, DefaultBranches(self.runner, self._advertisements(plan.targets, record_checkpoints)))
+        prepared = run.prepared = self._prepare_all(plan.targets, options, journal, witnesses)
         declarations: dict[Path, tuple[Input, ...]] = {}
-        current = discover(config, self.runner, verified=proven, nix=self.nix, declarations=declarations,
-                           declaration_roots={item.repo: item.trial for item in prepared.values()})
-        if inventory(current) != selected_inventory:
-            raise FlurryError("Workspace inventory changed during rehearsal; refusing publication. "
-                              + inventory_changes(selected_inventory, inventory(current)))
-        trial_repositories = tuple(
-            replace(repo, path=prepared[repo.name].trial, head=prepared[repo.name].head)
-            if repo.name in prepared else repo
-            for repo in current
-        )
-        graph = build_graph(trial_repositories, self.nix, declarations=declarations)
-        validate_edges(graph, targets, defaults)
+        rehearsed: list[tuple[tuple[Repository, ...], WorkspaceGraph]] = []
+        # The second round, after every rehearsal and before any publication: what the remotes hold now.
+        advertised = self._advertisements(plan.targets, lambda: rehearsed.append(
+            self._rehearsed_graph(config, plan, witnesses, prepared, selected_inventory, declarations)))
+        (trial_repositories, graph), = rehearsed
+        for target in plan.targets:
+            self._check_push_base(target, prepared[target.repository.name], advertised[target.repository.name].tip)
+        validate_edges(graph, targets, DefaultBranches(self.runner, advertised))
         updates = select_input_updates(options.update_inputs, graph, declarations)
         for name, item in prepared.items():
             with error_context(name):
@@ -434,9 +440,37 @@ class Sync:
                 self.git.cleanup(recovery)
             journal.repository(name, {"recovery_refs_cleaned": True})
 
-    def _advertise(self, target: Target) -> Advertisement:
-        with error_context(f"{target.repository.name}: asking {target.push_remote} for its default branch and {target.push_ref}"):
-            return remote_advertisement(self.runner, target.repository.path, target.push_url, target.push_ref)
+    def _rehearsed_graph(self, config: Config, plan: SyncPlan, witnesses: dict[str, CleanCheckout], prepared: dict[str, Prepared],
+                         selected_inventory: tuple[InventoryEntry, ...],
+                         declarations: dict[Path, tuple[Input, ...]]) -> tuple[tuple[Repository, ...], WorkspaceGraph]:
+        """The workspace as the rehearsals left it: the same repositories, their declarations read from the trials."""
+        proven = {repo.path: repo for repo in plan.repositories if repo.name in witnesses} if all(
+            item.clean_trial is not None for item in prepared.values()) else {}
+        current = discover(config, self.runner, verified=proven, nix=self.nix, declarations=declarations,
+                           declaration_roots={item.repo: item.trial for item in prepared.values()})
+        if inventory(current) != selected_inventory:
+            raise FlurryError("Workspace inventory changed during rehearsal; refusing publication. "
+                              + inventory_changes(selected_inventory, inventory(current)))
+        trial_repositories = tuple(
+            replace(repo, path=prepared[repo.name].trial, head=prepared[repo.name].head)
+            if repo.name in prepared else repo
+            for repo in current
+        )
+        return trial_repositories, build_graph(trial_repositories, self.nix, declarations=declarations)
+
+    def _advertisements(self, targets: tuple[Target, ...], meanwhile: Callable[[], None]) -> dict[str, Advertisement]:
+        """Default branch and branch tip of every push remote, asked side by side while `meanwhile` runs here."""
+        queries = [Runner.git_command(target.repository.path, *advertisement_query(target.push_url, target.push_ref)) for target in targets]
+        with self.runner.background(queries, MAX_REMOTE_QUERIES) as asked:
+            meanwhile()
+            results = asked.results()
+        advertised: dict[str, Advertisement] = {}
+        for target, query, result in zip(targets, queries, results):
+            with error_context(f"{target.repository.name}: asking {target.push_remote} for its default branch and {target.push_ref}"):
+                if result.returncode:
+                    raise Runner.failure(query, None, result)
+                advertised[target.repository.name] = parse_advertisement(result.stdout, target.push_url, target.push_ref)
+        return advertised
 
     def _update_lock(self, run: _Run, name: str, edges: list[Edge], pins: dict[str, tuple[Source, str]], frozen_ids: set[str]) -> None:
         """Refresh the inputs this repository takes from published providers, then validate the result."""
@@ -554,7 +588,7 @@ class Sync:
         return revisions
 
     def _prepare_all(self, targets: tuple[Target, ...], options: SyncOptions, journal: Journal,
-                     witnesses: dict[str, CleanCheckout], advertised: Mapping[str, Advertisement]) -> dict[str, Prepared]:
+                     witnesses: dict[str, CleanCheckout]) -> dict[str, Prepared]:
         storage_locks = {target.repository.common_dir: Lock() for target in targets}
 
         def prepare(index: int, target: Target) -> Prepared:
@@ -563,7 +597,6 @@ class Sync:
             with error_context(name), storage_locks[target.repository.common_dir]:
                 item = self.git.prepare(target.repository.path, journal.directory / f"trial-{index}", target.baseline, options.dirty_mode, options.message, options.commit_scope, remote=target.remote, witness=witnesses.get(name), remote_url=target.baseline_url)
                 item.lock_state = physical_file(item.trial / "flake.lock")
-                self._check_push_base(target, item, advertised[name].tip)
                 return item
 
         prepared: dict[str, Prepared] = {}
@@ -592,7 +625,8 @@ class Sync:
             return
         if remote != item.baseline:
             self.runner.git(item.trial, "fetch", "--no-tags", "--no-recurse-submodules", target.push_url, f"+{target.push_ref}:refs/flurry/push-base")
-        if self.runner.git_status(item.trial, "merge-base", "--is-ancestor", remote, item.head, allowed=(0, 1)):
+        # 128: the remote moved again and the rehearsal never received `remote`; it cannot contain it either.
+        if self.runner.git_status(item.trial, "merge-base", "--is-ancestor", remote, item.head, allowed=(0, 1, 128)):
             raise FlurryError(f"{target.repository.name}: planned push is not fast-forward: {target.push_remote}/{target.push_ref} is at {remote}, "
                               f"which the prepared commit {item.head} does not contain; reconcile published history manually (no force pushes)")
 

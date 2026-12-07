@@ -116,6 +116,23 @@ class PullPlanningTests(unittest.TestCase):
         permissions = PermissionDummy(states)
         return Pull(runner, Nix(runner), permissions), runner, permissions
 
+    def test_plan_never_prints_the_credentials_of_its_root_reference(self):
+        pull, runner, _ = self.planner(lock({}, {}), {})
+        for reference in ("https://user:MOCK@example.com/team/root", "tarball+https://user:MOCK@example.com/root.tar.gz"):
+            with self.subTest(reference=reference):
+                plan = pull.plan(reference, self.root, (), {})
+                self.assertFalse(plan.complete)
+                self.assertNotIn("MOCK", json.dumps(plan.to_dict()))
+                self.assertIn("Credentials in source URLs are forbidden", plan.issues[0])
+        self.assertEqual(runner.commands, [])
+
+    def test_malformed_lock_edge_names_the_root_the_node_and_the_input(self):
+        graph = lock({"provider": node("provider", {"library": False}, None)}, {"first": "provider"})
+        pull, _, _ = self.planner(graph, {})
+        plan = pull.plan("root", self.root, (), {})
+        self.assertFalse(plan.complete)
+        self.assertEqual(plan.issues, (f"lock graph of {self.checkout}: input 'library' of lock node provider: Invalid lock follows path False",))
+
     def test_traverses_readonly_and_excluded_nodes_and_follows(self):
         graph = lock({"readonly": node("readonly", {"child": "writable"}, None),
                       "writable": node("writable", {}, None),
