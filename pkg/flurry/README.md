@@ -325,7 +325,7 @@ already be published when a consumer's Nix check, lock update or push fails.
 Flurry stops and reports what was published; it never force-pushes or automatically
 rewrites published history.
 
-Private run journals and trial clones are retained under `.flurry/runs/RUN_ID/`.
+Private run journals and trial clones live under `.flurry/runs/RUN_ID/`.
 A trial links the object files of its source repository where the file system
 allows it and copies them otherwise, so it costs little more than its checked-out
 files; Git never rewrites an object file, so neither repository can change the other.
@@ -349,9 +349,15 @@ checks and an atomic transaction per repository. Cleanup does not alter branches
 user stashes or checkout contents. A cleanup failure is reported, not silently
 counted as success; already-published history is never rolled back.
 
-Failed or interrupted runs retain recovery refs that have not already been cleaned.
-Do not delete them while investigating a failure. They can contain unpublished
-source content; keep the state directory private.
+After recording completion in the journal, Flurry removes only this run's trial
+clones, still holding the workspace lock. A trial removal error warns on stderr
+without changing the successful publication result or stopping cleanup of the
+other trials. The completed journal is kept and the run cannot be resumed.
+
+Runs that fail or are interrupted before completion is recorded retain their
+trial clones and any recovery refs that have not already been cleaned. Do not
+delete them while investigating a failure. They can contain unpublished source
+content; keep the state directory private.
 
 ```bash
 flurry resume RUN_ID               # repeat original --exclude flags, if any
@@ -363,9 +369,9 @@ them. Changed checkouts require a new reviewed plan. Interrupted promotion is
 not automatically reset: inspect the journal, retained original/prepared refs and
 owned stash before manual recovery. In particular, never apply a recovery stash
 over unrelated newer edits. Resume creates a new run: on success it removes only
-that new run's refs, leaving the earlier failed run's recovery data for inspection.
-Historical refs (including those from older successful runs), private journals and
-trial clones are not automatically pruned.
+that new run's refs and trial clones, leaving the earlier run's recovery data for
+inspection. Historical refs, private journals and trial clones from earlier runs
+are not automatically pruned.
 
 ## Tests
 

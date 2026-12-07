@@ -256,6 +256,56 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
     def journal(self):
         return json.loads(next((self.root / ".flurry" / "runs").glob("*/run.json")).read_text())
 
+    def test_success_removes_only_its_trial_clones_and_keeps_journal(self):
+        self.add_repo("b", {}, flake=False)
+        (self.root / "flurry.toml").write_text('[repositories.a]\n[repositories.b]\n')
+        earlier = Journal(self.root, self.preserve.to_dict())
+        earlier.finish("complete", "previous run")
+        old_trial = earlier.directory / "trial-0"
+        old_trial.mkdir()
+        retained = old_trial / "edit.txt"
+        retained.write_text("old trial\n")
+
+        journal = self.run_sync(self.preserve)
+
+        saved = json.loads(journal.path.read_text())
+        self.assertEqual(saved["status"], "complete")
+        self.assertEqual(set(saved["repositories"]), {"a", "b"})
+        self.assertEqual(list(journal.directory.glob("trial-*")), [])
+        self.assertEqual(retained.read_text(), "old trial\n")
+        self.assertTrue(earlier.path.is_file())
+
+    def test_trial_cleanup_error_warns_without_failing_publication(self):
+        self.add_repo("b", {}, flake=False)
+        (self.root / "flurry.toml").write_text('[repositories.a]\n[repositories.b]\n')
+        self.git(self.repo, "commit", "--allow-empty", "-m", "publish before cleanup")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        finish = Journal.finish
+
+        def replace_trial(journal, status, detail):
+            finish(journal, status, detail)
+            if status == "complete":
+                trial = Path(journal.document["repositories"]["a"]["trial"])
+                trial.rename(trial.with_name("retained-trial"))
+                trial.symlink_to(self.repo)
+
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with (patch.dict(os.environ, self.env, clear=True), patch.object(Journal, "finish", new=replace_trial),
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics)):
+            status = main(["sync", "--root", str(self.root), "--preserve", "--check", "none", "--json"])
+        self.assertEqual(status, 0, diagnostics.getvalue())
+        saved = self.journal()
+        self.assertEqual(saved["status"], "complete")
+        self.assertEqual(json.loads(output.getvalue()), saved)
+        entries = saved["repositories"]
+        self.assertIn(f"Warning: publication complete, but trial cleanup failed for {entries['a']['trial']}", diagnostics.getvalue())
+        self.assertTrue(Path(entries["a"]["trial"]).is_symlink())
+        self.assertFalse(Path(entries["b"]["trial"]).exists())
+        self.assertEqual(self.remote_head("a"), head)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), head)
+        with self.assertRaisesRegex(FlurryError, "this run is already complete"):
+            self.sync.resume(load_config(self.root, ()), saved["id"])
+
     def test_common_push_tips_need_no_refetch_but_still_push_and_verify(self):
         hook = self.repo / ".git/hooks/pre-push"
         audit = self.directory / "pushes"
@@ -406,7 +456,12 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         failed = self.journal()
         self.assertEqual(failed["action"], "locking:a")
         self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")
-        self.assertEqual(self.sync.resume(load_config(self.root, ()), failed["id"]).document["status"], "complete")
+        retained = Path(failed["repositories"]["a"]["trial"]) / "late-file"
+        self.assertEqual(retained.read_text(), "trial changed\n")
+        resumed = self.sync.resume(load_config(self.root, ()), failed["id"])
+        self.assertEqual(resumed.document["status"], "complete")
+        self.assertEqual(list(resumed.directory.glob("trial-*")), [])
+        self.assertEqual(retained.read_text(), "trial changed\n")
         self.assertEqual(self.git(self.repo, "show", ":edit.txt"), "staged")
         self.assertEqual((self.repo / "edit.txt").read_text(), "unstaged\n")
         self.assertEqual(untracked.read_bytes(), b"private\x00\xff")
@@ -555,13 +610,19 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         (self.repo / "edit.txt").write_text("local work\n")
         self.git(self.repo, "commit", "-am", "advance locally")
         head = self.git(self.repo, "rev-parse", "HEAD")
-        with patch.object(self.runner, "call", wraps=self.runner.call) as trace:
+        expected = {"secret.age": b"cipher\x00\r\n", "patches/feature.patch": b"context \r\n"}
+        observed = {}
+        verify_trial = self.sync.git.verify_trial
+
+        def record_bytes(item):
+            verify_trial(item)
+            observed.update({name: (item.trial / name).read_bytes() for name in expected})
+
+        with self.observed() as commands, patch.object(self.sync.git, "verify_trial", side_effect=record_bytes):
             result = self.run_sync(self.preserve)
         self.assertEqual(self.remote_head("a"), head)
-        trial = Path(result.document["repositories"]["a"]["trial"])
-        self.assertEqual((trial / "secret.age").read_bytes(), b"cipher\x00\r\n")
-        self.assertEqual((trial / "patches/feature.patch").read_bytes(), b"context \r\n")
-        commands = [entry.args[0] for entry in trace.call_args_list]
+        self.assertEqual(observed, expected)
+        self.assertFalse(Path(result.document["repositories"]["a"]["trial"]).exists())
         self.assertFalse(any("stash" in args and "push" in args for args in commands))
 
     def test_clean_local_head_does_not_skip_filter_validation_of_the_fetched_ancestor(self):
@@ -1198,6 +1259,7 @@ class SyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual(data["status"], "failed")
         self.assertEqual(data["action"], "cleaning:a")
         self.assertEqual(data["repositories"]["a"]["state"], "published")
+        self.assertTrue(Path(data["repositories"]["a"]["trial"]).is_dir())
         self.assertEqual(len(self.git(a, "for-each-ref", "--format=%(refname)", "refs/flurry/").splitlines()), 3)
 
     def test_independent_preparations_overlap_before_any_publication(self):

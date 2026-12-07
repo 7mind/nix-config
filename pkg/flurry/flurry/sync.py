@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -12,7 +13,7 @@ from .clean import CleanCheckout, Context, clean_checkout, config_values, physic
 from .git import Git, Prepared, Recovery
 from .input_updates import InputUpdate, select_input_updates
 from .nix import Input, LockGraph, Nix
-from .process import FlurryError, Runner, error_context, redact, remote_head, shown_url
+from .process import FlurryError, Runner, error_context, printable, redact, remote_head, shown_url
 from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
 from .workspace import Config, Edge, Repository, WorkspaceGraph, build_graph, discover, provider_identities
@@ -358,7 +359,6 @@ class Sync:
                 self._synchronize(config, plan, witnesses, selected_inventory, guard, run)
                 journal.action("complete")
                 journal.finish("complete", "All selected repositories and generated locks published; current-run recovery refs removed")
-                return journal
             except BaseException as error:
                 detail = redact(str(error))
                 journal.finish("failed", detail)
@@ -369,6 +369,15 @@ class Sync:
                 pending = ", ".join(name for name in run.targets if name not in run.published) or "none"
                 raise FlurryError(f"{detail}\nPublished: {done}. Not published: {pending}. Run journal/recovery data: {journal.path}\n"
                                   "No published history was rolled back.") from error
+
+            # A trial removal error must not make verified publication resumable.
+            for item in run.prepared.values():
+                try:
+                    shutil.rmtree(item.trial)
+                except (OSError, RecursionError) as error:
+                    warning = f"Warning: publication complete, but trial cleanup failed for {item.trial}: {error}"
+                    self.report(printable(redact(warning)))
+            return journal
 
     def _synchronize(self, config: Config, plan: SyncPlan, witnesses: dict[str, CleanCheckout],
                      selected_inventory: tuple[InventoryEntry, ...], guard: ResumeGuard | None, run: _Run) -> None:
