@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 from typing import TypeGuard
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
-from .process import FlurryError, error_context, printable, redact
+from .process import FlurryError, error_context, printable, shown_url
 
 # What Nix fetches without Git: these never name a workspace provider.
 NON_GIT_TYPES = ("path", "tarball", "file", "hg", "mercurial", "sourcehut")
@@ -45,7 +45,7 @@ def is_full_revision(value: object) -> TypeGuard[str]:
 
 def _text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise FlurryError(f"Invalid {label} {redact(repr(value))}: expected a non-empty string without control characters or a leading '-'")
+        raise FlurryError(f"Invalid {label} {_shown(value)}: expected a non-empty string without control characters or a leading '-'")
     return value
 
 
@@ -91,11 +91,15 @@ def _project(value: str) -> str:
     return project
 
 
+def _shown(value: object) -> str:
+    return repr(shown_url(value) if isinstance(value, str) else value)
+
+
 def describe(value: object) -> str:
-    """A source as its owner wrote it, short enough for an error message and without credentials."""
+    """A source as its owner wrote it, for an error message: without credentials, control characters as escapes."""
     if isinstance(value, Mapping):
-        value = "{" + ", ".join(f"{key} = {item!r}" for key, item in sorted(value.items())) + "}"
-    return printable(redact(str(value)))
+        return printable("{" + ", ".join(f"{key} = {_shown(item)}" for key, item in sorted(value.items())) + "}")
+    return printable(shown_url(value) if isinstance(value, str) else str(value))
 
 
 def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None:

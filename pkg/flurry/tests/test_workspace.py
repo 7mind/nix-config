@@ -187,6 +187,17 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertTrue(str(refusal.exception).startswith(expected), str(refusal.exception))
                 self.assertNotIn("MOCK", str(refusal.exception))
 
+    def test_origin_with_a_password_that_holds_a_space_is_refused_without_being_echoed(self):
+        checkout = self.root / "app"
+        self.initialize(checkout, flake=False)
+        self.runner.git(checkout, "remote", "add", "origin", "https://fixture:secret phrase@forge.example/owner/app")
+        with self.assertRaises(FlurryError) as refusal:
+            discover(load_config(self.root, ()), self.runner)
+        self.assertNotIn("secret", str(refusal.exception))
+        self.assertNotIn("phrase", str(refusal.exception))
+        self.assertIn("https://[redacted]@forge.example/owner/app", str(refusal.exception))
+        self.assertIn("app", str(refusal.exception))
+
     def test_unmatched_exclusion_does_not_block_discovery(self):
         self.assertEqual(discover(load_config(self.root, ("*worktree*",)), self.runner), ())
 

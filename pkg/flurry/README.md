@@ -61,7 +61,8 @@ before releasing the workspace lock; subprocess timeouts still apply. Intentiona
 user-commit hooks in different repositories may therefore run concurrently.
 Lock updates, validation, promotion and publication remain dependency-ordered.
 
-An input declared without a `ref` follows the default branch of the repository
+An input declared without a `ref` or a fixed revision, whose provider is a
+selected checkout of the workspace, follows the default branch of the repository
 Git reads it from. Flurry asks that repository which branch its `HEAD` names
 before the rehearsals and again after them, and refuses to publish a provider on
 any other branch; a remote whose `HEAD` names no branch needs an explicit `ref` on

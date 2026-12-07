@@ -42,10 +42,33 @@ def error_context(subject: str) -> Iterator[None]:
 def redact(text: str) -> str:
     """Remove URL credentials: all user information of HTTP(S) URLs, the password of any other URL.
 
-    User information ends at the last "@" of the authority, and the authority at the first "/", "?" or "#".
+    User information reaches the first "@" of the authority, and further ones while what lies between
+    could still belong to a URL (no quote or angle bracket); the authority ends at "/", "?" or "#".
     """
-    text = re.sub(r"(https?://)[^\s/?#]*@", r"\1[redacted]@", text, flags=re.IGNORECASE)
-    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/?#:@]*):[^\s/?#]*@", r"\1:[redacted]@", text, flags=re.IGNORECASE)
+    more = r"(?:[^\s/?#@\"<>]*@)*"
+    text = re.sub(r"(https?://)[^\s/?#@]*@" + more, r"\1[redacted]@", text, flags=re.IGNORECASE)
+    return re.sub(r"([a-z][a-z0-9+.-]*://[^\s/?#:@]*):[^\s/?#@]*@" + more, r"\1:[redacted]@", text, flags=re.IGNORECASE)
+
+
+URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+
+def shown_url(value: str) -> str:
+    """One URL value, however malformed, without its credentials: all user information over HTTP(S), elsewhere the password.
+
+    `redact` searches free text and has to guess where a URL ends; this reads the whole value as the URL,
+    so a password with a space in it, which Git accepts, is covered too.
+    """
+    scheme, separator, rest = value.partition("://")
+    if separator and URL_SCHEME.fullmatch(scheme):
+        end = min((index for index in map(rest.find, "/?#") if index >= 0), default=len(rest))
+        userinfo, at, host = rest[:end].rpartition("@")
+        user, colon, _ = userinfo.partition(":")
+        if at and scheme.rpartition("+")[2].lower() in ("http", "https"):
+            value = f"{scheme}://[redacted]@{host}{rest[end:]}"
+        elif at and colon:
+            value = f"{scheme}://{user}:[redacted]@{host}{rest[end:]}"
+    return redact(value)
 
 
 def printable(text: str) -> str:
@@ -58,7 +81,7 @@ def command_line(args: Sequence[str], cwd: Path | None) -> str:
 
     It can be pasted into a shell exactly when no argument holds a control character.
     """
-    command = shlex.join([redact(arg) for arg in args])
+    command = shlex.join([shown_url(arg) for arg in args])
     if cwd is not None:
         command = f"cd {shlex.quote(redact(str(cwd)))} && {command}"
     return printable(command)
@@ -211,7 +234,7 @@ REF_NAME = rb"[^\x00-\x20\x7f]+"
 
 
 def _malformed(url: str, ref: str, row: bytes) -> FlurryError:
-    return FlurryError(redact(f"Malformed/ambiguous remote ref response for {ref} at {url}: {row!r}"))
+    return FlurryError(f"Malformed/ambiguous remote ref response for {ref} at {shown_url(url)}: {row!r}")
 
 
 def remote_head(runner: Runner, repo: Path, url: str, ref: str) -> str | None:

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
 from .permissions import Permission, PermissionState, Permissions
-from .process import FlurryError, Runner, error_context, redact
+from .process import FlurryError, Runner, error_context, redact, shown_url
 from .source import Source, parse_source
 
 if TYPE_CHECKING:
@@ -54,7 +54,7 @@ class PullPlan:
         return not self.issues and all(entry.action != "blocked" for entry in self.entries)
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self) | {"root_ref": redact(self.root_ref), "complete": self.complete}
+        return asdict(self) | {"root_ref": shown_url(self.root_ref), "complete": self.complete}
 
 
 @dataclass(frozen=True)
@@ -123,16 +123,17 @@ class Pull:
                 "--option", "allow-import-from-derivation", "false"]
         if require_lock:
             args.append("--no-update-lock-file")
-        with error_context(redact(f"cannot read the flake metadata of {reference}")):
+        shown = shown_url(reference)
+        with error_context(f"cannot read the flake metadata of {shown}"):
             raw = self.runner.run([*args, reference], None)
         if len(raw) > MAX_LOCK_BYTES:
-            raise FlurryError(redact(f"Flake metadata of {reference} is {len(raw)} bytes, above the discovery limit of {MAX_LOCK_BYTES}; closure is incomplete"))
+            raise FlurryError(f"Flake metadata of {shown} is {len(raw)} bytes, above the discovery limit of {MAX_LOCK_BYTES}; closure is incomplete")
         try:
             value = json.loads(raw)
         except (ValueError, UnicodeError) as error:
-            raise FlurryError(redact(f"Nix metadata of {reference} is not valid JSON: {error}")) from error
+            raise FlurryError(f"Nix metadata of {shown} is not valid JSON: {error}") from error
         if not isinstance(value, dict):
-            raise FlurryError(redact(f"Nix metadata of {reference} is not a JSON object"))
+            raise FlurryError(f"Nix metadata of {shown} is not a JSON object")
         return value
 
     def _closure(self, lock: object, base: Path) -> tuple[list[Source], list[str], list[str]]:
@@ -220,7 +221,7 @@ class Pull:
         with error_context(f"origin of {path}"):
             source = parse_source(remote, path)
         if source is None:
-            raise FlurryError(redact(f"Destination origin {remote!r} is not a Git source Flurry can identify: {path}"))
+            raise FlurryError(f"Destination origin {shown_url(remote)!r} is not a Git source Flurry can identify: {path}")
         return source.repository_id
 
     def _branch(self, source: Source) -> str:
@@ -272,9 +273,9 @@ class Pull:
                 raise FlurryError(f"Unknown root name {root_ref!r}: neither a flake directory in {root} nor a configured repository; "
                                   "use an existing local flake or an explicit source reference")
             metadata = self._metadata(reference, local and (candidate / "flake.lock").is_file())
-            with error_context(redact(f"lock graph of {reference}")):
+            with error_context(f"lock graph of {shown_url(reference)}"):
                 sources, closure_issues, skipped = self._closure(metadata.get("locks"), candidate if local else root)
-            issues.extend(redact(f"lock graph of {reference}: {issue}") for issue in closure_issues)
+            issues.extend(redact(f"lock graph of {shown_url(reference)}: {issue}") for issue in closure_issues)
             warnings.extend(skipped)
             if not local:
                 original = metadata.get("original")

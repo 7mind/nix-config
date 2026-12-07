@@ -13,7 +13,7 @@ from .git import Git
 from .nix import Nix
 from .output import ColourMode, Console, Tone
 from .permissions import Permissions
-from .process import FlurryError, Runner, command_line, printable, redact
+from .process import FlurryError, Runner, command_line, printable, redact, shown_url
 from .pull import Pull
 from .state import Journal, workspace_lock
 from .sync import Sync, SyncOptions, plan_sync
@@ -98,7 +98,7 @@ def _status(run: Invocation) -> int:
     rows = [{
         "name": repo.name, "path": str(repo.path), "branch": repo.branch,
         "head": repo.head, "upstream": repo.upstream,
-        "origin": redact(repo.origin) if repo.origin is not None else None,
+        "origin": shown_url(repo.origin) if repo.origin is not None else None,
         "excluded": repo.excluded,
         "changes": run.runner.git_text(repo.path, *STATUS),
         "common_dir": str(repo.common_dir),

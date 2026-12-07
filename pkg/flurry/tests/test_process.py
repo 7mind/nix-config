@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from flurry.process import FlurryError, Runner, error_context, redact, reproduction
+from flurry.process import FlurryError, Runner, command_line, error_context, redact, shown_url, reproduction
 
 
 class ProcessTests(unittest.TestCase):
@@ -33,9 +33,35 @@ class ProcessTests(unittest.TestCase):
             ("ssh://[::1]:22/x", "ssh://[::1]:22/x"),
             ("git+ssh://git@forge.example/x", "git+ssh://git@forge.example/x"),
             ("at 12:30 git@forge.example:team/x", "at 12:30 git@forge.example:team/x"),
+            # A neighbouring field is not user information.
+            ('{"remote":"https://user:secret@forge.example","principal":"git@other.example"}',
+             '{"remote":"https://[redacted]@forge.example","principal":"git@other.example"}'),
+            ('{"remote":"ssh://git:secret@forge.example","principal":"git@other.example"}',
+             '{"remote":"ssh://git:[redacted]@forge.example","principal":"git@other.example"}'),
+            ("<https://user:secret@forge.example> <git@other.example>", "<https://[redacted]@forge.example> <git@other.example>"),
+            # A quote inside a password still belongs to it.
+            ('https://user:se"cret@forge.example/x', "https://[redacted]@forge.example/x"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(redact(text), expected)
+
+    def test_a_url_value_is_shown_without_credentials_however_malformed(self):
+        for value, expected in (
+            ("https://user:secret phrase@forge.example/team/x", "https://[redacted]@forge.example/team/x"),
+            ("https://token@forge.example/x", "https://[redacted]@forge.example/x"),
+            ("ssh://git:secret phrase@forge.example/x", "ssh://git:[redacted]@forge.example/x"),
+            ("git+ssh://git:first@second@forge.example/x", "git+ssh://git:[redacted]@forge.example/x"),
+            ("tarball+https://user:secret@forge.example/x.tar.gz?a=b@c", "tarball+https://[redacted]@forge.example/x.tar.gz?a=b@c"),
+            ("ssh://git@forge.example/x", "ssh://git@forge.example/x"),
+            ("https://forge.example/x?mail=a@b.example", "https://forge.example/x?mail=a@b.example"),
+            ("git@forge.example:team/x.git", "git@forge.example:team/x.git"),
+            ("github:owner/repository", "github:owner/repository"),
+            ("/work/a b/repository", "/work/a b/repository"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(shown_url(value), expected)
+        shown = command_line(["git", "ls-remote", "--", "https://user:secret phrase@forge.example/x", "HEAD"], None)
+        self.assertEqual(shown, "git ls-remote -- 'https://[redacted]@forge.example/x' HEAD")
 
     def test_command_with_a_control_character_is_not_offered_for_pasting(self):
         self.assertEqual(reproduction(["git", "-C", "/work/a b", "status"], None), "  command: git -C '/work/a b' status")

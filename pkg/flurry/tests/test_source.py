@@ -101,6 +101,17 @@ class SourceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(parse_source(value, Path.cwd()))
 
+    def test_a_password_with_a_space_is_refused_without_being_echoed(self):
+        # Git reads "secret phrase" as the password of such a remote URL; reproduced leaking through the source label.
+        for value in ("https://fixture:secret phrase@forge.example/owner/repo", "ssh://git:secret phrase@forge.example/owner/repo",
+                      {"type": "git", "url": "https://fixture:secret phrase@forge.example/owner/repo"}):
+            with self.subTest(value=value):
+                with self.assertRaises(FlurryError) as refusal:
+                    parse_source(value, Path.cwd())
+                self.assertNotIn("secret", str(refusal.exception))
+                self.assertNotIn("phrase", str(refusal.exception))
+                self.assertIn("forge.example/owner/repo", str(refusal.exception))
+
     def test_a_source_label_cannot_steer_the_terminal(self):
         with self.assertRaises(FlurryError) as refusal:
             parse_source("github:owner/repo\x1b[2J\x9b0m", Path.cwd())

@@ -11,7 +11,7 @@ import uuid
 from typing import Callable
 
 from .clean import REFS, CleanCheckout, Context, Manifest, checkout_head, listed, physical_file, unscoped
-from .process import GIT_ISOLATION, FlurryError, Runner, error_context, redact, remote_head
+from .process import GIT_ISOLATION, FlurryError, Runner, error_context, remote_head, shown_url
 
 # Trial working trees are written from scratch; Git parallelises that above its own file-count threshold.
 CHECKOUT_WORKERS = min(8, os.cpu_count() or 1)
@@ -557,9 +557,9 @@ class Git:
         marker = f'.flurry-{uuid.uuid4().hex}'
         url = remote_url if witness is not None and remote_url is not None else self._text(repo, 'remote', 'get-url', remote)
         if remote_url is not None and url != remote_url:
-            raise FlurryError(redact(f'URL of remote {remote} changed during rehearsal in {repo}: planned {remote_url}, now {url}'))
+            raise FlurryError(f'URL of remote {remote} changed during rehearsal in {repo}: planned {shown_url(remote_url)}, now {shown_url(url)}')
         if not url or url.startswith('-') or url.startswith('ext::'):
-            raise FlurryError(redact(f'Unsupported or empty URL {url!r} for remote {remote} in {repo}'))
+            raise FlurryError(f'Unsupported or empty URL {shown_url(url)!r} for remote {remote} in {repo}')
         ref = baseline if baseline.startswith('refs/heads/') else f'refs/heads/{baseline}'
         self.runner.check_branch(repo, ref)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -667,7 +667,8 @@ class Git:
                 raise FlurryError(f'Source changed during rehearsal: {prepared.repo}: {original.differences(observed)}')
             url = self._text(prepared.repo, 'remote', 'get-url', prepared.remote)
             if url != prepared.remote_url:
-                raise FlurryError(redact(f'Source changed during rehearsal: {prepared.repo}: URL of remote {prepared.remote} is now {url}, planned {prepared.remote_url}'))
+                raise FlurryError(f'Source changed during rehearsal: {prepared.repo}: URL of remote {prepared.remote} is now {shown_url(url)}, '
+                                  f'planned {shown_url(prepared.remote_url)}')
 
     def requires_promotion(self, prepared: Prepared) -> bool:
         if prepared.clean_trial is not None:
@@ -875,5 +876,5 @@ class Git:
                          '--recurse-submodules=no', '--', remote, f'{expected_oid}:{destination_ref}'], None)
         observed = remote_head(self.runner, repo, push_url, destination_ref)
         if observed != expected_oid:
-            raise FlurryError(redact(f'Remote verification failed after push from {repo}: {destination_ref} at {push_url} is '
-                                     f'{observed or "absent"}, pushed {expected_oid}'))
+            raise FlurryError(f'Remote verification failed after push from {repo}: {destination_ref} at {shown_url(push_url)} is '
+                              f'{observed or "absent"}, pushed {expected_oid}')

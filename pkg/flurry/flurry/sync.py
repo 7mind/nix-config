@@ -12,7 +12,7 @@ from .clean import CleanCheckout, Context, clean_checkout, config_values, physic
 from .git import Git, Prepared, Recovery
 from .input_updates import InputUpdate, select_input_updates
 from .nix import Input, LockGraph, Nix
-from .process import FlurryError, Runner, error_context, redact, remote_head
+from .process import FlurryError, Runner, error_context, redact, remote_head, shown_url
 from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
 from .workspace import Config, Edge, Repository, WorkspaceGraph, build_graph, discover, provider_identities
@@ -131,7 +131,7 @@ def target_for(repo: Repository, runner: Runner, config: bytes | None = None) ->
         with error_context("origin"):
             source = parse_source(repo.origin, repo.path)
         if source is None or source.clone_url is None:
-            raise FlurryError(f"origin {redact(repo.origin)!r} is not a Git source Flurry can identify")
+            raise FlurryError(f"origin {shown_url(repo.origin)!r} is not a Git source Flurry can identify")
         if repo.settings.source is not None and repo.settings.source.repository_id != source.repository_id:
             raise FlurryError(f"configured source {repo.settings.source.repository_id} differs from origin {source.repository_id}; refusing ambiguous publication")
         upstream = repo.settings.rebase_onto or repo.upstream
@@ -146,7 +146,7 @@ def target_for(repo: Repository, runner: Runner, config: bytes | None = None) ->
         baseline_url = repo.origin if remote == "origin" else runner.git_text(repo.path, "remote", "get-url", remote)
         with error_context(f"rebase remote {remote}"):
             if parse_source(baseline_url, repo.path) is None:
-                raise FlurryError(f"{redact(baseline_url)!r} is not a Git source Flurry can identify")
+                raise FlurryError(f"{shown_url(baseline_url)!r} is not a Git source Flurry can identify")
         values = settings(config_values(repo.path, runner) if config is None else config)
         push_remote = (repo.settings.push_remote or values.get(f"branch.{repo.branch}.pushremote") or values.get("remote.pushdefault")
                        or values.get(f"branch.{repo.branch}.remote") or remote)
@@ -500,8 +500,8 @@ class Sync:
                 self.git.verify(item)
             urls = self.runner.git_text(item.repo, 'remote', 'get-url', '--push', '--all', target.push_remote).splitlines()
             if urls != [target.push_url]:
-                raise FlurryError(redact(f"{name}: push URL of remote {target.push_remote} changed during rehearsal: "
-                                         f"planned {target.push_url}, now {', '.join(urls) or 'none'}"))
+                raise FlurryError(f"{name}: push URL of remote {target.push_remote} changed during rehearsal: "
+                                  f"planned {shown_url(target.push_url)}, now {', '.join(map(shown_url, urls)) or 'none'}")
         with error_context(f"publishing to {target.push_remote}/{target.push_ref}"):
             self.git.push(target.repository.path, target.push_remote, target.push_ref, item.head,
                           push_url=target.push_url, verify_source=last_check)
