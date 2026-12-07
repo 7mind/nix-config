@@ -38,3 +38,4 @@ nix build ".#darwinConfigurations.HOSTNAME.system"
 - `/modules/hm/` - Home-manager modules
 - `/roles/` - High-level role definitions
 - `/lib/mk-flake.nix` - Shared output composition for downstream flakes
+- `/pkg/setup/` - The `setup` tool that downstream checkouts run to build and deploy Home Manager profiles (its README names the flake outputs it reads)

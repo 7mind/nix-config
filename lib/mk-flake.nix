@@ -122,12 +122,14 @@ in
       ]
       ++ privateOutputs.overlays;
     };
+    setup = pkgs.callPackage ../pkg/setup { };
   in
   {
     inherit pkgs;
     packages = {
       flurry = pkgs.flurry;
       home-manager-cli = inputs.home-manager.packages.${system}.default;
+      inherit setup;
     }
     // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       jabridge = pkgs.callPackage ../pkg/jabridge/package.nix { };
@@ -152,6 +154,7 @@ in
       };
       tmux-status = import ../tests/tmux-status.nix { inherit pkgs; };
       tmux-disk-view = import ../tests/tmux-disk-view.nix { inherit pkgs; };
+      setup = pkgs.callPackage ../pkg/setup/tests { inherit setup; };
     }
     // pkgs.lib.optionalAttrs (system == "x86_64-linux" && self ? systemConfigs.ubuntu-bandwhich) {
       bandwhich-system-profile = self.systemConfigs.ubuntu-bandwhich;
