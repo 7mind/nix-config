@@ -1,4 +1,4 @@
-{ lib, stdenvNoCC, bash, coreutils, openssh, makeWrapper }:
+{ lib, stdenvNoCC, coreutils, openssh, makeWrapper, python3 }:
 
 stdenvNoCC.mkDerivation {
   pname = "resock";
@@ -17,6 +17,14 @@ stdenvNoCC.mkDerivation {
     wrapProgram $out/bin/resock \
       --prefix PATH : ${lib.makeBinPath [ coreutils openssh ]}
     runHook postInstall
+  '';
+
+  doInstallCheck = stdenvNoCC.hostPlatform.isLinux;
+  nativeInstallCheckInputs = [ python3 ];
+  installCheckPhase = ''
+    runHook preInstallCheck
+    python3 ${./test.py} "$out/bin/resock" -v
+    runHook postInstallCheck
   '';
 
   meta = {

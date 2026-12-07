@@ -11,6 +11,7 @@ let
   builderShortName = machine: builtins.head (lib.splitString "." machine.hostName);
   isSelf = machine: builderShortName machine == config.networking.hostName;
 
+  trx40HostName = "pavel-trx40.agents.7mind.io";
   allBuildMachines = [
       # Threadripper 3970x box (32 cores / 64 threads, dual GPU). May
       # be powered off or otherwise unreachable; relies on
@@ -19,7 +20,7 @@ let
       # publicHostKey carried over from the prior `pavel-nix` install
       # (the host SSH ed25519 key was preserved across the takeover).
       {
-        hostName = "pavel-trx40.home.7mind.io";
+        hostName = trx40HostName;
         system = "x86_64-linux";
         protocol = "ssh-ng";
         sshUser = "root";
@@ -49,7 +50,7 @@ let
       # user-mode emulation provides no virtualisation acceleration to
       # aarch64 derivations.
       {
-        hostName = "pavel-trx40.home.7mind.io";
+        hostName = trx40HostName;
         system = "aarch64-linux";
         protocol = "ssh-ng";
         sshUser = "root";

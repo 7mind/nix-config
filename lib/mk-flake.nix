@@ -196,6 +196,7 @@ in
             flexisip-file-transfer-go = import ../tests/flexisip.nix { inherit pkgs; backend = "go"; };
             linphone-file-transfer = pkgs.callPackage ../pkg/linphone-file-transfer { };
             openlinkhub = import ../tests/openlinkhub.nix { inherit pkgs; };
+            resock = pkgs.callPackage ../pkg/resock/default.nix { };
             jabridge = self.packages.${system}.jabridge;
             jabridge-desktops = import ../tests/jabridge.nix {
               inherit pkgs inputs;

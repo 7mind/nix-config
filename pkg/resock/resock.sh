@@ -7,10 +7,11 @@
 #   eval "$(resock)"                # keep-if-alive, verbose
 #   eval "$(resock --quiet)"        # keep-if-alive, silent (for scripts)
 #   eval "$(resock --force)"        # rescan even if current socket works
-#   eval "$(resock --clean-dead)"   # also rm dead forwarded sockets
+#   eval "$(resock --clean-dead)"   # also remove refused OpenSSH agent sockets
 #
 # Probe order on mismatch:
-#   1. Forwarded sockets (/tmp/ssh-*/agent.*, ~/.ssh/agent/*), newest first.
+#   1. Owned forwarded sockets (/tmp/ssh-*/agent.*, ~/.ssh/agent/*,
+#      /tmp/et_forward_sock_*/sock), newest first.
 #   2. Local agents ($XDG_RUNTIME_DIR/gcr/ssh, $XDG_RUNTIME_DIR/ssh-agent).
 #
 # The key design point: if the *current* $SSH_AUTH_SOCK is alive, we keep it.
@@ -50,13 +51,19 @@ log() {
 }
 
 probe() {
-    # returns 0 iff the socket responds to ssh-add -l (rc 0 = keys loaded,
-    # rc 1 = empty but alive, rc 2 = can't connect).
-    local s="$1" rc
+    local s="$1" output rc
     [[ -S "$s" ]] || return 1
-    SSH_AUTH_SOCK="$s" timeout 1 ssh-add -l >/dev/null 2>&1
-    rc=$?
-    (( rc != 2 ))
+    if output=$(LC_ALL=C SSH_AUTH_SOCK="$s" timeout 1 ssh-add -l 2>&1); then
+        return 0
+    else
+        rc=$?
+    fi
+    # ssh-add uses status 1 both for an empty list and for agent errors.
+    case "$rc:$output" in
+        '1:The agent has no identities.') return 0 ;;
+        '2:Error connecting to agent: Connection refused') return 2 ;;
+        *) return 1 ;;
+    esac
 }
 
 old_sock="${SSH_AUTH_SOCK:-}"
@@ -71,8 +78,8 @@ runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 declare -a candidates=()
 
 while IFS= read -r sock; do
-    [[ -n "$sock" && -S "$sock" ]] && candidates+=("$sock")
-done < <(ls -t /tmp/ssh-*/agent.* "$HOME"/.ssh/agent/* 2>/dev/null || true)
+    [[ -S "$sock" && -O "$sock" ]] && candidates+=("$sock")
+done < <(ls -td -- /tmp/ssh-*/agent.* "$HOME"/.ssh/agent/* /tmp/et_forward_sock_*/sock 2>/dev/null || true)
 
 for sock in "$runtime_dir/gcr/ssh" "$runtime_dir/ssh-agent"; do
     [[ -S "$sock" ]] && candidates+=("$sock")
@@ -84,10 +91,14 @@ for sock in "${candidates[@]}"; do
         log "alive: $sock"
         printf 'export SSH_AUTH_SOCK=%q\n' "$sock"
         exit 0
+    else
+        probe_status=$?
     fi
-    log "dead: $sock"
-    if [[ "$clean_dead" == true ]]; then
-        rm -f -- "$sock"
+    log "unusable: $sock"
+    if [[ "$clean_dead" == true && "$probe_status" -eq 2 && -S "$sock" && -O "$sock" && ! -L "$sock" ]]; then
+        case "$sock" in
+            /tmp/ssh-*/agent.*|"$HOME"/.ssh/agent/*) rm -f -- "$sock" ;;
+        esac
     fi
 done
 
