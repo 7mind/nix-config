@@ -61,6 +61,15 @@ before releasing the workspace lock; subprocess timeouts still apply. Intentiona
 user-commit hooks in different repositories may therefore run concurrently.
 Lock updates, validation, promotion and publication remain dependency-ordered.
 
+Before the rehearsals Flurry asks the push remote of every selected repository
+once, all of them side by side, for the branch its `HEAD` names and for the tip of
+the branch to publish. An input declared without a `ref` follows its provider's
+default branch, and that one answer serves it: no separate lookup is made over the
+input's own URL. Only an input that names a checkout by another identity than its
+origin (its local path, for instance) is asked separately, once per run. A remote
+whose `HEAD` names no branch needs an explicit `ref` on the inputs that follow it.
+The tip is read again immediately before each promotion and after each push.
+
 For A → B → C, Flurry rehearses all Git rebases/restorations first, then publishes
 A, updates/checks/commits B's lock and publishes B, then does the same for C.
 Consumers' resulting lock revisions must equal the actual prepared/published
@@ -81,6 +90,27 @@ or failure and elapsed time in seconds. Matching command IDs pair the two lines
 when commands overlap. HTTP(S) URL userinfo is redacted; avoid putting secrets
 in other arguments. Subprocess output, environment variables, and stdin are not
 logged. `--json` still writes only the JSON document to stdout.
+
+`sync` and `resume` end with a line on stderr that gives the elapsed time and,
+slowest first, up to five commands that took a second or longer, each as it can
+be pasted into a shell. A `git push` includes the checkout's own push hooks, and a
+`nix flake update` the download of every newly published provider revision; these
+two usually account for most of a run.
+
+An error names what it is about: the repository and the step, the file and the
+input of a declaration, the configuration or journal file. A command that failed
+is reported with its exit status, its output and its command line:
+
+```text
+flurry: application: publishing to origin/refs/heads/main: git failed (1): <output of git>
+  command: git -C /work/application -c submodule.recurse=false push --recurse-submodules=no -- origin <commit>:refs/heads/main
+Published: library. Not published: application. Run journal/recovery data: /work/.flurry/runs/<run>/run.json
+No published history was rolled back.
+```
+
+When a checkout changes while it is being rehearsed, the message says what
+changed: the working files or index entries by name, `HEAD` or the branch, the
+stash, the Git configuration or an attribute file.
 
 Human command output is coloured by default on terminals: repository names and
 progress in cyan, clean/success states in green, warnings/dirty changes in yellow,
@@ -174,7 +204,9 @@ plus local non-flake Git repositories referenced as source inputs. Explicit
 repository entries can include other workspace-relative checkouts. It deduplicates
 physical aliases, not independent linked worktrees. Ambiguous provider worktrees
 require a branch selection or exclusion; merely finding a topic worktree does not
-make its HEAD the correct version for an input tracking `main`.
+make its HEAD the correct version for an input tracking `main`. Inputs that Nix
+fetches without Git (`path:`, `file+…`, `tarball+…`, plain archive URLs and
+Mercurial) are never providers and are left as they are.
 
 Rebase targets default to each branch's upstream. Push destinations default to the
 current branch on its configured push remote/upstream remote. Explicit overrides
@@ -286,6 +318,9 @@ Flurry stops and reports what was published; it never force-pushes or automatica
 rewrites published history.
 
 Private run journals and trial clones are retained under `.flurry/runs/RUN_ID/`.
+A trial links the object files of its source repository where the file system
+allows it and copies them otherwise, so it costs little more than its checked-out
+files; Git never rewrites an object file, so neither repository can change the other.
 When the workspace is inside a Git worktree, Flurry automatically adds a literal,
 workspace-scoped exclusion to Git's local `info/exclude` before journaling. This
 also covers existing state, without modifying tracked `.gitignore` or the index.
