@@ -210,7 +210,11 @@ MUTATIONS = {
     "the installer is not the one the metadata names": (
         """    SYSTEM_INSTALLER="${SYSTEM_PROFILE}/${installer}\"""", """    SYSTEM_INSTALLER="${SYSTEM_PROFILE}/bin/system-installer\""""),
     "an installer that refuses is taken for one that reports": (
-        """    state=$("$SYSTEM_INSTALLER" --check)""", """    state=$("$SYSTEM_INSTALLER" --check || true)"""),
+        """    state=$("$SYSTEM_INSTALLER" --check) || {""", """    state=$("$SYSTEM_INSTALLER" --check || true) || {"""),
+    "what a refusing installer printed is dropped": (
+        """refuses (exit ${status})${state:+: ${state}}" >&2""", """refuses (exit ${status})" >&2"""),
+    "a refusing installer's exit status is replaced": (
+        """        exit "$status"\n    }\n    if [[ "$state" == "ready" ]]; then""", """        exit 1\n    }\n    if [[ "$state" == "ready" ]]; then"""),
     "what resock finds is not used": (
         """    if export_line="$(resock)"; then""", """    if false; then"""),
     "the tool does not know itself behind a link": (

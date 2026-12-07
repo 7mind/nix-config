@@ -91,7 +91,7 @@ Without a launcher: `nix run .#setup -- -s` in the checkout, or anywhere with
   `installer --check` exits 0 and prints `ready` when nothing is to be done,
   or anything else when `installer --apply` has to run, which setup does with
   `sudo -H`. Another exit status of `--check` is a refusal: the run stops
-  there, before any activation.
+  there, before any activation, and shows what the installer printed.
   A system profile is deployed only from the host itself, together with a
   profile that names it. This attribute is read for all profiles at once, so it
   must not depend on a profile's configuration.

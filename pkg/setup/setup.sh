@@ -798,12 +798,16 @@ copy_closure() {
 
 # The installer says whether its profile is in place: --check exits 0 and
 # prints "ready", or anything else when --apply has to run as root. Another
-# exit status is a refusal, and stops the run here.
+# exit status is a refusal, and stops the run here with what it printed.
 apply_system_profile() {
-    local state
+    local state status
     echo "    Checking the system profile of ${THISHOST}..."
     show "$SYSTEM_INSTALLER" --check
-    state=$("$SYSTEM_INSTALLER" --check)
+    state=$("$SYSTEM_INSTALLER" --check) || {
+        status=$?
+        echo "Error: the installer of the system profile refuses (exit ${status})${state:+: ${state}}" >&2
+        exit "$status"
+    }
     if [[ "$state" == "ready" ]]; then
         echo "    system profile: already in place"
     else

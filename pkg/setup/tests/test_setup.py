@@ -491,9 +491,11 @@ class SystemProfile(SetupCase):
         self.assertEqual(self.calls("sudo"), [f"sudo -H {installer} --apply"])
         self.assertEqual(self.calls("system-apply"), ["system-apply as=root"])
 
-    def test_an_installer_that_refuses_stops_the_run_before_any_activation(self):
+    def test_an_installer_that_refuses_stops_the_run_before_any_activation_and_its_reason_is_shown(self):
         (self.fixture / "installer-refuses").touch()
+        (self.fixture / "system-state").write_text("not the host this profile was made for\n")
         output = self.setup("-n", "-s", status=2)
+        self.assertIn("the installer of the system profile refuses (exit 2): not the host this profile was made for", output)
         self.assertIn("Failed (exit 2) during: Switching:", output)
         self.assertEqual(self.calls("system-apply") + self.calls("activate"), [])
 
