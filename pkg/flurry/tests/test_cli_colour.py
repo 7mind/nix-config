@@ -96,7 +96,7 @@ class CliColourTests(unittest.TestCase):
 
     def plan(self, config, runner, nix, options):
         target = Target(self.repository, 'origin', 'refs/heads/main', 'origin', 'refs/heads/main',
-                        'https://github.com/example/application')
+                        'https://github.com/example/application', 'github.com/example/application')
         graph = WorkspaceGraph((self.repository,), ())
         return SyncPlan(graph, (target,), options, (self.repository,))
 

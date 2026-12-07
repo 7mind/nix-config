@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .process import FlurryError, Runner, redact
+from .process import FlurryError, Runner, command_line, error_context, redact
 from .source import Source, is_full_revision, parse_source
 
 
@@ -31,6 +30,7 @@ class Input:
 class LockGraph:
     nodes: Mapping[str, object]
     root: str
+    path: Path
 
     @classmethod
     def read(cls, path: Path) -> LockGraph:
@@ -39,21 +39,21 @@ class LockGraph:
         except (OSError, ValueError) as error:
             raise FlurryError(f"Cannot read lock graph: {path}: {error}") from error
         if not isinstance(data, dict) or not isinstance(data.get("nodes"), dict) or not isinstance(data.get("root"), str):
-            raise FlurryError(f"Malformed lock graph: {path}")
-        graph = cls(data["nodes"], data["root"])
+            raise FlurryError(f"Malformed lock graph (no 'nodes' table or 'root' name): {path}")
+        graph = cls(data["nodes"], data["root"], path)
         graph.node(graph.root)
         return graph
 
     def node(self, key: str) -> dict[str, object]:
         value = self.nodes.get(key)
         if not isinstance(value, dict):
-            raise FlurryError(f"Missing lock node: {key}")
+            raise FlurryError(f"Missing lock node {key!r} in {self.path}")
         return value
 
     def _inputs(self, key: str) -> dict[str, object]:
         value = self.node(key).get("inputs", {})
         if not isinstance(value, dict):
-            raise FlurryError(f"Malformed lock node inputs: {key}")
+            raise FlurryError(f"Malformed inputs of lock node {key!r} in {self.path}")
         return value
 
     def _resolve(self, reference: object, visiting: frozenset[tuple[str, ...]]) -> str:
@@ -61,15 +61,15 @@ class LockGraph:
             self.node(reference)
             return reference
         if not isinstance(reference, list) or not all(isinstance(part, str) and part for part in reference):
-            raise FlurryError("Malformed lock follows reference")
+            raise FlurryError(f"Malformed lock follows reference {reference!r} in {self.path}")
         key = tuple(reference)
         if key in visiting:
-            raise FlurryError("Cycle in lock follows: " + "/".join(key))
+            raise FlurryError(f"Cycle in lock follows {'/'.join(key)} in {self.path}")
         current = self.root
         for part in reference:
             children = self._inputs(current)
             if part not in children:
-                raise FlurryError("Unresolved lock follows: " + "/".join(key))
+                raise FlurryError(f"Unresolved lock follows {'/'.join(key)} in {self.path}")
             current = self._resolve(children[part], visiting | {key})
         return current
 
@@ -88,7 +88,7 @@ class Nix:
         for name in ("flake.nix", "flake.lock"):
             candidate = root / name
             if candidate.is_symlink():
-                raise FlurryError(f"Refusing symlink flake boundary: {candidate}")
+                raise FlurryError(f"Refusing symlink flake boundary: {candidate} -> {candidate.readlink()}")
         return root
 
     def _argv(self, arguments: Sequence[str]) -> list[str]:
@@ -107,34 +107,36 @@ class Nix:
         if not declaration.is_file():
             raise FlurryError(f"No flake declaration: {declaration}")
         expression = 'flake: builtins.mapAttrs (_: input: if builtins.isAttrs input then builtins.removeAttrs input [ "inputs" ] else input) (flake.inputs or {})'
-        data = self._command([
-            "eval", "--offline", "--json", "--file", str(declaration),
-            "--apply", expression,
-        ], path)
+        with error_context(f"cannot evaluate the inputs of {declaration}"):
+            data = self._command([
+                "eval", "--offline", "--json", "--file", str(declaration),
+                "--apply", expression,
+            ], path)
         try:
             values = json.loads(data)
         except (ValueError, UnicodeError) as error:
-            raise FlurryError(f"Invalid Nix declaration JSON in {path}") from error
+            raise FlurryError(f"Nix printed invalid JSON for the inputs of {declaration}: {error}") from error
         if not isinstance(values, dict):
-            raise FlurryError(f"Flake inputs must be an attribute set: {path}")
+            raise FlurryError(f"Flake inputs must be an attribute set: {declaration}")
         inputs: list[Input] = []
         for name, value in sorted(values.items()):
             if not isinstance(name, str) or not name or name.startswith("-") or any(ord(c) < 32 for c in name):
-                raise FlurryError("Invalid flake input name")
-            if isinstance(value, dict) and "follows" in value:
-                follows = value["follows"]
-                if not isinstance(follows, str) or any(not part or part in (".", "..") for part in follows.split("/")) and follows != "":
-                    raise FlurryError(f"Invalid follows path for {name}")
-                inputs.append(Input(name, None, follows))
-            elif isinstance(value, (dict, str)):
-                source = parse_source(value, path if base is None else base)
-                attrs = {"url": value} if isinstance(value, str) else value
-                url = attrs.get("url")
-                explicit_git = (attrs["type"] in ("git", "github", "gitlab") if "type" in attrs else
-                                isinstance(url, str) and url.startswith(("git+", "github:", "gitlab:")))
-                inputs.append(Input(name, source, None, explicit_git=explicit_git, hash_pinned="narHash" in attrs))
-            else:
-                raise FlurryError(f"Invalid source declaration for {name}")
+                raise FlurryError(f"Invalid flake input name {name!r} in {declaration}")
+            with error_context(f"{declaration}: input {name}"):
+                if isinstance(value, dict) and "follows" in value:
+                    follows = value["follows"]
+                    if not isinstance(follows, str) or any(not part or part in (".", "..") for part in follows.split("/")) and follows != "":
+                        raise FlurryError(f"invalid follows path {follows!r}")
+                    inputs.append(Input(name, None, follows))
+                elif isinstance(value, (dict, str)):
+                    source = parse_source(value, path if base is None else base)
+                    attrs = {"url": value} if isinstance(value, str) else value
+                    url = attrs.get("url")
+                    explicit_git = (attrs["type"] in ("git", "github", "gitlab") if "type" in attrs else
+                                    isinstance(url, str) and url.startswith(("git+", "github:", "gitlab:")))
+                    inputs.append(Input(name, source, None, explicit_git=explicit_git, hash_pinned="narHash" in attrs))
+                else:
+                    raise FlurryError(f"a source declaration must be a URL or an attribute set, got {value!r}")
         return tuple(inputs)
 
     def resolve_revision(self, path: Path, source: Source) -> str:
@@ -147,26 +149,28 @@ class Nix:
             then (builtins.fetchTree (builtins.removeAttrs attrs [ "dir" ])).rev or null
             else throw "Expected an explicit Git flake reference";
           }'''
-        data = self._command([
-            "--extra-experimental-features", "fetch-tree", "eval", "--json", "--impure", "--refresh",
-            "--expr", expression, "--argstr", "source", source.url, "revision",
-        ], path)
+        with error_context(f"cannot resolve the current revision of {source.url}"):
+            data = self._command([
+                "--extra-experimental-features", "fetch-tree", "eval", "--json", "--impure", "--refresh",
+                "--expr", expression, "--argstr", "source", source.url, "revision",
+            ], path)
         try:
             revision = json.loads(data)
         except (ValueError, UnicodeError) as error:
-            raise FlurryError(f"Invalid Nix revision JSON for {source.url}") from error
+            raise FlurryError(f"Nix printed invalid JSON for the revision of {source.url}: {error}") from error
         if not is_full_revision(revision):
-            raise FlurryError(f"Nix did not return a full Git revision for {source.url}")
+            raise FlurryError(f"Nix did not return a full Git revision for {source.url}, but {revision!r}")
         return revision
 
     def update(self, path: Path, names: Sequence[str], *, overrides: Mapping[str, str] | None = None) -> None:
         path = self._preflight(path)
         if overrides and not set(overrides).issubset(names):
-            raise FlurryError("Pinned overrides must correspond to targeted input names")
+            raise FlurryError(f"Pinned overrides ({', '.join(sorted(set(overrides) - set(names)))}) are not among the inputs to update in {path}")
         if not names:
             return
-        if any(not name or name.startswith("-") or any(ord(c) < 32 for c in name) for name in names):
-            raise FlurryError("Invalid targeted input name")
+        invalid = [name for name in names if not name or name.startswith("-") or any(ord(c) < 32 for c in name)]
+        if invalid:
+            raise FlurryError(f"Invalid input names to update in {path}: {invalid!r}")
         args = ["flake", "update", "--refresh"]
         if overrides:
             # Overrides normally imply no writes. An explicit output path retains the generated lock.
@@ -183,12 +187,14 @@ class Nix:
         if not full:
             arguments.append("--no-build")
         argv = self._argv(arguments)
-        command = redact(f"cd {shlex.quote(str(path))} && {shlex.join(argv)}")
+        command = command_line(argv, path)
         report(f"Checking: {command}")
         try:
             self.runner.run(argv, path)
         except FlurryError as error:
-            raise FlurryError(redact(f"Nix check failed: {command}\n{error}")) from error
+            # Runner failures already end with the command; test doubles and other errors may not.
+            reproduction = "" if command in str(error) else f"\n  command: {command}"
+            raise FlurryError(redact(f"Nix check failed in {path}: {error}{reproduction}")) from error
 
     def locked_inputs(self, path: Path) -> Mapping[str, Source]:
         path = self._preflight(path)
@@ -200,8 +206,9 @@ class Nix:
             if locked is None and reference == graph.root:
                 continue
             if not isinstance(locked, dict):
-                raise FlurryError(f"Lock node for {name} has no locked source")
-            source = parse_source(locked | {"flake": target.get("flake", True)}, path)
+                raise FlurryError(f"Lock node {reference!r} for input {name} has no locked source in {graph.path}")
+            with error_context(f"{graph.path}: locked input {name}"):
+                source = parse_source(locked | {"flake": target.get("flake", True)}, path)
             if source is not None:
                 result[name] = source
         return result

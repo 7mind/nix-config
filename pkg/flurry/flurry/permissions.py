@@ -62,17 +62,19 @@ class Permissions:
             return decision(PermissionState.UNKNOWN, "Unsupported forge host; configure a GitLab host explicitly", None, None)
 
         def api(endpoint: str) -> dict[str, object]:
+            # Responses can carry private repository data: name the query, never quote its output.
+            query = f"{tool} api --hostname {source.host} {endpoint}"
             result = self.runner.call([tool, "api", "--hostname", source.host, endpoint],
                                       None, None, {}, False)
             if result.returncode:
-                raise FlurryError(f"{forge} permission API failed (exit {result.returncode}); "
+                raise FlurryError(f"{forge} permission API failed (exit {result.returncode}) for `{query}`; "
                                   f"check authentication, token scopes and rate limits")
             try:
                 document = json.loads(result.stdout)
             except (ValueError, UnicodeError) as error:
-                raise FlurryError(f"{forge} permission API returned invalid JSON") from error
+                raise FlurryError(f"{forge} permission API returned invalid JSON for `{query}`") from error
             if not isinstance(document, dict):
-                raise FlurryError(f"{forge} permission API returned a non-object")
+                raise FlurryError(f"{forge} permission API returned a non-object for `{query}`")
             return document
 
         try:
@@ -80,7 +82,7 @@ class Permissions:
             username = user.get("login" if tool == "gh" else "username")
             user_id = user.get("id")
             if not isinstance(username, str) or not username or not isinstance(user_id, (str, int)):
-                raise FlurryError(f"{forge} did not identify its authenticated principal")
+                raise FlurryError(f"{forge} did not identify its authenticated principal (`{tool} api --hostname {source.host} user`)")
             principal = f"{username} (id {user_id})"
             evidence.append(f"{tool} api user: authenticated API principal; Git transport credentials may differ")
             if tool == "gh":

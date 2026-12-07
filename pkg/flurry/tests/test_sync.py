@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -15,7 +16,7 @@ from unittest.mock import patch
 from flurry.cli import main
 from flurry.git import Git
 from flurry.nix import Nix
-from flurry.process import FlurryError, Runner, remote_head
+from flurry.process import Advertisement, FlurryError, Runner, remote_advertisement, remote_head
 from flurry.state import Journal
 from flurry.sync import Sync, SyncOptions, frozen_lock, plan_sync
 from flurry.workspace import load_config
@@ -147,6 +148,103 @@ class PushAdvertisementTests(unittest.TestCase):
                 with self.assertRaisesRegex(FlurryError, "Malformed/ambiguous remote ref response"):
                     remote_head(Runner(os.environ, 10), Path("."), "file:///unused", ref)
 
+    def advertisement(self, output):
+        with patch.object(Runner, "run", return_value=output):
+            return remote_advertisement(Runner(os.environ, 10), Path("."), "https://token@forge.example/x", "refs/heads/main")
+
+    def test_advertisement_reads_the_default_branch_and_the_exact_ref_among_suffix_matches(self):
+        tip, other = "a" * 40, "b" * 40
+        output = (f"ref: refs/heads/trunk\tHEAD\n{other}\tHEAD\n{tip}\trefs/heads/main\n"
+                  f"ref: refs/remotes/origin/trunk\trefs/remotes/origin/HEAD\n{other}\trefs/remotes/origin/HEAD\n"
+                  f"{other}\trefs/heads/topic/refs/heads/main\n{other}\trefs/tags/HEAD\n{tip}\trefs/tags/HEAD^{{}}\n").encode()
+        self.assertEqual(self.advertisement(output), Advertisement("refs/heads/trunk", tip))
+        for output, expected in ((b"", Advertisement(None, None)),
+                                 (f"{other}\tHEAD\n".encode(), Advertisement(None, None)),
+                                 (b"ref: refs/heads/main\tHEAD\n", Advertisement("refs/heads/main", None)),
+                                 (f"{'c' * 64}\trefs/heads/main\n".encode(), Advertisement(None, "c" * 64))):
+            with self.subTest(output=output):
+                self.assertEqual(self.advertisement(output), expected)
+
+    def test_advertisement_rejects_malformed_output_instead_of_guessing(self):
+        record = b"a" * 40 + b"\trefs/heads/main\n"
+        symbolic = b"ref: refs/heads/main\tHEAD\n"
+        for output in (b"garbage\n", b"\n", record * 2, symbolic * 2, record.replace(b"\t", b" "), symbolic.replace(b"\t", b" "),
+                       b"0" * 40 + b"\trefs/heads/main\n", b"a" * 41 + b"\trefs/heads/main\n",
+                       b"a" * 40 + b"\trefs/heads/unrelated\n", b"ref: refs/heads/main\trefs/heads/unrelated\n",
+                       b"a" * 40 + b"\trefs/heads/main^{}\n"):
+            with self.subTest(output=output):
+                with self.assertRaises(FlurryError) as refusal:
+                    self.advertisement(output)
+                self.assertIn("Malformed/ambiguous remote ref response for refs/heads/main at https://[redacted]@forge.example/x", str(refusal.exception))
+
+
+class DefaultBranchTests(SyncFixture, unittest.TestCase):
+    """An input without a ref follows its provider's default branch; each remote is asked for it once."""
+
+    def follow(self, url):
+        a = self.add_repo("a", {})
+        b = self.add_repo("b", {"a": "a"})
+        declaration = b / "flake.nix"
+        declaration.write_text(declaration.read_text().replace("git+" + self.origins.joinpath("a.git").as_uri() + "?ref=main", url(a)))
+        self.git(b, "add", "flake.nix")
+        self.nix.update(b, ("a",))
+        self.git(b, "add", "flake.lock")
+        self.git(b, "commit", "-m", "Follow the provider's default branch")
+        self.git(b, "push", "origin", "main")
+        return a, b
+
+    def follow_origin(self):
+        return self.follow(lambda checkout: "git+" + self.origins.joinpath("a.git").as_uri())
+
+    def traced_sync(self):
+        with patch.object(self.runner, "call", wraps=self.runner.call) as trace:
+            journal = self.run_sync(self.options("preserve"))
+        self.assertEqual(journal.document["status"], "complete")
+        return [entry.args[0] for entry in trace.call_args_list]
+
+    def test_default_branch_comes_with_the_one_advertisement_of_each_remote(self):
+        a, b = self.follow_origin()
+        self.git(a, "commit", "--allow-empty", "-m", "provider work")
+        commands = self.traced_sync()
+        self.assertEqual(self.nix.locked_inputs(b)["a"].rev, self.remote_head("a"))
+        self.assertEqual(self.git(a, "rev-parse", "HEAD"), self.remote_head("a"))
+        asked = [args for args in commands if "ls-remote" in args and "--symref" in args]
+        self.assertCountEqual([args[2] for args in asked], [str(a), str(b)])
+        for args in asked:
+            self.assertEqual(args[-2:], ["HEAD", "refs/heads/main"])
+        first_clone = next(index for index, args in enumerate(commands) if "clone" in args)
+        self.assertTrue(all(commands.index(args) < first_clone for args in asked))
+
+    def test_input_naming_the_checkout_itself_asks_that_checkout_once(self):
+        a, b = self.follow(lambda checkout: "git+" + checkout.as_uri())
+        (a / "feature.txt").write_text("new provider commit\n")
+        self.git(a, "add", "feature.txt")
+        self.git(a, "commit", "-m", "provider feature")
+        commands = self.traced_sync()
+        self.assertEqual(self.nix.locked_inputs(b)["a"].rev, self.remote_head("a"))
+        asked = [args for args in commands if "ls-remote" in args and "--symref" in args and a.as_uri() in args]
+        self.assertEqual(len(asked), 1)
+
+    def test_provider_on_another_branch_is_refused_before_any_rehearsal(self):
+        a, _ = self.follow_origin()
+        self.git(a, "checkout", "-b", "topic")
+        (self.root / "flurry.toml").write_text('[repositories.a]\nrebase_onto = "origin/main"\n')
+        published = self.remote_head("a")
+        with self.assertRaisesRegex(FlurryError, r"^b\.a tracks refs/heads/main, but a would push refs/heads/topic to origin; "):
+            self.run_sync(self.options("preserve"))
+        self.assertEqual(self.remote_head("a"), published)
+        self.assertEqual(list((self.root / ".flurry" / "runs").glob("*/trial-*")), [])
+
+    def test_remote_without_a_default_branch_asks_for_an_explicit_ref(self):
+        self.follow_origin()
+        origin = self.repos["a"][1]
+        self.git(origin, "symbolic-ref", "HEAD", "refs/heads/absent")
+        with self.assertRaises(FlurryError) as refusal:
+            self.run_sync(self.options("preserve"))
+        self.assertEqual(str(refusal.exception).splitlines()[0],
+                         f"b.a: cannot resolve the default branch of {origin.as_uri()} (HEAD of {origin} names no branch); "
+                         "declare an explicit ref for this input")
+
 
 class LocalGitSyncTests(SyncFixture, unittest.TestCase):
     def setUp(self):
@@ -175,15 +273,18 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
                 commands = [entry.args[0] for entry in trace.call_args_list]
                 observations = [args for args in commands if "ls-remote" in args]
                 self.assertEqual(len(observations), 3)
-                self.assertEqual(observations[0][2], observations[1][2])
+                clone, = (args for args in commands if "clone" in args)
+                self.assertLess(commands.index(observations[0]), commands.index(clone))
+                self.assertEqual(observations[0][2], str(self.repo))
                 self.assertNotEqual(observations[1][2], str(self.repo))
                 push, = (args for args in commands if "push" in args and "--recurse-submodules=no" in args)
+                self.assertLess(commands.index(observations[1]), commands.index(push))
                 self.assertLess(commands.index(push), commands.index(observations[-1]))
                 self.assertEqual(observations[-1][2], str(self.repo))
                 self.assertFalse(any(args[-1].endswith(":refs/flurry/push-base") for args in commands))
-                after_first_advertisement = commands[commands.index(observations[0]) + 1:]
-                ancestry = [args for args in after_first_advertisement if "merge-base" in args and args[-1] == head]
-                self.assertEqual(len(ancestry), 2 if advancing else 0)
+                # Each advertisement of an older tip is checked for containment; an equal tip needs no check.
+                pushes = [args for args in commands if "merge-base" in args and args[-1] == head and args[2] != str(self.repo)]
+                self.assertEqual(len(pushes), 3 if advancing else 0)
                 self.assertFalse(any("stash" in args and "push" in args for args in commands))
                 self.assertEqual(self.remote_head("a"), head)
         self.assertEqual(audit.read_text().splitlines(), ["push", "push"])
@@ -238,6 +339,36 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         call = self.runner.call
         advertised = 0
 
+        def advance_after_baseline_fetch(args, *rest):
+            nonlocal advertised
+            result = call(args, *rest)
+            if "ls-remote" in args:
+                advertised += 1
+            if args[-1].endswith(":refs/flurry/baseline"):
+                self.git(seed, "push", "origin", "main")
+            return result
+
+        with patch.object(self.runner, "call", side_effect=advance_after_baseline_fetch):
+            with self.assertRaisesRegex(FlurryError, "a: planned push is not fast-forward: origin/refs/heads/main is at " + remote):
+                self.run_sync(self.preserve)
+        self.assertEqual(advertised, 2)
+        self.assertEqual(self.remote_head("a"), remote)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), local)
+        self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")
+        self.assertEqual(self.journal()["action"], "locking:a")
+
+    def test_remote_move_before_the_baseline_fetch_is_rehearsed_and_published(self):
+        _, _, seed = self.repos["a"]
+        (self.repo / "local.txt").write_text("local work\n")
+        self.git(self.repo, "add", "local.txt")
+        self.git(self.repo, "commit", "-m", "local work")
+        (seed / "remote.txt").write_text("independent work\n")
+        self.git(seed, "add", "remote.txt")
+        self.git(seed, "commit", "-m", "independent work")
+        remote = self.git(seed, "rev-parse", "HEAD")
+        call = self.runner.call
+        advertised = 0
+
         def advance_after_first_advertisement(args, *rest):
             nonlocal advertised
             result = call(args, *rest)
@@ -248,13 +379,12 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
             return result
 
         with patch.object(self.runner, "call", side_effect=advance_after_first_advertisement):
-            with self.assertRaisesRegex(FlurryError, "planned push is not fast-forward"):
-                self.run_sync(self.preserve)
-        self.assertEqual(advertised, 2)
-        self.assertEqual(self.remote_head("a"), remote)
-        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), local)
-        self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")
-        self.assertEqual(self.journal()["action"], "locking:a")
+            self.assertEqual(self.run_sync(self.preserve).document["status"], "complete")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.remote_head("a"), head)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD^"), remote)
+        self.assertEqual((self.repo / "local.txt").read_text(), "local work\n")
+        self.assertEqual((self.repo / "remote.txt").read_text(), "independent work\n")
 
     def test_final_rehearsal_failure_remains_resumable_with_dirty_work_preserved(self):
         (self.repo / "edit.txt").write_text("staged\n")
@@ -355,8 +485,26 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
 
     def test_unchanged_push_detects_edit_with_same_head(self):
         path = self.repo / "edit.txt"
-        self.assert_unchanged_push_refuses_drift(lambda: path.write_text("concurrent edit\n"))
+        self.assert_unchanged_push_refuses_drift(
+            lambda: path.write_text("concurrent edit\n"),
+            rf"^a: publishing to origin/refs/heads/main: Source changed during rehearsal: {re.escape(str(self.repo))}: working files changed: edit\.txt\n")
         self.assertEqual(path.read_text(), "concurrent edit\n")
+
+    def test_failed_push_names_the_repository_the_destination_and_the_command(self):
+        hook = self.repo / ".git/hooks/pre-push"
+        hook.write_text("#!/bin/sh\necho 'policy says no' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.git(self.repo, "commit", "--allow-empty", "-m", "local work")
+        with self.assertRaises(FlurryError) as failure:
+            self.run_sync(self.preserve)
+        lines = str(failure.exception).splitlines()
+        self.assertEqual(lines[0], "a: publishing to origin/refs/heads/main: git failed (1): policy says no")
+        command, = (line for line in lines if line.startswith("  command: "))
+        self.assertIn(f"git -C {shlex.quote(str(self.repo))} ", command)
+        self.assertRegex(command, r" push --recurse-submodules=no -- origin [0-9a-f]{40}:refs/heads/main$")
+        run = next((self.root / ".flurry" / "runs").glob("*/run.json"))
+        self.assertEqual(lines[-2:], [f"Published: none. Not published: a. Run journal/recovery data: {run}",
+                                      "No published history was rolled back."])
 
     def test_unchanged_push_detects_branch_switch_with_same_head(self):
         self.assert_unchanged_push_refuses_drift(lambda: self.git(self.repo, "checkout", "-b", "other"))
@@ -378,7 +526,8 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
                 self.run_sync(self.preserve)
         trial = self.journal()['repositories']['a']['trial']
         self.assertEqual(str(failure.exception).splitlines()[0],
-                         f'Final restore rehearsal no longer matches the prepared trial: {trial}')
+                         f'a: Final restore rehearsal no longer matches the prepared trial: {trial}: '
+                         f'the Git configuration or repository layout changed: {trial}')
         self.assertEqual(self.remote_head('a'), original)
 
     def test_unchanged_push_refuses_late_private_trial_mutation(self):
@@ -1292,6 +1441,8 @@ class SyncTests(SyncFixture, unittest.TestCase):
         self.assertIn("--option accept-flake-config false", errors.getvalue())
         self.assertIn("--option allow-import-from-derivation false", errors.getvalue())
         self.assertIn("flake check --no-write-lock-file --no-build", errors.getvalue())
+        self.assertRegex(errors.getvalue(), r"(?m)^Time: \d+\.\d s\.")
+        self.assertNotIn("Time:", output.getvalue())
         self.assertNotIn("\x1b", output.getvalue() + errors.getvalue())
 
     def test_generated_lock_must_not_adopt_a_source_edit_during_promotion_capture(self):

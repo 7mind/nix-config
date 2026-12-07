@@ -7,7 +7,13 @@ from pathlib import Path, PurePosixPath
 from typing import TypeGuard
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
-from .process import FlurryError
+from .process import FlurryError, error_context, redact
+
+# What Nix fetches without Git: these never name a workspace provider.
+NON_GIT_TYPES = ("path", "tarball", "file", "hg", "mercurial", "sourcehut")
+NON_GIT_SCHEMES = ("path", "tarball", "http", "sourcehut", "mercurial",
+                   "file+http", "file+https", "file+file", "tarball+http", "tarball+https", "tarball+file",
+                   "hg+http", "hg+https", "hg+ssh", "hg+file")
 
 
 @dataclass(frozen=True)
@@ -24,7 +30,7 @@ class Source:
 
     def at_revision(self, revision: str) -> str:
         if not is_full_revision(revision):
-            raise FlurryError("Expected a full Git revision")
+            raise FlurryError(f"Expected a full Git revision to pin {self.url}, got {revision!r}")
         base, _, query = self.url.partition("?")
         parameters = dict(parse_qsl(query))
         if base.startswith(("github:", "gitlab:")):
@@ -39,14 +45,14 @@ def is_full_revision(value: object) -> TypeGuard[str]:
 
 def _text(value: object, label: str) -> str:
     if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise FlurryError(f"Invalid {label}")
+        raise FlurryError(f"Invalid {label} {redact(repr(value))}: expected a non-empty string without control characters or a leading '-'")
     return value
 
 
 def _ref(value: object) -> str:
     ref = _text(value, "source ref")
     if any(c.isspace() for c in ref) or any(c in ref for c in "~^:?*[\\") or ".." in ref or "@{" in ref:
-        raise FlurryError("Invalid source ref")
+        raise FlurryError(f"Invalid source ref {ref!r}")
     return ref
 
 
@@ -54,7 +60,7 @@ def _user(value: str | None) -> str:
     if value is None:
         return ""
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value):
-        raise FlurryError("Invalid SSH username")
+        raise FlurryError(f"Invalid SSH username {value!r}")
     return value + "@"
 
 
@@ -64,14 +70,14 @@ def _directory(value: object) -> str:
     text = _text(value, "source directory")
     path = PurePosixPath(text)
     if path.is_absolute() or ".." in path.parts or "\\" in text:
-        raise FlurryError("Source directory must stay inside its repository")
+        raise FlurryError(f"Source directory {text!r} must stay inside its repository")
     return path.as_posix() if path.as_posix() != "." else ""
 
 
 def _host(value: object) -> str:
     host = _text(value, "source host").lower()
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]+)?", host):
-        raise FlurryError("Invalid source host")
+        raise FlurryError(f"Invalid source host {host!r}")
     return host
 
 
@@ -80,37 +86,52 @@ def _project(value: str) -> str:
     if project.endswith(".git"):
         project = project[:-4]
     if not project or any(part in ("", ".", "..") or part.startswith("-") for part in project.split("/")) or any(c.isspace() for c in project) or any(c in project for c in "\\?#@:"):
-        raise FlurryError("Invalid Git project path")
+        raise FlurryError(f"Invalid Git project path {project!r}")
     _text(project, "Git project path")
     return project
 
 
+def describe(value: object) -> str:
+    """A source as its owner wrote it, short enough for an error message and without credentials."""
+    if isinstance(value, Mapping):
+        value = "{" + ", ".join(f"{key} = {item!r}" for key, item in sorted(value.items())) + "}"
+    return redact(str(value))
+
+
 def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None:
-    """Normalize Git identities without discarding declared ref/revision constraints."""
+    """Normalize Git identities without discarding declared ref/revision constraints.
+
+    None means a source that Nix fetches without Git. Every refusal names the source.
+    """
+    with error_context(f"source {describe(value)}"):
+        return _parse(value, base)
+
+
+def _parse(value: str | Mapping[str, object], base: Path) -> Source | None:
     attributes: dict[str, object]
     if isinstance(value, str):
         attributes = {"url": value}
     elif isinstance(value, Mapping):
         attributes = dict(value)
     else:
-        raise FlurryError("Source must be a URL or attribute set")
+        raise FlurryError(f"a source must be a URL or an attribute set, not {type(value).__name__}")
     allowed = {"type", "url", "owner", "repo", "host", "ref", "rev", "dir", "flake", "narHash", "lastModified", "revCount", "id", "path"}
     unknown = set(attributes) - allowed
     if unknown:
         raise FlurryError("Unsupported source attributes: " + ", ".join(sorted(unknown)))
     flake = attributes.get("flake", True)
     if not isinstance(flake, bool):
-        raise FlurryError("Source flake must be a Boolean")
+        raise FlurryError(f"Source attribute 'flake' must be a Boolean, got {flake!r}")
     kind = attributes.get("type")
     if kind == "indirect":
         raise FlurryError("Registry source resolution is unsupported; use an explicit Git source")
-    if kind in ("path", "tarball", "file", "mercurial", "sourcehut"):
+    if kind in NON_GIT_TYPES:
         return None
     if kind is not None and kind not in ("git", "github", "gitlab"):
-        raise FlurryError(f"Unsupported source type: {kind}")
+        raise FlurryError(f"Unsupported source type: {kind!r}")
     if "url" not in attributes:
         if kind not in ("github", "gitlab"):
-            raise FlurryError("Git source has no URL")
+            raise FlurryError("a Git source needs a url, or type github/gitlab with owner and repo")
         owner = _text(attributes.get("owner"), "source owner")
         repo = _text(attributes.get("repo"), "source repository")
         raw = f"{kind}:{quote(owner, safe='')}/{quote(repo, safe='')}"
@@ -121,46 +142,47 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
         if (local / ".git").exists() or ((local / "HEAD").is_file() and (local / "objects").is_dir()):
             raw = "git+" + local.as_uri()
     if any(c.isspace() for c in raw) or "\\" in raw:
-        raise FlurryError("Invalid whitespace or backslash in source URL")
+        raise FlurryError("whitespace or a backslash in the source URL")
     try:
         parsed = urlsplit(raw)
     except ValueError as error:
-        raise FlurryError("Malformed source URL") from error
+        raise FlurryError(f"Malformed source URL: {error}") from error
     if parsed.scheme == "indirect":
         raise FlurryError("Registry source resolution is unsupported; use an explicit Git source")
-    if parsed.scheme in ("path", "tarball", "http", "sourcehut", "mercurial"):
+    if parsed.scheme in NON_GIT_SCHEMES:
         return None
     if parsed.fragment:
-        raise FlurryError("Source URL fragments are unsupported")
+        raise FlurryError(f"Source URL fragments are unsupported (#{parsed.fragment})")
     # Nix parses URL queries, not form data: a literal '+' is not a space.
     query = parse_qs(parsed.query.replace("+", "%2B"), keep_blank_values=True)
-    if set(query) - {"ref", "rev", "dir", "host"} or any(len(items) != 1 for items in query.values()):
-        raise FlurryError("Unsupported or repeated source URL parameter")
+    unsupported = sorted(set(query) - {"ref", "rev", "dir", "host"}) + sorted(key for key, items in query.items() if len(items) != 1)
+    if unsupported:
+        raise FlurryError(f"Unsupported or repeated source URL parameter: {', '.join(dict.fromkeys(unsupported))}")
     fields = {key: items[0] for key, items in query.items()}
     for key in ("ref", "rev", "dir", "host"):
         if key in attributes:
             if key in fields and fields[key] != attributes[key]:
-                raise FlurryError(f"Conflicting source {key}")
+                raise FlurryError(f"Conflicting source {key}: {fields[key]!r} in the URL, {attributes[key]!r} as an attribute")
             fields[key] = attributes[key]
     ref = _ref(fields["ref"]) if "ref" in fields else None
     rev = _text(fields["rev"], "source revision") if "rev" in fields else None
     if rev is not None and not re.fullmatch(r"[0-9a-fA-F]{7,64}", rev):
-        raise FlurryError("Source revision must be a hexadecimal commit identifier")
+        raise FlurryError(f"Source revision {rev!r} must be a hexadecimal commit identifier")
     directory = _directory(fields.get("dir"))
     host: str | None
     project: str | None
     if parsed.scheme in ("github", "gitlab"):
         transport = parsed.scheme
         if parsed.netloc or parsed.path.startswith("/"):
-            raise FlurryError("Hosted Git source must use owner/repository shorthand")
+            raise FlurryError(f"a {transport}: source must use the owner/repository shorthand, not a // URL")
         parts = parsed.path.split("/")
         if len(parts) < 2:
-            raise FlurryError("Hosted Git source requires owner/repository")
+            raise FlurryError(f"a {transport}: source requires owner/repository")
         project = _project("/".join(parts[:2]))
         if len(parts) > 2:
             suffix = unquote("/".join(parts[2:]))
             if ref is not None or rev is not None:
-                raise FlurryError("Duplicate hosted source revision/ref")
+                raise FlurryError(f"Duplicate hosted source revision/ref: {suffix!r} in the path and a ref/rev parameter")
             if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", suffix):
                 rev = suffix
             else:
@@ -188,13 +210,13 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
             fetch_url = clone_url
         elif scheme in ("https", "ssh"):
             if parsed.password is not None or (scheme == "https" and parsed.username is not None):
-                raise FlurryError("Credentials in source URLs are forbidden")
+                raise FlurryError("Credentials in source URLs are forbidden; use a credential helper or SSH")
             if not parsed.hostname:
-                raise FlurryError("Git URL has no host")
+                raise FlurryError("the Git URL has no host")
             try:
                 port = parsed.port
             except ValueError as error:
-                raise FlurryError("Invalid Git URL port") from error
+                raise FlurryError(f"Invalid Git URL port: {error}") from error
             if port == (443 if scheme == "https" else 22):
                 port = None
             host = _host(parsed.hostname + (f":{port}" if port else ""))
@@ -207,7 +229,7 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
             fetch_url = urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
         elif scheme == "file":
             if parsed.netloc not in ("", "localhost"):
-                raise FlurryError("File Git source must be local")
+                raise FlurryError(f"a file Git source must be local, not on host {parsed.netloc!r}")
             local = Path(_text(unquote(parsed.path), "file Git path"))
             if not local.is_absolute():
                 local = base / local
@@ -218,9 +240,10 @@ def parse_source(value: str | Mapping[str, object], base: Path) -> Source | None
                 return None
             raise FlurryError("Registry source resolution is unsupported; use an explicit Git source")
         else:
-            raise FlurryError("Unsupported source URL scheme")
+            raise FlurryError(f"Unsupported source URL scheme {parsed.scheme!r}: Flurry reads github:, gitlab:, git+https, git+ssh, "
+                              "git+file, plain https/ssh and scp-like Git URLs, and skips path, tarball, file and Mercurial sources")
         if "host" in fields:
-            raise FlurryError("host is only valid for GitHub/GitLab source declarations")
+            raise FlurryError("the host parameter is only valid for github: and gitlab: sources")
         identity = f"{host}/{project}" if host is not None else clone_url
         parameters = {key: item for key, item in (("ref", ref), ("rev", rev), ("dir", directory or None)) if item is not None}
         url = "git+" + fetch_url + ("?" + urlencode(parameters, quote_via=quote) if parameters else "")

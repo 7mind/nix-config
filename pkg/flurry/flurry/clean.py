@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,21 @@ OPERATIONS = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 
 IDENTITY_KEYS = re.compile(r'user\.(name|email|signingkey|useconfigonly)|(?:author|committer)\.(name|email)|commit\.gpgsign|gpg\..*')
 INERT_ATTRIBUTE_LINE = re.compile(rb'(?:#[ -~]*|[a-zA-Z0-9_.*][a-zA-Z0-9_./*-]* +(?:-whitespace|binary))?')
 MERGE_ATTRIBUTE_LINE = re.compile(rb'(?:#[ -~]*|[a-zA-Z0-9_.*][a-zA-Z0-9_./*+-]*[ \t]+merge=[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?')
+READ_CHUNK = 1024 * 1024
+LISTED_NAMES = 8
+FILE_KINDS = {b'100644': 'a regular file', b'100755': 'an executable file', b'120000': 'a symlink',
+              b'missing': 'missing', b'obstructed': 'not a file'}
+
+
+class Mismatch(Exception):
+    """Why an observed checkout is not the witnessed one. A finding, not a failure."""
+
+
+def listed(names: Iterable[str]) -> str:
+    """Names for an error message: the first few, and how many were left out."""
+    names = sorted(names)
+    shown = names[:LISTED_NAMES]
+    return ', '.join(shown) + (f' and {len(names) - len(shown)} more' if len(names) > len(shown) else '')
 
 
 def config_values(repo: Path, runner: Runner) -> bytes:
@@ -51,9 +67,9 @@ def file_guard(paths: tuple[Path, ...]) -> bytes | None:
     return pack(values)
 
 
-def physical_file(path: Path, *, git_hash: str | None = None) -> tuple[bytes, bytes, bytes | None]:
+def physical_file(path: str | os.PathLike[str], *, git_hash: str | None = None) -> tuple[bytes, bytes, bytes | None]:
     try:
-        st = path.lstat()
+        st = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return b'missing', b'', None
     if stat.S_ISLNK(st.st_mode):
@@ -64,18 +80,35 @@ def physical_file(path: Path, *, git_hash: str | None = None) -> tuple[bytes, by
     else:
         return b'obstructed', b'', None
     blob = hashlib.new(git_hash, b'blob ' + str(size).encode() + b'\0') if git_hash else None
-    physical = hashlib.sha256()
     if target is not None:
-        physical.update(target)
+        physical = hashlib.sha256(target)
         if blob is not None:
             blob.update(target)
     else:
-        with path.open('rb') as source:
-            while chunk := source.read(1024 * 1024):
-                physical.update(chunk)
-                if blob is not None:
+        with open(path, 'rb', buffering=0) as source:
+            if blob is None:
+                physical = hashlib.file_digest(source, 'sha256')
+            else:
+                physical = hashlib.sha256()
+                while chunk := source.read(READ_CHUNK):
+                    physical.update(chunk)
                     blob.update(chunk)
     return mode, physical.digest(), blob.hexdigest().encode() if blob else None
+
+
+class SymlinkedParents:
+    """Whether a repository-relative path lies below a symlinked directory: one lstat per directory."""
+
+    def __init__(self, root: str | os.PathLike[str]):
+        self._root = os.fspath(root)
+        self._below: dict[str, bool] = {'': False}
+
+    def above(self, name: str) -> bool:
+        directory = name.rpartition('/')[0]
+        below = self._below.get(directory)
+        if below is None:
+            below = self._below[directory] = self.above(directory) or os.path.islink(os.path.join(self._root, directory))
+        return below
 
 
 def ordinary_layout(repo: Path) -> bool:
@@ -198,15 +231,23 @@ class Context:
         return ordinary_layout(self.repo) and (self.guard is not None and file_guard(self.config_paths) == self.guard
                                                or config_values(self.repo, runner) == self.config)
 
-    def valid(self, runner: Runner) -> bool:
+    def invalid(self, runner: Runner) -> str | None:
+        """Why this context no longer describes its checkout, or None while it does."""
         gitdir = self.repo / '.git'
-        if any(os.path.lexists(gitdir / name) for name in OPERATIONS):
-            return False
-        if any(os.path.lexists(path) for path in self.attrs):
-            return False
+        for name in OPERATIONS:
+            if os.path.lexists(gitdir / name):
+                return f'an ongoing Git operation or unsupported metadata appeared: {gitdir / name}'
+        for path in self.attrs:
+            if os.path.lexists(path):
+                return f'a Git attribute file appeared: {path}'
         if self.merge_attributes is not None and MergeAttributes.read(self.merge_attributes.path) != self.merge_attributes:
-            return False
-        return self.config_matches(runner)
+            return f'the global Git attributes changed: {self.merge_attributes.path}'
+        if not self.config_matches(runner):
+            return f'the Git configuration or repository layout changed: {self.repo}'
+        return None
+
+    def valid(self, runner: Runner) -> bool:
+        return self.invalid(runner) is None
 
 
 @dataclass(frozen=True)
@@ -249,22 +290,24 @@ class Manifest:
         return cls(entries, tuple(str(Path(p) / '.gitattributes') for p in directories), b''.join(sorted(index, key=lambda row: row.split(b'\t', 1)[1])),
                    any(oid == empty for _, oid in entries.values()))
 
-    def contents(self, repo: Path, *, except_lock: bool = False, prove_blobs: bool = False) -> dict[str, bytes] | None:
-        if any(name not in self.entries and os.path.lexists(repo / name) for name in self.attributes):
-            return None
-        if any(name not in self.entries and os.path.lexists(repo / name)
-               for name in (('flake.nix',) if except_lock else ('flake.nix', 'flake.lock'))):
-            return None
+    def contents(self, repo: Path, *, except_lock: bool = False, prove_blobs: bool = False) -> dict[str, bytes]:
+        """Digests of the working files of every entry; raises Mismatch where a file cannot be the tree's."""
+        root = os.fspath(repo)
+        for name in (*self.attributes, 'flake.nix', *(() if except_lock else ('flake.lock',))):
+            if name not in self.entries and os.path.lexists(os.path.join(root, name)):
+                raise Mismatch(f'an untracked or ignored {name} appeared')
         values = {}
+        symlinked = SymlinkedParents(root)
         for name, (mode, expected) in self.entries.items():
             if except_lock and name == 'flake.lock':
                 continue
-            path = repo / name
-            if any((repo / parent).is_symlink() for parent in path.relative_to(repo).parents if parent != Path('.')):
-                return None
-            observed_mode, digest, oid = physical_file(path, git_hash=('sha1' if len(expected) == 40 else 'sha256') if prove_blobs else None)
-            if observed_mode != mode or (prove_blobs and oid != expected):
-                return None
+            if symlinked.above(name):
+                raise Mismatch(f'a directory above {name} became a symlink')
+            observed_mode, digest, oid = physical_file(os.path.join(root, name), git_hash=('sha1' if len(expected) == 40 else 'sha256') if prove_blobs else None)
+            if observed_mode != mode:
+                raise Mismatch(f'{name} is {FILE_KINDS.get(observed_mode, repr(observed_mode))}, expected {FILE_KINDS[mode]}')
+            if prove_blobs and oid != expected:
+                raise Mismatch(f'{name} differs from its committed content')
             values[name] = digest
         return values
 
@@ -316,8 +359,14 @@ class CleanCheckout:
         return 'clean-v2:' + pack((checkout, self.stashes, attrs.fingerprint if attrs else b'')).hex()
 
     def matches(self, repo: Path, runner: Runner, *, known_refs: bool = False, known_contents: bool = False, except_lock: bool = False) -> bool:
-        if repo != self.context.repo or not self.context.valid(runner):
-            return False
+        return self.difference(repo, runner, known_refs=known_refs, known_contents=known_contents, except_lock=except_lock) is None
+
+    def difference(self, repo: Path, runner: Runner, *, known_refs: bool = False, known_contents: bool = False, except_lock: bool = False) -> str | None:
+        """What distinguishes the checkout at `repo` from this witness, or None when nothing does."""
+        if repo != self.context.repo:
+            return f'the clean witness describes {self.context.repo}'
+        if (reason := self.context.invalid(runner)) is not None:
+            return reason
         observed = runner.git(repo, '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false',
                               'ls-files', '--cached', '--stage', '-v', '--others', '--exclude-standard', '-z')
         expected = self.manifest.index
@@ -326,22 +375,44 @@ class CleanCheckout:
                 return [row for row in index.split(b'\0') if not ((row.startswith((b'H 100644 ', b'H 100755 '))
                         and row.partition(b'\t')[2] == b'flake.lock' and row.partition(b'\t')[0].endswith(b' 0')) or row == b'? flake.lock')]
             if without_lock(observed) != without_lock(expected):
-                return False
+                return index_changes(without_lock(expected), without_lock(observed))
         elif observed != expected:
-            return False
+            return index_changes(expected.split(b'\0'), observed.split(b'\0'))
         if self.manifest.has_empty_blob and runner.git(repo, '--no-optional-locks', 'diff-index', '--cached', '--ita-invisible-in-index', '--raw', self.head,
                                                        '--', *([':(exclude,top,literal)flake.lock'] if except_lock else [])):
-            return False
+            return 'the index differs from HEAD'
         if not known_contents:
             expected_files = {key: value for key, value in self.physical.items() if key != 'flake.lock'} if except_lock else self.physical
-            if self.manifest.contents(repo, except_lock=except_lock) != expected_files:
-                return False
+            try:
+                observed_files = self.manifest.contents(repo, except_lock=except_lock)
+            except Mismatch as mismatch:
+                return str(mismatch)
+            if observed_files != expected_files:
+                return 'working files changed: ' + listed(name for name, digest in expected_files.items() if observed_files.get(name) != digest)
         if not stash_layout(repo, bool(self.stashes)):
-            return False
+            return 'the stash ref or its log changed'
         if self.stashes and runner.git(repo, 'stash', 'list', '--format=%H') != self.stashes:
-            return False
+            return 'the stash entries changed'
+        if known_refs and not self.stashes:
+            return None
+        if (reason := self.context.invalid(runner)) is not None:
+            return reason
         expected_refs = CheckoutRefs(self.head, self.tree, self.branch, self.stashes.partition(b'\n')[0].decode('ascii'))
-        return (known_refs and not self.stashes) or (self.context.valid(runner) and refs(repo, runner) == expected_refs)
+        observed_refs = refs(repo, runner)
+        if observed_refs != expected_refs:
+            return f'HEAD, its branch or the stash moved: expected {expected_refs}, observed {observed_refs}'
+        return None
+
+
+def index_changes(expected: list[bytes], observed: list[bytes]) -> str:
+    """Names whose `ls-files --stage -v --others` rows differ, untracked files apart."""
+    changed = set(expected).symmetric_difference(observed) - {b''}
+    untracked = {os.fsdecode(row[2:]) for row in changed if row.startswith(b'? ')}
+    entries = {os.fsdecode(row.partition(b'\t')[2]) for row in changed if not row.startswith(b'? ')}
+    return '; '.join(part for part in (
+        'untracked files appeared or vanished: ' + listed(untracked) if untracked else '',
+        'index entries changed: ' + listed(entries) if entries else '',
+    ) if part) or 'the order of index entries changed'
 
 
 def checkout_head(repo: Path, runner: Runner) -> tuple[str, str, str]:
@@ -365,7 +436,11 @@ def clean_checkout(repo: Path, runner: Runner, *, context: Context | None = None
     if context is None or context.repo != repo or not context.valid(runner):
         return None
     manifest = Manifest.load(repo, runner, observed.tree)
-    if manifest is None or (physical := manifest.contents(repo, prove_blobs=True)) is None:
+    if manifest is None:
+        return None
+    try:
+        physical = manifest.contents(repo, prove_blobs=True)
+    except Mismatch:
         return None
     stashes = b''
     if observed.stash:

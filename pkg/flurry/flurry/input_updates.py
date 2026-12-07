@@ -50,14 +50,16 @@ def select_input_updates(names: tuple[str, ...], graph: WorkspaceGraph,
                 if item.name != name or item.follows is not None:
                     continue
                 if item.source is None or not item.can_refresh:
-                    raise FlurryError(f"{repo.name}.{name}: --update-input requires a mutable Git input (not a fixed rev or narHash)")
+                    declared = "a source that is not Git" if item.source is None else item.source.url
+                    raise FlurryError(f"{repo.name}.{name}: --update-input requires a mutable Git input (not a fixed rev or narHash); it is declared as {declared}")
                 provider = providers.get((repo.name, name))
                 if provider is not None and provider.excluded:
                     raise FlurryError(f"{repo.name}.{name}: --update-input would advance excluded provider {provider.name}")
                 consumers[repo.name] = item.source
                 matched_providers.add(provider.name if provider is not None else None)
         if not consumers:
-            raise FlurryError(f"--update-input {name}: no selected flake declares this direct input (follows aliases have no pin of their own)")
+            selected = ", ".join(repo.name for repo in graph.order) or "none"
+            raise FlurryError(f"--update-input {name}: no selected flake declares this direct input (follows aliases have no pin of their own); selected: {selected}")
         if len({_track(source) for source in consumers.values()}) != 1 or len(matched_providers) != 1:
             details = ", ".join(f"{repo}: {source.url}" for repo, source in consumers.items())
             raise FlurryError(f"--update-input {name}: conflicting sources, refs or providers: {details}")

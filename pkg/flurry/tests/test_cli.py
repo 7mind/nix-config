@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flurry.cli import main, parser
+from flurry.cli import main, parser, time_report
+from flurry.process import Timing
 
 
 class CliTests(unittest.TestCase):
@@ -27,6 +28,23 @@ class CliTests(unittest.TestCase):
             with self.subTest(command=command):
                 args = parser().parse_args([command, "--update-input", "nixpkgs", "--update-input", "home-manager"])
                 self.assertEqual(args.update_input, ["nixpkgs", "home-manager"])
+
+    def test_time_report_lists_slow_commands_as_pasteable_lines(self):
+        class Slow:
+            def slowest(self, limit, at_least):
+                return (Timing(30.52, ("git", "-C", "/work/a b", "push", "--", "https://token@forge.example/x"), None),
+                        Timing(8.2, ("nix", "flake", "update", "--refresh", "a"), Path("/work/.flurry/trial-1")))
+
+        class Quick:
+            def slowest(self, limit, at_least):
+                return ()
+
+        self.assertEqual(time_report(Slow(), 94.84).split("\n"), [
+            "Time: 94.8 s. Slowest commands:",
+            "    30.5 s  git -C '/work/a b' push -- 'https://[redacted]@forge.example/x'",
+            "     8.2 s  cd /work/.flurry/trial-1 && nix flake update --refresh a",
+        ])
+        self.assertEqual(time_report(Quick(), 3.84), "Time: 3.8 s.")
 
     def test_help_needs_no_git_nix_or_authentication(self):
         with tempfile.TemporaryDirectory() as temporary:

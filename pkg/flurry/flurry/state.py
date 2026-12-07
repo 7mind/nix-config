@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from .clean import checkout_head, clean_checkout, config_values, pack, physical_file
-from .process import FlurryError, Runner
+from .clean import SymlinkedParents, checkout_head, clean_checkout, config_values, pack, physical_file
+from .process import FlurryError, Runner, error_context
+from .workspace import CONFIG_FILES
 
 
 STATE_DIRECTORY = ".flurry"
@@ -24,17 +25,18 @@ def private_directory(path: Path) -> None:
         raise FlurryError(f"Refusing symlink state directory: {path}")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.is_dir() or path.stat().st_uid != os.getuid():
-        raise FlurryError(f"State directory is not owned by the current user: {path}")
+        raise FlurryError(f"State directory is not a directory owned by the current user (uid {os.getuid()}): {path}")
     path.chmod(0o700)
 
 
 def ignore_state_directory(root: Path, runner: Runner) -> None:
-    result = runner.call(["git", "-C", os.fspath(root), "rev-parse", "--is-inside-work-tree"],
-                         None, None, {"LC_ALL": "C"}, False)
+    argv = ["git", "-C", os.fspath(root), "rev-parse", "--is-inside-work-tree"]
+    result = runner.call(argv, None, None, {"LC_ALL": "C"}, False)
     if result.returncode == 128 and result.stderr.startswith(b"fatal: not a git repository"):
         return
     if result.returncode or result.stdout not in (b"true\n", b"false\n"):
-        raise FlurryError(f"Cannot determine Git workspace for private state: {root}")
+        with error_context(f"Cannot determine whether the workspace {root} lies in a Git work tree, to keep private state out of it"):
+            raise runner.failure(argv, None, result)
     if result.stdout == b"false\n":
         return
     top = runner.git_path(root, "--show-toplevel")
@@ -42,16 +44,17 @@ def ignore_state_directory(root: Path, runner: Runner) -> None:
     if runner.git(root, "ls-files", "-z", "--", f":(top,literal){relative}"):
         raise FlurryError(f"Flurry state is already tracked; untrack it explicitly before continuing: {root / STATE_DIRECTORY}")
     if "\n" in relative or "\r" in relative:
-        raise FlurryError("Cannot encode a workspace with line breaks in Git exclude rules")
+        raise FlurryError(f"Cannot encode a workspace path with line breaks in Git exclude rules: {relative!r}")
     literal = "".join("\\" + character if character in "\\*?[]" else character for character in relative)
     rule = os.fsencode("/" + literal + "/")
     target = os.fspath(root / STATE_DIRECTORY) + "/"
 
     def ignored() -> bool:
-        check = runner.call(["git", "-C", os.fspath(root), "check-ignore", "--quiet", "--no-index", "--", target],
-                            None, None, {}, False)
+        argv = ["git", "-C", os.fspath(root), "check-ignore", "--quiet", "--no-index", "--", target]
+        check = runner.call(argv, None, None, {}, False)
         if check.returncode not in (0, 1):
-            raise FlurryError(f"Cannot inspect Git exclusion for private state: {target}")
+            with error_context(f"Cannot inspect Git exclusion for private state: {target}"):
+                raise runner.failure(argv, None, check)
         return check.returncode == 0
 
     if ignored():
@@ -86,7 +89,7 @@ def workspace_lock(root: Path, runner: Runner) -> Iterator[None]:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise FlurryError(f"Another flurry operation holds {directory / 'workspace.lock'}") from error
+            raise FlurryError(f"Another flurry operation holds {directory / 'workspace.lock'}; wait for it to finish (the lock is released when its process exits)") from error
         ignore_state_directory(root, runner)
         yield
     finally:
@@ -135,13 +138,17 @@ def full_checkpoint(repo: Path, runner: Runner) -> str:
               runner.git(repo, 'diff', '--binary', '--no-ext-diff', '--no-textconv'),
               runner.git(repo, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv'),
               runner.git(repo, '--no-optional-locks', 'diff-index', '--cached', '--ita-invisible-in-index', '--raw', '-z', 'HEAD')]
+    root = os.fspath(repo)
+    symlinked = SymlinkedParents(root)
+    symlinked_root = os.path.islink(root)
     for name in sorted(names):
-        path = Path(os.fsdecode(name))
-        mode, digest, _ = physical_file(repo / path) if not any((repo / parent).is_symlink() for parent in path.parents) else (b'obstructed', b'', None)
+        relative = os.fsdecode(name)
+        path = os.path.join(root, relative)
+        mode, digest, _ = (b'obstructed', b'', None) if symlinked_root or symlinked.above(relative) else physical_file(path)
         if name in untracked:
             if mode in (b'missing', b'obstructed'):
-                raise FlurryError(f'Unsupported untracked file: {repo / path}')
-            values.append(str((repo / path).lstat().st_mode & 0o111).encode())
+                raise FlurryError(f'Unsupported untracked file: {path}')
+            values.append(str(os.lstat(path).st_mode & 0o111).encode())
         values.extend((name, mode, digest))
     return 'full-v1:' + pack(values).hex()
 
@@ -157,7 +164,7 @@ def matches_checkpoint(repo: Path, runner: Runner, expected: str) -> bool:
 
 def config_digest(root: Path) -> str:
     digest = hashlib.sha256()
-    for name in ("flurry.toml", "flurry.local.toml"):
+    for name in CONFIG_FILES:
         path = root / name
         digest.update(name.encode())
         digest.update(path.read_bytes() if path.exists() else b"<absent>")
@@ -212,10 +219,10 @@ class Journal:
     def repository(self, name: str, fields: dict[str, object], *, action: str | None = None) -> None:
         repositories = self.document["repositories"]
         if not isinstance(repositories, dict):
-            raise FlurryError("Invalid in-memory run journal")
+            raise FlurryError(f"Invalid in-memory run journal {self.path}: 'repositories' is {type(repositories).__name__}")
         previous = repositories.get(name, {})
         if not isinstance(previous, dict):
-            raise FlurryError("Invalid in-memory repository journal")
+            raise FlurryError(f"Invalid in-memory run journal {self.path}: the entry of {name} is {type(previous).__name__}")
         repositories[name] = previous | fields
         if action is not None:
             self.document["action"] = action
@@ -228,15 +235,20 @@ class Journal:
 
 
 def load_journal(root: Path, run_id: str) -> dict[str, object]:
+    runs = root / STATE_DIRECTORY / "runs"
     if not run_id or any(character not in "0123456789abcdef" for character in run_id):
-        raise FlurryError("Invalid run ID")
-    path = root / STATE_DIRECTORY / "runs" / run_id / "run.json"
+        raise FlurryError(f"Invalid run ID {run_id!r}: expected the hexadecimal name of a directory in {runs}")
+    path = runs / run_id / "run.json"
     if path.is_symlink() or path.parent.is_symlink():
-        raise FlurryError("Refusing symlink run journal")
+        raise FlurryError(f"Refusing symlink run journal: {path}")
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as error:
-        raise FlurryError(f"Cannot read run {run_id}: {error}") from error
-    if not isinstance(data, dict) or data.get("version") != JOURNAL_VERSION or data.get("root") != os.fspath(root):
-        raise FlurryError("Run journal version/workspace mismatch")
+        raise FlurryError(f"Cannot read the journal of run {run_id} ({path}): {error}") from error
+    if not isinstance(data, dict):
+        raise FlurryError(f"Run journal {path} is not a JSON object")
+    if data.get("version") != JOURNAL_VERSION:
+        raise FlurryError(f"Run journal {path} has version {data.get('version')!r}; this Flurry reads version {JOURNAL_VERSION}")
+    if data.get("root") != os.fspath(root):
+        raise FlurryError(f"Run journal {path} belongs to workspace {data.get('root')!r}, not to {root}")
     return data

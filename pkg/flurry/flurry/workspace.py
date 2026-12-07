@@ -10,8 +10,10 @@ from pathlib import Path, PurePosixPath
 
 from .clean import REFS, CheckoutRefs, Context
 from .nix import Input, Nix
-from .process import FlurryError, Runner
+from .process import FlurryError, Runner, error_context
 from .source import Source, parse_source
+
+CONFIG_FILES = ("flurry.toml", "flurry.local.toml")
 
 
 @dataclass(frozen=True)
@@ -61,14 +63,14 @@ class WorkspaceGraph:
 
 def _value(value: object, label: str) -> str:
     if not isinstance(value, str) or not value or value.startswith("-") or any(ord(c) < 32 or ord(c) == 127 for c in value):
-        raise FlurryError(f"Invalid {label}")
+        raise FlurryError(f"Invalid {label} {value!r}: expected a non-empty string without control characters or a leading '-'")
     return value
 
 
 def _exclude(value: object) -> str:
     pattern = _value(value, "exclusion pattern")
     if PurePosixPath(pattern).is_absolute() or any(part in ("", ".", "..") for part in pattern.split("/")) or "\\" in pattern:
-        raise FlurryError("Exclusion patterns must be normalized workspace-relative paths")
+        raise FlurryError(f"Exclusion pattern {pattern!r} must be a normalized workspace-relative path (no leading '/', '.', '..' or backslash)")
     return pattern
 
 
@@ -84,23 +86,27 @@ def _table(path: Path) -> dict[str, object]:
     if set(data) - allowed:
         raise FlurryError(f"Unknown configuration keys in {path}: {', '.join(sorted(set(data) - allowed))}")
     if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
-        raise FlurryError(f"Unsupported configuration version in {path}")
+        raise FlurryError(f"Unsupported configuration version {data['version']!r} in {path}; this Flurry reads version 1")
     for key in ("exclude", "gitlab_hosts"):
         if key in data and (not isinstance(data[key], list) or not all(isinstance(item, str) for item in data[key])):
             raise FlurryError(f"{key} must be an array of strings in {path}")
     repositories = data.get("repositories", {})
     if not isinstance(repositories, dict):
         raise FlurryError(f"repositories must be a table in {path}")
+    known = {"path", "rebase_onto", "push_remote", "push_ref", "source"}
     for name, settings in repositories.items():
-        _value(name, "repository name")
-        if not isinstance(settings, dict) or set(settings) - {"path", "rebase_onto", "push_remote", "push_ref", "source"}:
-            raise FlurryError(f"Unknown or malformed repository settings: {name}")
-        for key, value in settings.items():
-            if key == "source":
-                if not isinstance(value, (dict, str)):
-                    raise FlurryError(f"Invalid configured source: {name}")
-            else:
-                _value(value, f"{name}.{key}")
+        with error_context(f"{path}: repositories.{name}"):
+            _value(name, "repository name")
+            if not isinstance(settings, dict):
+                raise FlurryError(f"expected a table of settings, got {settings!r}")
+            if set(settings) - known:
+                raise FlurryError(f"unknown settings {', '.join(sorted(set(settings) - known))}; known: {', '.join(sorted(known))}")
+            for key, value in settings.items():
+                if key == "source":
+                    if not isinstance(value, (dict, str)):
+                        raise FlurryError(f"source must be a flake reference or an attribute set, got {value!r}")
+                else:
+                    _value(value, key)
     return data
 
 
@@ -138,8 +144,7 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
     root = root.resolve()
     if not root.is_dir():
         raise FlurryError(f"Workspace root is not a directory: {root}")
-    base = _table(root / "flurry.toml")
-    local = _table(root / "flurry.local.toml")
+    base, local = (_table(root / name) for name in CONFIG_FILES)
     excludes = tuple(dict.fromkeys(_exclude(value) for value in (*base.get("exclude", []), *local.get("exclude", []), *extra_excludes)))
     repositories: dict[str, dict[str, object]] = {}
     for table in (base, local):
@@ -148,24 +153,27 @@ def load_config(root: Path, extra_excludes: tuple[str, ...]) -> Config:
     configured: list[RepoSettings] = []
     paths: dict[Path, str] = {}
     for name, settings in sorted(repositories.items()):
-        path = (root / settings.get("path", name)).resolve()
-        if not path.is_relative_to(root) or path == root:
-            raise FlurryError(f"Configured repository path escapes workspace children: {name}")
-        if path in paths:
-            raise FlurryError(f"Configured repository aliases collide: {paths[path]}, {name}")
-        paths[path] = name
-        source = parse_source(settings["source"], root) if "source" in settings else None
-        if "source" in settings and source is None:
-            raise FlurryError(f"Configured repository source is not supported Git: {name}")
-        configured.append(RepoSettings(name, path, settings.get("rebase_onto"), settings.get("push_remote"), settings.get("push_ref"), source))
+        with error_context(f"configuration of {root}: repositories.{name}"):
+            path = (root / settings.get("path", name)).resolve()
+            if not path.is_relative_to(root) or path == root:
+                raise FlurryError(f"path {settings.get('path', name)!r} escapes workspace children: it resolves to {path}")
+            if path in paths:
+                raise FlurryError(f"path {path} is already configured as repositories.{paths[path]}")
+            paths[path] = name
+            source = parse_source(settings["source"], root) if "source" in settings else None
+            if "source" in settings and source is None:
+                raise FlurryError(f"source {settings['source']!r} is not a Git source")
+            configured.append(RepoSettings(name, path, settings.get("rebase_onto"), settings.get("push_remote"), settings.get("push_ref"), source))
     hosts: list[str] = []
     for value in local.get("gitlab_hosts", base.get("gitlab_hosts", [])):
-        source = parse_source({"type": "gitlab", "owner": "validation", "repo": "validation", "host": value}, root)
+        with error_context(f"configuration of {root}: gitlab_hosts entry {value!r}"):
+            source = parse_source({"type": "gitlab", "owner": "validation", "repo": "validation", "host": value}, root)
         hosts.append(source.host)
     return Config(root, excludes, tuple(configured), tuple(dict.fromkeys(hosts)))
 
 
 def _optional(runner: Runner, path: Path, *arguments: str) -> str | None:
+    """Output of a Git query that may have no answer (no upstream, no origin, detached HEAD)."""
     result = runner.call(["git", "-C", str(path), "-c", "submodule.recurse=false", *arguments], None, None, {}, False)
     if result.returncode:
         return None
@@ -196,11 +204,11 @@ def _repository(config: Config, path: Path, settings: RepoSettings, runner: Runn
         head = runner.git_text(path, "rev-parse", "--verify", "HEAD")
         upstream = _optional(runner, path, "rev-parse", "--symbolic-full-name", "@{upstream}")
     if top != path:
-        raise FlurryError(f"Repository path is not a checkout root: {path}")
+        raise FlurryError(f"{settings.name}: {path} is not a checkout root; Git places it inside {top}")
     origin = _optional(runner, path, "remote", "get-url", "origin")
     if context is not None and contexts is not None:
         if not context.config_matches(runner):
-            raise FlurryError(f"{path.name}: Git configuration changed during repository discovery")
+            raise FlurryError(f"{settings.name}: Git configuration of {path} changed during repository discovery")
         if checkout_refs is not None:
             contexts[path] = context
     return Repository(settings.name, path, common_dir, branch, head, origin, upstream, excluded, settings, checkout_refs)
@@ -216,7 +224,7 @@ def discover(config: Config, runner: Runner, *, verified: dict[Path, Repository]
         if child.is_dir() and (child / ".git").exists():
             path = child.resolve()
             if not path.is_relative_to(config.root) or path == config.root:
-                raise FlurryError(f"Repository alias escapes workspace: {child}")
+                raise FlurryError(f"Repository alias escapes workspace: {child} resolves to {path}, outside {config.root}")
             if path not in candidates:
                 candidates[path] = RepoSettings(path.relative_to(config.root).as_posix(), path)
     examined: set[Path] = set()
@@ -227,24 +235,27 @@ def discover(config: Config, runner: Runner, *, verified: dict[Path, Repository]
             continue
         examined.add(path)
         if not (path / ".git").exists():
-            raise FlurryError(f"Configured path is not an initialized Git checkout: {path}")
-        if not (path / ".gitmodules").is_file():
+            raise FlurryError(f"Configured path is not an initialized Git checkout (no .git): {path}")
+        modules = path / ".gitmodules"
+        if not modules.is_file():
             continue
-        result = runner.call(["git", "config", "--null", "--file", str(path / ".gitmodules"), "--get-regexp", r"^submodule\..*\.path$"], None, None, {}, False)
+        argv = ["git", "config", "--null", "--file", str(modules), "--get-regexp", r"^submodule\..*\.path$"]
+        result = runner.call(argv, None, None, {}, False)
         if result.returncode not in (0, 1):
-            raise FlurryError(f"Cannot inspect submodules: {path}")
+            with error_context(f"Cannot inspect submodules of {path}"):
+                raise runner.failure(argv, None, result)
         for record in result.stdout.decode(errors="surrogateescape").split("\0"):
             if not record:
                 continue
-            _, separator, value = record.partition("\n")
+            key, separator, value = record.partition("\n")
             if not separator or not value:
-                raise FlurryError(f"Malformed submodule path in {path}")
+                raise FlurryError(f"Malformed submodule path for {key} in {modules}")
             relative = PurePosixPath(value)
             if relative.is_absolute() or ".." in relative.parts:
-                raise FlurryError(f"Submodule path escapes repository: {value}")
+                raise FlurryError(f"Submodule path {value!r} ({key} in {modules}) escapes its repository")
             child = (path / value).resolve()
             if not child.is_relative_to(path):
-                raise FlurryError(f"Submodule alias escapes repository: {value}")
+                raise FlurryError(f"Submodule path {value!r} ({key} in {modules}) resolves to {child}, outside its repository")
             if (child / ".git").exists() and child not in candidates:
                 try:
                     name = child.relative_to(config.root).as_posix()
@@ -286,7 +297,8 @@ def provider_identities(repository: Repository) -> frozenset[str]:
     if repository.settings.source is not None:
         identities.add(repository.settings.source.repository_id)
     if repository.origin is not None:
-        origin = parse_source(repository.origin, repository.settings.path)
+        with error_context(f"{repository.name}: origin"):
+            origin = parse_source(repository.origin, repository.settings.path)
         if origin is not None:
             identities.add(origin.repository_id)
     return frozenset(identities)
@@ -321,12 +333,15 @@ def build_graph(repositories: tuple[Repository, ...], nix: Nix, *, declarations:
             if len(included) == 1:
                 choices = included
             if len(choices) != 1:
-                raise FlurryError(f"Ambiguous providers for {consumer.name}/{item.name}: " + ", ".join(provider.name for provider in choices))
+                raise FlurryError(f"Ambiguous providers for {consumer.name}/{item.name} ({item.source.repository_id}): "
+                                  + ", ".join(f"{provider.name} on {provider.branch or 'a detached HEAD'}" for provider in choices)
+                                  + "; exclude all but one checkout or give the input a ref that names one branch")
             provider = choices[0]
             if item.source.directory:
-                raise FlurryError(f"Unsupported subflake dependency {consumer.name}/{item.name}: dir={item.source.directory}")
+                raise FlurryError(f"Unsupported subflake dependency {consumer.name}/{item.name}: dir={item.source.directory} of {provider.name}")
             if provider.common_dir == consumer.common_dir:
-                raise FlurryError(f"Unsupported same-repository input: {consumer.name}/{item.name}")
+                raise FlurryError(f"Unsupported same-repository input: {consumer.name}/{item.name} is supplied by {provider.name}, "
+                                  f"which shares the Git storage {consumer.common_dir}")
             edges.append(Edge(consumer, provider, item))
     selected = tuple(repository for repository in repositories if not repository.excluded)
     dependencies = {repository: [] for repository in selected}
@@ -344,7 +359,8 @@ def build_graph(repositories: tuple[Repository, ...], nix: Nix, *, declarations:
         if repository in visiting:
             start = visiting.index(repository)
             cycle = trail[start:]
-            raise FlurryError("Mutable publication cycle: " + " -> ".join(f"{edge.consumer.name}/{edge.input.name} => {edge.provider.name}" for edge in cycle))
+            raise FlurryError("Mutable publication cycle: " + " -> ".join(f"{edge.consumer.name}/{edge.input.name} => {edge.provider.name}" for edge in cycle)
+                              + "; pin one of these inputs to a revision or exclude a checkout")
         visiting.append(repository)
         for edge in sorted(dependencies[repository], key=lambda edge: (edge.provider.name, edge.input.name)):
             trail.append(edge)

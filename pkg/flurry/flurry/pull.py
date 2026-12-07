@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
 from .permissions import Permission, PermissionState, Permissions
-from .process import FlurryError, Runner
+from .process import FlurryError, Runner, error_context, redact
 from .source import Source, parse_source
 
 if TYPE_CHECKING:
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
 
 MAX_LOCK_NODES = 4096
 MAX_LOCK_BYTES = 8 * 1024 * 1024
+# Lock node types that hold no repository to clone; "hg" is the name Nix gives Mercurial inputs.
+UNCLONABLE_TYPES = frozenset({"path", "tarball", "file", "hg", "mercurial"})
 
 
 @dataclass(frozen=True)
@@ -106,7 +108,7 @@ def _publish(source: Path, destination: Path) -> None:
         code = ctypes.get_errno()
         if code == errno.EEXIST:
             raise FlurryError(f"Clone destination appeared during preparation; not overwritten: {destination}")
-        raise FlurryError(f"Cannot publish clone without replacement: {os.strerror(code)}")
+        raise FlurryError(f"Cannot publish clone {source} as {destination} without replacement: {os.strerror(code)}")
 
 
 class Pull:
@@ -121,26 +123,27 @@ class Pull:
                 "--option", "allow-import-from-derivation", "false"]
         if require_lock:
             args.append("--no-update-lock-file")
-        raw = self.runner.run([*args, reference], None)
+        with error_context(redact(f"cannot read the flake metadata of {reference}")):
+            raw = self.runner.run([*args, reference], None)
         if len(raw) > MAX_LOCK_BYTES:
-            raise FlurryError("Flake metadata exceeds discovery byte limit; closure is incomplete")
+            raise FlurryError(redact(f"Flake metadata of {reference} is {len(raw)} bytes, above the discovery limit of {MAX_LOCK_BYTES}; closure is incomplete"))
         try:
             value = json.loads(raw)
         except (ValueError, UnicodeError) as error:
-            raise FlurryError("Nix metadata is not valid JSON") from error
+            raise FlurryError(redact(f"Nix metadata of {reference} is not valid JSON: {error}")) from error
         if not isinstance(value, dict):
-            raise FlurryError("Nix metadata is not an object")
+            raise FlurryError(redact(f"Nix metadata of {reference} is not a JSON object"))
         return value
 
     def _closure(self, lock: object, base: Path) -> tuple[list[Source], list[str], list[str]]:
         if not isinstance(lock, dict) or not isinstance(lock.get("nodes"), dict):
-            raise FlurryError("Missing or invalid lock graph; closure is incomplete")
+            raise FlurryError("Missing or invalid lock graph in the flake metadata (no 'locks.nodes'); closure is incomplete")
         nodes = lock["nodes"]
         if len(nodes) > MAX_LOCK_NODES:
-            raise FlurryError(f"Lock graph exceeds {MAX_LOCK_NODES} nodes; closure is incomplete")
+            raise FlurryError(f"Lock graph has {len(nodes)} nodes, above the discovery limit of {MAX_LOCK_NODES}; closure is incomplete")
         root = lock.get("root")
         if not isinstance(root, str) or root not in nodes:
-            raise FlurryError("Lock graph has no valid root")
+            raise FlurryError(f"Lock graph has no valid root (root is {root!r})")
         sources: list[Source] = []
         issues: list[str] = []
         skipped: list[str] = []
@@ -153,7 +156,7 @@ class Pull:
                     raise FlurryError(f"Unresolved lock node {edge!r}")
                 return edge
             if not isinstance(edge, list) or not all(isinstance(part, str) for part in edge):
-                raise FlurryError("Invalid lock follows path")
+                raise FlurryError(f"Invalid lock follows path {edge!r}")
             key = tuple(edge)
             if key in active_aliases:
                 raise FlurryError(f"Cyclic lock follows path: {'/'.join(key)}")
@@ -182,15 +185,16 @@ class Pull:
             if node_id != root:
                 locked = node.get("locked")
                 original = node.get("original")
-                source = parse_source(locked, base) if isinstance(locked, dict) else None
-                declared = parse_source(original, base) if isinstance(original, dict) else None
+                with error_context(f"lock node {node_id}"):
+                    source = parse_source(locked, base) if isinstance(locked, dict) else None
+                    declared = parse_source(original, base) if isinstance(original, dict) else None
                 if source is None or source.clone_url is None:
-                    if isinstance(locked, dict) and locked.get("type") in {"path", "tarball", "file", "mercurial"}:
+                    if isinstance(locked, dict) and locked.get("type") in UNCLONABLE_TYPES:
                         skipped.append(f"Non-Git source skipped at lock node {node_id} ({locked['type']}); its metadata edges were traversed")
                     else:
-                        issues.append(f"Unsupported or unresolved source at lock node {node_id}")
+                        issues.append(f"Unsupported or unresolved source at lock node {node_id}: {'no locked source' if not isinstance(locked, dict) else locked.get('type')!r}")
                 elif declared is not None and declared.repository_id != source.repository_id:
-                    issues.append(f"Declared and locked repository identities differ at lock node {node_id}")
+                    issues.append(f"Declared and locked repository identities differ at lock node {node_id}: declared {declared.repository_id}, locked {source.repository_id}")
                 else:
                     source = replace(source, ref=declared.ref if declared is not None else None,
                                      flake=node.get("flake") is not False)
@@ -213,9 +217,10 @@ class Pull:
         if Path(actual).resolve() != path.resolve():
             raise FlurryError(f"Destination is not a checkout root: {path}")
         remote = self.runner.git_text(path, "remote", "get-url", "origin")
-        source = parse_source(remote, path)
+        with error_context(f"origin of {path}"):
+            source = parse_source(remote, path)
         if source is None:
-            raise FlurryError(f"Destination origin has unsupported identity: {path}")
+            raise FlurryError(redact(f"Destination origin {remote!r} is not a Git source Flurry can identify: {path}"))
         return source.repository_id
 
     def _branch(self, source: Source) -> str:
@@ -239,10 +244,11 @@ class Pull:
             head = f"refs/heads/{requested}" in refs
             tag = f"refs/tags/{requested}" in refs
             if head and tag:
-                raise FlurryError(f"Ambiguous branch/tag ref {requested!r}; specify refs/heads/ or refs/tags/")
+                raise FlurryError(f"Ambiguous branch/tag ref {requested!r} at {source.clone_url}; specify refs/heads/ or refs/tags/")
             selected = requested if head else default if tag else None
         if not selected:
-            raise FlurryError("Cannot resolve requested ref or remote default branch for editable tip checkout")
+            wanted = "its default branch" if requested is None else f"ref {requested!r} or its default branch"
+            raise FlurryError(f"Cannot resolve {wanted} at {source.clone_url} for an editable tip checkout")
         return selected
 
     def plan(self, root_ref: str, root: Path, excludes: tuple[str, ...],
@@ -263,7 +269,8 @@ class Pull:
                     if (candidate / name).is_symlink():
                         raise FlurryError(f"Refusing symlink flake metadata: {candidate / name}")
             if not local and parse_source(root_ref, root) is None and ":" not in root_ref:
-                raise FlurryError("Unknown root name; use an existing local flake or an explicit source reference")
+                raise FlurryError(f"Unknown root name {root_ref!r}: neither a flake directory in {root} nor a configured repository; "
+                                  "use an existing local flake or an explicit source reference")
             metadata = self._metadata(reference, local and (candidate / "flake.lock").is_file())
             sources, closure_issues, skipped = self._closure(metadata.get("locks"), candidate if local else root)
             issues.extend(closure_issues)
@@ -272,7 +279,7 @@ class Pull:
                 original = metadata.get("original")
                 source = parse_source(original if isinstance(original, dict) else root_ref, root)
                 if source is None or source.clone_url is None:
-                    if isinstance(original, dict) and original.get("type") in {"path", "tarball", "file", "mercurial"}:
+                    if isinstance(original, dict) and original.get("type") in UNCLONABLE_TYPES:
                         warnings.append("Non-Git root not materialized; its metadata edges were traversed")
                     else:
                         issues.append("Root reference has no supported Git repository identity")
@@ -318,15 +325,16 @@ class Pull:
                     entries.append(replace(entry, action="excluded", reason="Destination excluded; metadata traversal was retained"))
                     continue
                 if str(destination) in destinations and destinations[str(destination)] != identity:
-                    raise FlurryError("Multiple repository identities map to one destination; configure distinct paths")
+                    raise FlurryError(f"{identity} and {destinations[str(destination)]} both map to {destination}; configure distinct paths")
                 destinations[str(destination)] = identity
                 permission = self.permissions.check(source)
                 entry = replace(entry, permission=permission)
                 if permission.state is PermissionState.UNKNOWN:
                     raise FlurryError(permission.reason)
                 if destination.exists():
-                    if self._identity(destination) != identity:
-                        raise FlurryError("Destination repository identity differs; configure an explicit path mapping")
+                    found = self._identity(destination)
+                    if found != identity:
+                        raise FlurryError(f"{destination} is a checkout of {found}, not of {identity}; configure an explicit path mapping")
                     entries.append(replace(entry, action="reuse", reason="Matching checkout retained without fetching or branch changes"))
                 elif permission.state is PermissionState.READ_ONLY:
                     entries.append(replace(entry, action="read-only", reason=permission.reason))
@@ -335,7 +343,7 @@ class Pull:
                         raise FlurryError(f"Destination parent must already exist: {destination.parent}")
                     branches = {self._branch(item) for item in group}
                     if len(branches) != 1:
-                        raise FlurryError("Conflicting branch demands for the same repository; an explicit ref selection is required")
+                        raise FlurryError(f"Conflicting branch demands for {identity}: {', '.join(sorted(branches))}; an explicit ref selection is required")
                     entries.append(replace(entry, action="clone", branch=branches.pop(),
                                            reason="Clone editable branch tip; locked revisions may differ"))
             except (FlurryError, OSError, ValueError) as error:
@@ -347,20 +355,21 @@ class Pull:
                 first, second = Path(entry.destination), Path(other.destination)
                 if first == second or first in second.parents or second in first.parents:
                     collisions.update((entry.destination, other.destination))
-        entries = [replace(entry, action="blocked", reason="Repository destinations overlap; configure distinct paths")
+        entries = [replace(entry, action="blocked", reason="Repository destinations overlap (" + ", ".join(sorted(collisions)) + "); configure distinct paths")
                    if entry.destination in collisions and entry.action != "excluded" else entry for entry in entries]
         warnings.extend(f"Exclusion matched no destination: {pattern}" for pattern in excludes if pattern not in matched_excludes)
         return PullPlan(root_ref, str(root), provenance, tuple(entries), tuple(issues), tuple(warnings))
 
     def apply(self, plan: PullPlan) -> tuple[PullResult, ...]:
         if not plan.complete:
-            raise FlurryError("Pull plan is incomplete or blocked; no clones were started")
+            blockers = [*plan.issues, *(f"{entry.repository_id}: {entry.reason}" for entry in plan.entries if entry.action == "blocked")]
+            raise FlurryError("Pull plan is incomplete or blocked; no clones were started: " + "; ".join(blockers))
         root = Path(plan.root)
         for entry in plan.entries:
             destination = _destination(root, os.fspath(Path(entry.destination).relative_to(root)))
             if entry.action == "clone":
                 if entry.branch is None:
-                    raise FlurryError("Clone plan has no selected branch")
+                    raise FlurryError(f"Clone plan for {entry.repository_id} has no selected branch")
                 if destination.exists():
                     raise FlurryError(f"Destination appeared since planning; replan without overwriting: {destination}")
                 if not destination.parent.is_dir():
@@ -379,7 +388,7 @@ class Pull:
                 results.append(PullResult(entry.repository_id, str(destination), entry.action, None, entry.reason))
                 continue
             if entry.branch is None:
-                raise FlurryError("Clone plan has no selected branch")
+                raise FlurryError(f"Clone plan for {entry.repository_id} has no selected branch")
             if destination.exists():
                 raise FlurryError(f"Destination appeared since planning; replan without overwriting: {destination}")
             if not destination.parent.is_dir():
@@ -390,18 +399,19 @@ class Pull:
                 self.runner.run(["git", "-c", "submodule.recurse=false", "-c", "core.hooksPath=/dev/null",
                                  "clone", "--no-recurse-submodules", "--branch", entry.branch,
                                  "--", entry.clone_url, str(clone)], None)
-                if self._identity(clone) != entry.repository_id:
-                    raise FlurryError("Prepared clone identity does not match the plan")
+                cloned = self._identity(clone)
+                if cloned != entry.repository_id:
+                    raise FlurryError(f"Prepared clone is {cloned}, but the plan names {entry.repository_id}")
                 branch = self.runner.git_text(clone, "symbolic-ref", "HEAD")
                 if branch != f"refs/heads/{entry.branch}":
-                    raise FlurryError("Prepared clone is not on the planned editable branch")
+                    raise FlurryError(f"Prepared clone is on {branch}, not on the planned editable branch refs/heads/{entry.branch}")
                 revision = self.runner.git_text(clone, "rev-parse", "HEAD")
                 _destination(root, os.fspath(destination.relative_to(root)))
                 _publish(clone, destination)
                 results.append(PullResult(entry.repository_id, str(destination), "cloned", revision,
                                           "Editable tip cloned; locked closure does not imply branch-tip closure"))
             except (FlurryError, OSError) as error:
-                raise FlurryError(f"Pull stopped after {len(results)} completed entries; partial clone retained at {staging}: {error}") from error
+                raise FlurryError(f"Pull stopped at {entry.repository_id} after {len(results)} completed entries; partial clone retained at {staging}: {error}") from error
             else:
                 shutil.rmtree(staging)
         return tuple(results)

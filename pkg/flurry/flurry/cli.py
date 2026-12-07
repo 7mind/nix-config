@@ -3,21 +3,28 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Sequence
 
 from .git import Git
 from .nix import Nix
 from .output import ColourMode, Console, Tone
 from .permissions import Permissions
-from .process import FlurryError, Runner, redact
+from .process import FlurryError, Runner, command_line, redact
 from .pull import Pull
-from .state import workspace_lock
+from .state import Journal, workspace_lock
 from .sync import Sync, SyncOptions, plan_sync
-from .workspace import build_graph, discover, init_config, load_config
+from .workspace import Config, build_graph, discover, init_config, load_config
 
 
 COMMAND_TIMEOUT = 900.0
+STATUS = ("status", "--porcelain=v1", "--untracked-files=all")
+# A synchronization ends by naming the commands that took this long, at most this many.
+SLOW_COMMAND_SECONDS = 1.0
+SLOW_COMMANDS_LISTED = 5
 
 
 def _common(parser: argparse.ArgumentParser, suppress: bool) -> None:
@@ -68,6 +75,17 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+@dataclass(frozen=True)
+class Invocation:
+    """What every command that reads the workspace works with."""
+    args: argparse.Namespace
+    console: Console
+    config: Config
+    runner: Runner
+    nix: Nix
+    report: Callable[[str], None]
+
+
 def _options(args: argparse.Namespace, excludes: tuple[str, ...]) -> SyncOptions:
     mode = "commit" if args.commit is not None else "preserve" if args.preserve else "reject"
     if args.message is not None and args.commit is None:
@@ -75,9 +93,146 @@ def _options(args: argparse.Namespace, excludes: tuple[str, ...]) -> SyncOptions
     return SyncOptions(mode, args.commit, args.message, args.check, excludes, tuple(args.update_input))
 
 
+def _status(run: Invocation) -> int:
+    console = run.console
+    rows = [{
+        "name": repo.name, "path": str(repo.path), "branch": repo.branch,
+        "head": repo.head, "upstream": repo.upstream,
+        "origin": redact(repo.origin) if repo.origin is not None else None,
+        "excluded": repo.excluded,
+        "changes": run.runner.git_text(repo.path, *STATUS),
+        "common_dir": str(repo.common_dir),
+    } for repo in discover(run.config, run.runner)]
+    if run.args.json:
+        console.document({"repositories": rows, "remote_freshness": "not fetched"})
+        return 0
+    console.line("Local state only; remotes not fetched.", Tone.MUTED)
+    for row in rows:
+        state = "excluded" if row["excluded"] else "dirty" if row["changes"] else "clean"
+        tone = Tone.MUTED if row["excluded"] else Tone.WARNING if row["changes"] else Tone.SUCCESS
+        name = console.style(row['name'], Tone.NAME)
+        branch = console.style(row['branch'], Tone.PLAIN) if row['branch'] else console.style('DETACHED', Tone.ERROR)
+        console.line(f"{name}: {branch} [{console.style(state, tone)}]", Tone.PLAIN)
+        if row["changes"]:
+            console.line(row["changes"], Tone.WARNING)
+    return 0
+
+
+def _graph(run: Invocation) -> int:
+    console = run.console
+    graph = build_graph(discover(run.config, run.runner), run.nix)
+    rows = [{"provider": edge.provider.name, "consumer": edge.consumer.name,
+             "input": edge.input.name, "excluded": edge.provider.excluded,
+             "fixed": edge.input.fixed} for edge in graph.edges]
+    order = [repo.name for repo in graph.order]
+    if run.args.json:
+        console.document({"order": order, "edges": rows})
+        return 0
+    for row in rows:
+        boundary = " [excluded]" if row["excluded"] else " [fixed pin]" if row["fixed"] else ""
+        provider = console.style(row['provider'], Tone.NAME)
+        consumer = console.style(row['consumer'], Tone.NAME)
+        console.line(f"{provider} -> {consumer} ({row['input']}){console.style(boundary, Tone.WARNING)}", Tone.PLAIN)
+    console.line("Publication order: " + " -> ".join(console.style(name, Tone.NAME) for name in order), Tone.INFO)
+    return 0
+
+
+def _plan(run: Invocation) -> int:
+    console = run.console
+    options = _options(run.args, run.config.excludes)
+    plan = plan_sync(run.config, run.runner, run.nix, options)
+    if run.args.json:
+        console.document(plan.to_dict())
+        return 0
+    console.line(plan.to_dict()["notice"], Tone.WARNING)
+    for target in plan.targets:
+        name = console.style(target.repository.name, Tone.NAME)
+        baseline = console.style(f"{target.remote}/{target.baseline.removeprefix('refs/heads/')}", Tone.INFO)
+        destination = console.style(f"{target.push_remote}/{target.push_ref}", Tone.INFO)
+        console.line(f"{name}: rebase on {baseline}; push {destination}", Tone.PLAIN)
+        changes = run.runner.git_text(target.repository.path, *STATUS)
+        if changes:
+            console.line(changes, Tone.WARNING)
+    for update in plan.input_updates:
+        resolution = f"published {update.provider}" if update.provider is not None else f"resolve {update.source.url} once"
+        console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
+    console.line(f"Existing edits: {options.dirty_mode}; generated locks: commit and publish; checks: {options.check_mode}", Tone.INFO)
+    return 0
+
+
+def time_report(runner: Runner, seconds: float) -> str:
+    """Where a synchronization spent its time: Git includes the checkout's own push hooks, Nix its downloads."""
+    slowest = runner.slowest(SLOW_COMMANDS_LISTED, SLOW_COMMAND_SECONDS)
+    lines = [f"Time: {seconds:.1f} s." + (" Slowest commands:" if slowest else "")]
+    lines += [f"  {timing.seconds:6.1f} s  {command_line(timing.args, timing.cwd)}" for timing in slowest]
+    return "\n".join(lines)
+
+
+def _timed(run: Invocation, synchronize: Callable[[], Journal]) -> Journal:
+    started = monotonic()
+    try:
+        return synchronize()
+    finally:
+        run.console.diagnostic(time_report(run.runner, monotonic() - started), Tone.MUTED)
+
+
+def _sync(run: Invocation) -> int:
+    if run.args.dry_run:
+        return _plan(run)
+    options = _options(run.args, run.config.excludes)
+    if run.args.check == "none":
+        run.console.diagnostic("Validation disabled explicitly (--check none).", Tone.WARNING)
+    journal = _timed(run, lambda: Sync(run.runner, run.nix, Git(run.runner), run.report).run(run.config, options, None))
+    if run.args.json:
+        run.console.document(journal.document)
+    else:
+        run.console.line(f"Published selected flakes and lock updates. Run: {journal.path}", Tone.SUCCESS)
+    return 0
+
+
+def _resume(run: Invocation) -> int:
+    journal = _timed(run, lambda: Sync(run.runner, run.nix, Git(run.runner), run.report).resume(run.config, run.args.run_id))
+    if run.args.json:
+        run.console.document(journal.document)
+    else:
+        run.console.line(f"Completed. Run: {journal.path}", Tone.SUCCESS)
+    return 0
+
+
+def _pull(run: Invocation) -> int:
+    config = run.config
+    reference = run.args.flake
+    mappings: dict[str, str] = {}
+    for settings in config.repositories:
+        if settings.name == reference:
+            if settings.path.exists():
+                reference = str(settings.path)
+            elif settings.source is not None:
+                reference = settings.source.url
+            else:
+                raise FlurryError(f"{settings.name}: no checkout at {settings.path} and no source configured for it in flurry.toml")
+        if settings.source is not None:
+            mappings[settings.source.repository_id] = str(settings.path.relative_to(config.root))
+    service = Pull(run.runner, run.nix, Permissions(run.runner, config.gitlab_hosts))
+    if run.args.dry_run:
+        plan = service.plan(reference, config.root, config.excludes, mappings)
+        run.console.document(plan.to_dict())
+        return 0 if plan.complete else 1
+    with workspace_lock(config.root, run.runner):
+        plan = service.plan(reference, config.root, config.excludes, mappings)
+        results = service.apply(plan)
+    run.console.document({"plan": plan.to_dict(), "results": [item.to_dict() for item in results]})
+    return 0
+
+
+COMMANDS: dict[str, Callable[[Invocation], int]] = {
+    "status": _status, "graph": _graph, "plan": _plan, "sync": _sync, "resume": _resume, "pull": _pull,
+}
+
+
 def execute(args: argparse.Namespace, console: Console) -> int:
     if args.timeout <= 0:
-        raise FlurryError("--timeout must be positive")
+        raise FlurryError(f"--timeout must be positive, got {args.timeout:g}")
     excludes = tuple(args.global_excludes + args.exclude)
     if args.command == "init":
         path = init_config(args.root, excludes)
@@ -89,110 +244,7 @@ def execute(args: argparse.Namespace, console: Console) -> int:
     config = load_config(args.root, excludes)
     report = lambda message: console.diagnostic(message, Tone.INFO)
     runner = Runner(os.environ, args.timeout, trace=report if args.verbose else None)
-    nix = Nix(runner)
-    if args.command == "status":
-        repositories = discover(config, runner)
-        rows = [{
-            "name": repo.name, "path": str(repo.path), "branch": repo.branch,
-            "head": repo.head, "upstream": repo.upstream,
-            "origin": redact(repo.origin) if repo.origin is not None else None,
-            "excluded": repo.excluded,
-            "changes": runner.git_text(repo.path, "status", "--porcelain=v1", "--untracked-files=all"),
-            "common_dir": str(repo.common_dir),
-        } for repo in repositories]
-        if args.json:
-            console.document({"repositories": rows, "remote_freshness": "not fetched"})
-        else:
-            console.line("Local state only; remotes not fetched.", Tone.MUTED)
-            for row in rows:
-                state = "excluded" if row["excluded"] else "dirty" if row["changes"] else "clean"
-                tone = Tone.MUTED if row["excluded"] else Tone.WARNING if row["changes"] else Tone.SUCCESS
-                name = console.style(row['name'], Tone.NAME)
-                branch = console.style(row['branch'], Tone.PLAIN) if row['branch'] else console.style('DETACHED', Tone.ERROR)
-                console.line(f"{name}: {branch} [{console.style(state, tone)}]", Tone.PLAIN)
-                if row["changes"]:
-                    console.line(row["changes"], Tone.WARNING)
-        return 0
-    if args.command == "graph":
-        graph = build_graph(discover(config, runner), nix)
-        rows = [{"provider": edge.provider.name, "consumer": edge.consumer.name,
-                 "input": edge.input.name, "excluded": edge.provider.excluded,
-                 "fixed": edge.input.fixed} for edge in graph.edges]
-        order = [repo.name for repo in graph.order]
-        if args.json:
-            console.document({"order": order, "edges": rows})
-        else:
-            for row in rows:
-                boundary = " [excluded]" if row["excluded"] else " [fixed pin]" if row["fixed"] else ""
-                provider = console.style(row['provider'], Tone.NAME)
-                consumer = console.style(row['consumer'], Tone.NAME)
-                console.line(f"{provider} -> {consumer} ({row['input']}){console.style(boundary, Tone.WARNING)}", Tone.PLAIN)
-            console.line("Publication order: " + " -> ".join(console.style(name, Tone.NAME) for name in order), Tone.INFO)
-        return 0
-    if args.command in ("plan", "sync"):
-        options = _options(args, config.excludes)
-        if args.command == "plan" or args.dry_run:
-            plan = plan_sync(config, runner, nix, options)
-            if args.json:
-                console.document(plan.to_dict())
-            else:
-                console.line(plan.to_dict()["notice"], Tone.WARNING)
-                for target in plan.targets:
-                    name = console.style(target.repository.name, Tone.NAME)
-                    baseline = console.style(f"{target.remote}/{target.baseline.removeprefix('refs/heads/')}", Tone.INFO)
-                    destination = console.style(f"{target.push_remote}/{target.push_ref}", Tone.INFO)
-                    console.line(f"{name}: rebase on {baseline}; push {destination}", Tone.PLAIN)
-                    changes = runner.git_text(target.repository.path, "status", "--porcelain=v1", "--untracked-files=all")
-                    if changes:
-                        console.line(changes, Tone.WARNING)
-                for update in plan.input_updates:
-                    resolution = f"published {update.provider}" if update.provider is not None else f"resolve {update.source.url} once"
-                    console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
-                console.line(f"Existing edits: {options.dirty_mode}; generated locks: commit and publish; checks: {options.check_mode}", Tone.INFO)
-            return 0
-        if args.check == "none":
-            console.diagnostic("Validation disabled explicitly (--check none).", Tone.WARNING)
-        journal = Sync(runner, nix, Git(runner), report).run(config, options, None)
-        if args.json:
-            console.document(journal.document)
-        else:
-            console.line(f"Published selected flakes and lock updates. Run: {journal.path}", Tone.SUCCESS)
-        return 0
-    if args.command == "resume":
-        journal = Sync(runner, nix, Git(runner), report).resume(config, args.run_id)
-        if args.json:
-            console.document(journal.document)
-        else:
-            console.line(f"Completed. Run: {journal.path}", Tone.SUCCESS)
-        return 0
-    if args.command == "pull":
-        reference = args.flake
-        mappings: dict[str, str] = {}
-        for settings in config.repositories:
-            if settings.name == reference:
-                if settings.path.exists():
-                    reference = str(settings.path)
-                elif settings.source is not None:
-                    reference = settings.source.url
-                else:
-                    raise FlurryError(f"{settings.name}: missing checkout and no configured source")
-            if settings.source is not None:
-                mappings[settings.source.repository_id] = str(settings.path.relative_to(config.root))
-        service = Pull(runner, nix, Permissions(runner, config.gitlab_hosts))
-        if args.dry_run:
-            plan = service.plan(reference, config.root, config.excludes, mappings)
-            data = plan.to_dict()
-            if not plan.complete:
-                console.document(data)
-                return 1
-        else:
-            with workspace_lock(config.root, runner):
-                plan = service.plan(reference, config.root, config.excludes, mappings)
-                results = service.apply(plan)
-                data = {"plan": plan.to_dict(), "results": [item.to_dict() for item in results]}
-        console.document(data)
-        return 0
-    raise FlurryError("Unknown command")
+    return COMMANDS[args.command](Invocation(args, console, config, runner, Nix(runner), report))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

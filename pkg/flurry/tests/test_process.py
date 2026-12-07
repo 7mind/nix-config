@@ -1,13 +1,15 @@
 import os
 import re
+import shlex
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
-from flurry.process import FlurryError, Runner, redact
+from flurry.process import FlurryError, Runner, error_context, redact
 
 
 class ProcessTests(unittest.TestCase):
@@ -26,6 +28,58 @@ class ProcessTests(unittest.TestCase):
             runner.run([sys.executable, "-c", "import sys;sys.stderr.write('https://token@forge.example/x');sys.exit(3)"], None)
         self.assertNotIn("token@", str(error.exception))
         self.assertIn("(3)", str(error.exception))
+
+    def test_failure_names_the_program_status_output_and_a_pasteable_command(self):
+        with tempfile.TemporaryDirectory(prefix="flurry process ") as temporary:
+            args = [sys.executable, "-c", "import sys;sys.stderr.write('refused\\n');sys.exit(4)",
+                    "an argument", "https://token@forge.example/x"]
+            with self.assertRaises(FlurryError) as raised:
+                Runner(os.environ, 10).call(args, Path(temporary), None, {}, True)
+            first, command = str(raised.exception).split("\n")
+            self.assertEqual(first, f"{sys.executable} failed (4): refused")
+            self.assertEqual(shlex.split(command.removeprefix("  command: ")),
+                             ["cd", temporary, "&&", *args[:-1], "https://[redacted]@forge.example/x"])
+
+    def test_silent_failure_and_launch_failure_still_name_the_command(self):
+        runner = Runner(os.environ, 10)
+        with self.assertRaisesRegex(FlurryError, r"failed \(2\): no output\n  command: .* -c 'import sys;sys\.exit\(2\)'$"):
+            runner.run([sys.executable, "-c", "import sys;sys.exit(2)"], None)
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = str(Path(temporary) / "missing-program")
+            with self.assertRaisesRegex(FlurryError, rf"^Cannot execute {re.escape(missing)}: .*\n  command: {re.escape(missing)} --flag$"):
+                runner.run([missing, "--flag"], None)
+
+    def test_git_status_answers_only_with_allowed_statuses(self):
+        runner = Runner(os.environ, 10)
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            runner.run(["git", "init", "-q", str(repo)], None)
+            self.assertEqual(runner.git_status(repo, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1)), 0)
+            self.assertEqual(runner.git_status(repo, "show-ref", "--verify", "--quiet", "refs/heads/absent", allowed=(0, 1)), 1)
+            with self.assertRaisesRegex(FlurryError, r"^git failed \(128\): .*\n  command: git -C \S+ .* merge-base --is-ancestor absent HEAD$"):
+                runner.git_status(repo, "merge-base", "--is-ancestor", "absent", "HEAD", allowed=(0, 1))
+
+    def test_error_context_names_each_subject_once_and_only_for_flurry_errors(self):
+        with self.assertRaises(FlurryError) as raised:
+            with error_context("paddock"), error_context("paddock"), error_context("updating flake.lock"):
+                raise FlurryError("nix failed (1): evaluation error")
+        self.assertEqual(str(raised.exception), "paddock: updating flake.lock: nix failed (1): evaluation error")
+        with self.assertRaises(KeyError) as other:
+            with error_context("paddock"):
+                raise KeyError("missing")
+        self.assertEqual(other.exception.args, ("missing",))
+
+    def test_slowest_commands_are_kept_longest_first_above_a_threshold(self):
+        runner = Runner(os.environ, 10)
+        clock = iter([0.0, 2.5, 10.0, 10.2, 20.0, 27.0])
+        with tempfile.TemporaryDirectory() as temporary, patch("flurry.process.monotonic", lambda: next(clock)):
+            runner.run([sys.executable, "-c", "pass", "first"], Path(temporary))
+            runner.run([sys.executable, "-c", "pass", "quick"], None)
+            with self.assertRaises(FlurryError):
+                runner.run([sys.executable, "-c", "import sys;sys.exit(1)", "failed"], None)
+            self.assertEqual([(timing.args[-1], timing.seconds, timing.cwd) for timing in runner.slowest(5, 1.0)],
+                             [("failed", 7.0, None), ("first", 2.5, Path(temporary))])
+            self.assertEqual([timing.args[-1] for timing in runner.slowest(1, 0.0)], ["failed"])
 
     def test_command_trace_preserves_results_and_redacts_credentials(self):
         lines = []
@@ -87,5 +141,5 @@ class ProcessTests(unittest.TestCase):
 
     def test_timeout_is_not_success(self):
         runner = Runner(os.environ, 0.01)
-        with self.assertRaisesRegex(FlurryError, "Cannot execute"):
+        with self.assertRaisesRegex(FlurryError, "timed out"):
             runner.run([sys.executable, "-c", "import time;time.sleep(5)"], None)

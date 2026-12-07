@@ -74,6 +74,33 @@ class SourceTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(parse_source(value, Path.cwd()))
 
+    def test_sources_nix_fetches_without_git_are_not_providers(self):
+        # Reproduced on 0.1.0: these URL forms failed discovery with "Unsupported source URL scheme".
+        for value in (
+            "file+https://example.com/data.json", "file+http://example.com/data.json", "file+file:///tmp/data.json",
+            "tarball+https://example.com/archive.tar.gz", "tarball+http://example.com/archive", "tarball+file:///tmp/archive.tar",
+            "hg+https://example.com/repository", "hg+ssh://example.com/repository", "hg+http://example.com/r", "hg+file:///tmp/r",
+            {"type": "file", "url": "https://example.com/data.json"}, {"type": "hg", "url": "https://example.com/repository"},
+            {"url": "file+https://example.com/data.json", "flake": False}, "sourcehut:~owner/repository",
+        ):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_source(value, Path.cwd()))
+
+    def test_refusals_name_the_source_and_the_offending_part_without_credentials(self):
+        for value, expected in (
+            ("ftp://example.com/repo", ("source ftp://example.com/repo: ", "scheme 'ftp'")),
+            ("github:owner/repo?ref=main&depth=1", ("source github:owner/repo?ref=main&depth=1: ", "parameter: depth")),
+            ("github:owner/repo?dir=../escape", ("source github:owner/repo?dir=../escape: ", "'../escape'")),
+            ({"type": "gitlab", "owner": "team", "repo": "tool", "ref": "bad ref"}, ("owner = 'team'", "Invalid source ref 'bad ref'")),
+            ("git+https://token@example.com/repo.git", ("source git+https://[redacted]@example.com/repo.git: ", "Credentials")),
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(FlurryError) as refusal:
+                    parse_source(value, Path.cwd())
+                for fragment in expected:
+                    self.assertIn(fragment, str(refusal.exception))
+                self.assertNotIn("token@", str(refusal.exception))
+
     def test_unsafe_and_malformed_sources_are_rejected(self):
         for value in (
             "nixpkgs", {"type": "indirect", "id": "nixpkgs"}, "indirect:nixpkgs",

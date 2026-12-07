@@ -509,6 +509,23 @@ class GitTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, 'rev-parse', 'HEAD'), original)
         self.assertEqual((self.repo / 'flake.lock').read_text(), 'base\n')
 
+    def test_clean_lock_commit_rechecks_attributes_before_capturing_source(self):
+        attributes = self.repo / '.gitattributes'
+        attributes.write_text('*.patch -whitespace\n')
+        self.git(self.repo, 'add', '.gitattributes')
+        self.git(self.repo, 'commit', '-m', 'local attributes')
+        marker = self.configure_filter('late')
+        witness = clean_checkout(self.repo, self.runner)
+        self.assertIsNotNone(witness)
+        item = self.adapter.prepare(self.repo, self.root / 'trial', 'main', 'reject', None, None, witness=witness)
+        (item.trial / 'flake.lock').write_text('validated new lock\n')
+        attributes.write_text('mixed filter=late\n')
+        with self.assertRaisesRegex(FlurryError, 'Source changed'):
+            self.adapter.commit_lock(item)
+        self.assertFalse(marker.exists())
+        self.assertEqual(attributes.read_text(), 'mixed filter=late\n')
+        self.assertEqual((self.repo / 'flake.lock').read_text(), 'base\n')
+
     def test_prepare_promote_preserves_split_untracked_stash_and_lock_commit(self):
         (self.repo / 'other').write_text('old stash\n')
         self.git(self.repo, 'stash', 'push', '-m', 'old')
