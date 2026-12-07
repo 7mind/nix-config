@@ -7,8 +7,9 @@
 # metadata, git rev-parse and the like) are not printed.
 #
 # default.nix packages this text: bash with errexit, nounset and pipefail, and
-# coreutils, grep, sed, git and resock on PATH ahead of the caller's. nix, ssh,
-# sudo and hostname are the caller's own.
+# coreutils, grep, sed, git and resock on PATH ahead of the caller's
+# (NIX_CONFIG_SETUP_TOOLS names that part). nix, ssh, sudo and hostname are the
+# caller's own.
 
 usage() {
     cat <<EOF
@@ -82,6 +83,9 @@ EOF
 THISHOST="$(hostname -s)"
 # The store path of the package this text runs from.
 SELF="$(dirname -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")")"
+# The PATH of whoever started setup, without the package's own programs: what
+# an activation, or another setup, is started with.
+CALLER_PATH="${PATH#"${NIX_CONFIG_SETUP_TOOLS:?set by the package}:"}"
 # The checkout of the configuration flake and the name it goes by in messages;
 # set by main.
 FLAKE_DIR="${NIX_CONFIG_FLAKE_DIR:-$PWD}"
@@ -619,7 +623,7 @@ restart_if_replaced() {
     export NIX_CONFIG_SETUP_RESTARTED=1
     # The directory last: an earlier, relative --flake-dir no longer resolves.
     show nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
-    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
+    PATH="$CALLER_PATH" exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
 }
 
 # The commit below takes everything in the working tree and the push
@@ -839,7 +843,7 @@ activate_profile() {
     if [[ ${#session[@]} -gt 0 ]]; then
         "${session[@]}" "$(quote "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure")"
     else
-        "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"
+        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"
     fi
 }
 

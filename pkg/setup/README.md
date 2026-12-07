@@ -96,7 +96,9 @@ ahead of the caller's `PATH`, so the tests exercise the same programs that a
 run uses. Four commands are the machine's own on purpose: `nix`, which has to
 suit the local daemon and store; `ssh`, which reads the caller's configuration
 and agent; `sudo`, which only works as the system's setuid binary; and
-`hostname`, the machine's answer about itself.
+`hostname`, the machine's answer about itself. An activation on the machine
+setup runs on is started with the `PATH` setup itself was started with, without
+the package's programs.
 
 Out-links of the builds are kept as GC roots under
 `${XDG_STATE_HOME:-~/.local/state}/nix-config/builds`.

@@ -55,6 +55,7 @@ case "$1" in
     cat >> "$closure/activate" <<'ACTIVATE'
 closure=$(basename "$(dirname "$0")")
 echo "activate $closure as=${STUB_SUDO_USER:-self} via=${STUB_REMOTE:-local} backup=${HOME_MANAGER_BACKUP_EXT:-unset} pwd=$PWD path=${PATH%%:*}" >> "$LOG"
+echo "activation-path $PATH" >> "$LOG"
 [[ ! -e "$FIXTURE/fail-activate" ]] || exit 17
 ACTIVATE
     cat >> "$closure/bin/system-installer" <<'INSTALLER'
@@ -212,6 +213,10 @@ class SetupCase(unittest.TestCase):
     def calls(self, prefix=""):
         return [line for line in self.log.read_text().splitlines() if line.startswith(prefix)]
 
+    def activation_path(self):
+        home = self.environment["HOME"]
+        return f"activation-path {home}/.nix-profile/bin:/nix/var/nix/profiles/default/bin:{self.environment['PATH']}"
+
     def closure(self, profile):
         return self.fixture / "store" / f"._homeConfigurations._{profile}_.activationPackage"
 
@@ -297,6 +302,9 @@ class LocalDeployment(SetupCase):
         self.assertTrue(sudo[0].startswith("sudo -H -u other sh -c "), sudo[0])
         self.assertIn(f'$ sudo -H -u other sh -c "$ACTIVATE" activate {self.closure("other@here-x86_64")}', output)
         self.assertIn("==> Done!", output)
+        # An activation gets the PATH setup was started with behind its account's
+        # profile, without the programs the package brings for itself.
+        self.assertEqual(self.calls("activation-path"), 2 * [self.activation_path()])
 
     def test_user_selects_one_account_and_an_unknown_one_stops_before_builds(self):
         self.setup("-n", "-s", "--user", "other")
@@ -566,9 +574,11 @@ class Restart(SetupCase):
     def test_the_restarted_tool_works_in_the_same_checkout_whatever_way_it_was_named(self):
         self.upstream_commit("tool-pin", str(self.another_tool()))
         (self.checkout / "new-host.nix").write_text("{ }\n")
-        output = self.setup("--flake-dir", "config", "-np", "-u", ME, directory=self.tmp)
+        output = self.setup("--flake-dir", "config", "-np", "-s", "-u", ME, directory=self.tmp)
         self.assertIn("this is the other setup", output)
         self.assertEqual(self.git(self.checkout, "show", "HEAD:new-host.nix"), "{ }")
+        # Nor does the first tool leave its own programs on the PATH of the second.
+        self.assertEqual(self.calls("activation-path"), [self.activation_path()])
 
     def test_a_restarted_tool_does_not_restart_again(self):
         self.upstream_commit("tool-pin", str(self.another_tool()))

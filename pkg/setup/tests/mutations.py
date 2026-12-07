@@ -36,7 +36,7 @@ MUTATIONS = {
     "-n still syncs": (
         """do_git_sync() {\n    if [[ "$DO_GIT" != "true" ]]; then\n        return 0\n    fi""", "do_git_sync() {"),
     "another pinned tool is not started": (
-        """    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", "    true\n"),
+        """    PATH="$CALLER_PATH" exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", "    true\n"),
     "the signing key is not compared with the declared public key": (
         """        [[ "$derived" == "$public" ]] || die""", """        [[ -n "$derived" ]] || die"""),
     "a key inside the checkout is accepted": (
@@ -78,8 +78,8 @@ MUTATIONS = {
     "a branch without upstream is pushed": (
         """    elif [[ -z "$upstream" ]]; then\n        echo "    ${LABEL}: no upstream configured for the current branch, skipping push"\n""", ""),
     "a failed activation is ignored": (
-        """        "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"\n    fi""",
-        """        "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure" || true\n    fi"""),
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure"\n    fi""",
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure" || true\n    fi"""),
     "closures are copied after the first activation": (
         """    for n in "${!SELECTED[@]}"; do\n        activate_profile "$n"\n    done""",
         """    for n in "${!SELECTED[@]}"; do\n        activate_profile "$n"\n        if t=$(target_index "${PROFILE_HOSTS[${SELECTED[$n]}]}"); then copy_closure "$n" "${TARGET_ADDRS[$t]}"; fi\n    done"""),
@@ -124,8 +124,8 @@ MUTATIONS = {
         """    echo "    Copying ${name} to ${addr}..."\n    run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"\n    if [[ -n "${SIGNING_KEYS[n]}" ]]; then run nix store sign --key-file "${SIGNING_KEYS[n]}" --recursive "$closure"; fi\n"""),
     "fine-grained GitHub tokens are not recognised": ("|github_pat_[A-Za-z0-9_]{82}", ""),
     "a restarted tool loses its arguments": (
-        """    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir""",
-        """    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- --flake-dir"""),
+        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir""",
+        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- --flake-dir"""),
     "a failed fetch is ignored": (
         """    run git -C "$repo" fetch "$remote" || {\n        echo "Error: failed to fetch ${label} from ${remote}" >&2\n        return 1""",
         """    run git -C "$repo" fetch "$remote" || {\n        echo "Error: failed to fetch ${label} from ${remote}" >&2\n        return 0"""),
@@ -170,8 +170,8 @@ MUTATIONS = {
         """    if [[ -n "${NIX_CONFIG_SETUP_RESTARTED:-}" ]]; then\n        return 0\n    fi\n""", ""),
     "a restarted tool is not told so": ("    export NIX_CONFIG_SETUP_RESTARTED=1\n", ""),
     "the restart forgets the checkout": (
-        """    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""",
-        """    exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}"\n"""),
+        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""",
+        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}"\n"""),
     "the restart is not printed": (
         """    show nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", ""),
     "the pinned tool is asked for after every sync": (
@@ -183,6 +183,11 @@ MUTATIONS = {
         """going on with the setup that is running"\n        return 0""", """going on with the setup that is running"\n        return 1"""),
     "the error of a flake without the tool is shown": (
         """"${NIX_ARGS[@]}" 2>/dev/null); then""", """"${NIX_ARGS[@]}"); then"""),
+    "an activation sees the programs of the package": (
+        """        PATH="$CALLER_PATH" "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure\"""",
+        """        "${as_owner[@]}" sh -c "$ACTIVATE" activate "$closure\""""),
+    "a restarted tool starts with the programs of the first": (
+        """    PATH="$CALLER_PATH" exec nix run""", """    exec nix run"""),
     "the agent socket is not probed inside tmux": (
         """    [[ -n "${SSH_CONNECTION:-}" || -n "${TMUX:-}" ]] || return 0""", """    [[ -n "${SSH_CONNECTION:-}" ]] || return 0"""),
     "the agent socket is not probed in an ssh session": (
