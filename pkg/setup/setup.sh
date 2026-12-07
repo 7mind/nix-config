@@ -7,9 +7,9 @@
 # metadata, git rev-parse and the like) are not printed.
 #
 # default.nix packages this text: bash with errexit, nounset and pipefail, and
-# coreutils, grep, sed, git and resock on PATH ahead of the caller's
-# (NIX_CONFIG_SETUP_TOOLS names that part). nix, ssh, sudo and hostname are the
-# caller's own.
+# coreutils, grep, sed, git and resock on PATH ahead of the caller's. nix, ssh,
+# sudo and hostname are the caller's own. Three names between @ signs are
+# replaced there, each by one shell word.
 
 usage() {
     cat <<EOF
@@ -83,9 +83,11 @@ EOF
 THISHOST="$(hostname -s)"
 # The store path of the package this text runs from.
 SELF="$(dirname -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")")"
-# The PATH of whoever started setup, without the package's own programs: what
-# an activation, or another setup, is started with.
-CALLER_PATH="${PATH#"${NIX_CONFIG_SETUP_TOOLS:?set by the package}:"}"
+# The PATH of whoever started setup, without the programs the package put
+# ahead of it: what an activation, or another setup, is started with, and where
+# the machine's own answers come from.
+TOOLS=@tools@
+CALLER_PATH="${PATH#"${TOOLS}:"}"
 # The checkout of the configuration flake and the name it goes by in messages;
 # set by main.
 FLAKE_DIR="${NIX_CONFIG_FLAKE_DIR:-$PWD}"
@@ -136,18 +138,13 @@ SIGNING_KEYS=()
 SYSTEM_PROFILE=""
 SYSTEM_INSTALLER=""
 
-# homeMeta as lines of PROFILE<TAB>USER<TAB>HOST<TAB>INSTALLER, the last empty
-# for a profile without a system profile.
+# The functions for nix eval --apply (meta-lines.nix, signing-key-line.nix):
+# homeMeta as lines of PROFILE<TAB>USER<TAB>HOST<TAB>INSTALLER, and the signing
+# key of one profile as SECRET_KEY_FILE<TAB>PUBLIC_KEY.
 # shellcheck disable=SC2016
-META_LINES='meta: builtins.concatStringsSep "" (map
-  (name: let profile = meta.${name}; in
-    "${name}\t${profile.username}\t${profile.hostname}\t${(profile.systemProfile or { installer = ""; }).installer}\n")
-  (builtins.attrNames meta))'
-
-# The signing key of one profile as SECRET_KEY_FILE<TAB>PUBLIC_KEY, or nothing.
+META_LINES=@metaLines@
 # shellcheck disable=SC2016
-SIGNING_KEY_LINE='profile: let key = profile.signingKey or null; in
-  if key == null then "" else "${key.secretKeyFile}\t${key.publicKey}"'
+SIGNING_KEY_LINE=@signingKeyLine@
 
 # Runs as the owner of a profile, on the host of the profile; $1 is the closure.
 # sudo gives the owner neither nix on PATH nor a login session. The activation
@@ -611,9 +608,10 @@ restart_if_replaced() {
     if [[ -n "${NIX_CONFIG_SETUP_RESTARTED:-}" ]]; then
         return 0
     fi
+    # ".": a path that held a # or a ? would not survive as a flake reference.
     local pinned
-    if ! pinned=$(nix eval --raw "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" 2>/dev/null); then
-        echo "    ${LABEL}: ${FLAKE_DIR}#setup does not evaluate; going on with the setup that is running"
+    if ! pinned=$(nix eval --raw ".#setup" "${NIX_ARGS[@]}" 2>/dev/null); then
+        echo "    ${LABEL}: this flake's setup package (nix eval .#setup) does not evaluate; going on with the setup that is running"
         return 0
     fi
     if [[ "$pinned" == "$SELF" ]]; then
@@ -622,8 +620,8 @@ restart_if_replaced() {
     phase "Upstream changed the setup tool, restarting it"
     export NIX_CONFIG_SETUP_RESTARTED=1
     # The directory last: an earlier, relative --flake-dir no longer resolves.
-    show nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
-    PATH="$CALLER_PATH" exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
+    show nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
+    PATH="$CALLER_PATH" exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"
 }
 
 # The commit below takes everything in the working tree and the push
@@ -798,8 +796,9 @@ copy_closure() {
     run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"
 }
 
-# The installer says whether its profile is in place: --check prints "ready",
-# or anything else when --apply has to run as root.
+# The installer says whether its profile is in place: --check exits 0 and
+# prints "ready", or anything else when --apply has to run as root. Another
+# exit status is a refusal, and stops the run here.
 apply_system_profile() {
     local state
     echo "    Checking the system profile of ${THISHOST}..."
@@ -829,7 +828,10 @@ activate_profile() {
             session=(ssh -T -n -o BatchMode=yes "${TARGET_ADDRS[$t]}")
         fi
     else
-        login="$(id -un)"
+        # The machine's own id: one from the store cannot ask the host's
+        # directory services for the name of an account that is not in
+        # /etc/passwd.
+        login="$(PATH="$CALLER_PATH" id -un)"
     fi
     if [[ "$owner" != "$login" ]]; then
         as_owner=(sudo -H -u "$owner")
@@ -875,7 +877,7 @@ main() {
 
     [[ "$(id -u)" != "0" ]] || die "run setup as the owner of the checkout, not as root; it calls sudo itself where needed"
     [[ -f "${FLAKE_DIR}/flake.nix" ]] || die "no flake.nix in ${FLAKE_DIR}; run setup in the checkout of the configuration flake or name it with --flake-dir"
-    FLAKE_DIR="$(cd -- "$FLAKE_DIR" && pwd -P)"
+    FLAKE_DIR="$(CDPATH='' cd -- "$FLAKE_DIR" && pwd -P)"
     LABEL="$(basename -- "$FLAKE_DIR")"
     cd -- "$FLAKE_DIR"
     check_no_conflicts

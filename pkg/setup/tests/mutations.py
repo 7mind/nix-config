@@ -3,7 +3,9 @@
     SETUP=$(nix build .#setup --no-link --print-out-paths)/bin/setup python3 pkg/setup/tests/mutations.py
 
 Each change is made to a copy of the program SETUP names, which holds the text
-of setup.sh as it stands. The flake check does not run this: it takes minutes.
+of setup.sh and of the two functions for nix eval as they stand. The flake
+check does not run this: it takes a minute or two. One control needs ssh-agent
+on PATH (its test is skipped without it, and the control then survives).
 
 Not listed, because nothing observable changes:
 - signing under -ncs: with -ncs no key is ever loaded, so making copy_closure
@@ -36,7 +38,7 @@ MUTATIONS = {
     "-n still syncs": (
         """do_git_sync() {\n    if [[ "$DO_GIT" != "true" ]]; then\n        return 0\n    fi""", "do_git_sync() {"),
     "another pinned tool is not started": (
-        """    PATH="$CALLER_PATH" exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", "    true\n"),
+        """    PATH="$CALLER_PATH" exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", "    true\n"),
     "the signing key is not compared with the declared public key": (
         """        [[ "$derived" == "$public" ]] || die""", """        [[ -n "$derived" ]] || die"""),
     "a key inside the checkout is accepted": (
@@ -124,8 +126,8 @@ MUTATIONS = {
         """    echo "    Copying ${name} to ${addr}..."\n    run nix copy "${copy_args[@]}" --to "ssh-ng://${addr}?compress=true" "$closure"\n    if [[ -n "${SIGNING_KEYS[n]}" ]]; then run nix store sign --key-file "${SIGNING_KEYS[n]}" --recursive "$closure"; fi\n"""),
     "fine-grained GitHub tokens are not recognised": ("|github_pat_[A-Za-z0-9_]{82}", ""),
     "a restarted tool loses its arguments": (
-        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir""",
-        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- --flake-dir"""),
+        """ exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir""",
+        """ exec nix run ".#setup" "${NIX_ARGS[@]}" -- --flake-dir"""),
     "a failed fetch is ignored": (
         """    run git -C "$repo" fetch "$remote" || {\n        echo "Error: failed to fetch ${label} from ${remote}" >&2\n        return 1""",
         """    run git -C "$repo" fetch "$remote" || {\n        echo "Error: failed to fetch ${label} from ${remote}" >&2\n        return 0"""),
@@ -170,10 +172,10 @@ MUTATIONS = {
         """    if [[ -n "${NIX_CONFIG_SETUP_RESTARTED:-}" ]]; then\n        return 0\n    fi\n""", ""),
     "a restarted tool is not told so": ("    export NIX_CONFIG_SETUP_RESTARTED=1\n", ""),
     "the restart forgets the checkout": (
-        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""",
-        """ exec nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}"\n"""),
+        """ exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""",
+        """ exec nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}"\n"""),
     "the restart is not printed": (
-        """    show nix run "${FLAKE_DIR}#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", ""),
+        """    show nix run ".#setup" "${NIX_ARGS[@]}" -- "${ORIGINAL_ARGS[@]}" --flake-dir "$FLAKE_DIR"\n""", ""),
     "the pinned tool is asked for after every sync": (
         """    if [[ "$before" != "$(git rev-parse --quiet --verify HEAD || true)" ]]; then\n        restart_if_replaced""",
         """    if true; then\n        restart_if_replaced"""),
@@ -194,6 +196,28 @@ MUTATIONS = {
         """    [[ -n "${SSH_CONNECTION:-}" || -n "${TMUX:-}" ]] || return 0""", """    [[ -n "${TMUX:-}" ]] || return 0"""),
     "-nrs still probes the agent socket": (
         """    if [[ "$DO_RESOCK" != "true" ]]; then\n        return 0\n    fi\n""", ""),
+    # From the review of the package (2026-12-07).
+    "who runs setup is asked of the id that comes with the package": (
+        """        login="$(PATH="$CALLER_PATH" id -un)\"""", """        login="$(id -un)\""""),
+    "the pinned tool is asked for by the path of the checkout": (
+        """    if ! pinned=$(nix eval --raw ".#setup\"""", """    if ! pinned=$(nix eval --raw "${FLAKE_DIR}#setup\""""),
+    "the pinned tool is started by the path of the checkout": (
+        """ exec nix run ".#setup\"""", """ exec nix run "${FLAKE_DIR}#setup\""""),
+    "the listing does not ask for the installers": (
+        """${(profile.systemProfile or { installer = ""; }).installer}""", """${({ installer = ""; }).installer}"""),
+    "no signing key is read": (
+        """let key = profile.signingKey or null; in""", """let key = null; in"""),
+    "the installer is not the one the metadata names": (
+        """    SYSTEM_INSTALLER="${SYSTEM_PROFILE}/${installer}\"""", """    SYSTEM_INSTALLER="${SYSTEM_PROFILE}/bin/system-installer\""""),
+    "an installer that refuses is taken for one that reports": (
+        """    state=$("$SYSTEM_INSTALLER" --check)""", """    state=$("$SYSTEM_INSTALLER" --check || true)"""),
+    "what resock finds is not used": (
+        """    if export_line="$(resock)"; then""", """    if false; then"""),
+    "the tool does not know itself behind a link": (
+        """SELF="$(dirname -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")")\"""",
+        """SELF="$(dirname -- "$(dirname -- "${BASH_SOURCE[0]}")")\""""),
+    "a search path for cd takes the checkout elsewhere": (
+        """    FLAKE_DIR="$(CDPATH='' cd -- "$FLAKE_DIR" && pwd -P)\"""", """    FLAKE_DIR="$(cd -- "$FLAKE_DIR" && pwd -P)\""""),
 }
 
 

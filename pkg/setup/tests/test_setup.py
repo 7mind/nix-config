@@ -11,12 +11,18 @@ command to a shell, as sshd does, so the quoting is the real one. The checkout
 pins its setup tool as a real one's lock file does: the tracked file tool-pin
 names the package, and without it the pinned tool is the one under test. The
 stand-ins run under the bash of the test run: a Nix build has no /usr/bin/env.
+
+The nix stand-in does not apply the functions it is handed with --apply; what
+they make of a flake's metadata is checked by evaluation, in default.nix here.
 """
 import os
 from pathlib import Path
 import pty
 import pwd
+import re
+import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -27,10 +33,16 @@ if "SETUP" not in os.environ:
 SETUP = Path(os.environ["SETUP"]).resolve()
 # What the program takes for its own package: two levels above the real file.
 PACKAGE = SETUP.parents[1]
+SOURCES = Path(__file__).resolve().parents[1]
 ME = pwd.getpwuid(os.getuid()).pw_name
 
 NIX = r"""#!BASH
 { printf nix; printf ' %q' "$@"; printf '\n'; } >> "$LOG"
+echo "${SSH_AUTH_SOCK:-unset}" >> "$FIXTURE/agent-sockets"
+# The function of every --apply, as it came: the log above quotes it for a shell.
+for ((n = 1; n < $#; n++)); do
+  if [[ "${!n}" == --apply ]]; then m=$((n + 1)); printf '%s\0' "${!m}" >> "$FIXTURE/applied"; fi
+done
 case "$1" in
   eval)
     case "$3" in
@@ -38,9 +50,9 @@ case "$1" in
       .#homeMeta.*)
         profile=${3#*homeMeta.\"}
         cat "$FIXTURE/signing/${profile%%\"*}" 2>/dev/null || true ;;
-      *"#setup")
+      .#setup)
         [[ ! -e "$FIXTURE/no-tool" ]] || { echo "error: flake does not provide attribute 'setup'" >&2; exit 1; }
-        cat "${3%#setup}/tool-pin" 2>/dev/null || printf %s "$SETUP_PACKAGE" ;;
+        cat tool-pin 2>/dev/null || printf %s "$SETUP_PACKAGE" ;;
       *)
         case "$*" in
           *builtins.currentSystem*) printf x86_64-linux ;;
@@ -50,21 +62,28 @@ case "$1" in
   build)
     [[ ! -e "$FIXTURE/fail-build" ]] || exit 1
     closure="$FIXTURE/store/$(printf %s "$2" | tr -c 'A-Za-z0-9@._-' _)"
-    mkdir -p "$closure/bin"
-    printf '#!%s\n' "$BASH" | tee "$closure/activate" > "$closure/bin/system-installer"
+    mkdir -p "$closure"
+    printf '#!%s\n' "$BASH" | tee "$closure/activate" > "$closure/installer"
     cat >> "$closure/activate" <<'ACTIVATE'
 closure=$(basename "$(dirname "$0")")
 echo "activate $closure as=${STUB_SUDO_USER:-self} via=${STUB_REMOTE:-local} backup=${HOME_MANAGER_BACKUP_EXT:-unset} pwd=$PWD path=${PATH%%:*}" >> "$LOG"
 echo "activation-path $PATH" >> "$LOG"
 [[ ! -e "$FIXTURE/fail-activate" ]] || exit 17
 ACTIVATE
-    cat >> "$closure/bin/system-installer" <<'INSTALLER'
+    cat >> "$closure/installer" <<'INSTALLER'
 case "$1" in
-  --check) cat "$FIXTURE/system-state" ;;
+  --check) cat "$FIXTURE/system-state"; [[ ! -e "$FIXTURE/installer-refuses" ]] || exit 2 ;;
   --apply) echo "system-apply as=${STUB_SUDO_USER:-self}" >> "$LOG" ;;
 esac
 INSTALLER
-    chmod +x "$closure/activate" "$closure/bin/system-installer"
+    chmod +x "$closure/activate" "$closure/installer"
+    # Every closure holds every installer the metadata names, where it names it.
+    cut -f4 "$FIXTURE/home-meta" | while read -r installer; do
+      if [[ -n "$installer" ]]; then
+        mkdir -p "$closure/$(dirname "$installer")"
+        cp "$closure/installer" "$closure/$installer"
+      fi
+    done
     while [[ $# -gt 0 ]]; do
       if [[ "$1" == --out-link ]]; then ln -sfn "$closure" "$2"; fi
       shift
@@ -72,8 +91,8 @@ INSTALLER
   key) sed s/secret/public/ ;;
   run)
     # The setup tool that the checkout pins, started the way a launcher does.
-    if [[ "$2" == *"#setup" ]]; then
-      pinned=$(cat "${2%#setup}/tool-pin")
+    if [[ "$2" == .#setup ]]; then
+      pinned=$(cat tool-pin)
       while [[ "$1" != -- ]]; do shift; done
       shift
       exec "$pinned/bin/setup" "$@"
@@ -126,6 +145,15 @@ HOSTNAME = r"""#!BASH
 cat "$FIXTURE/hostname"
 """
 
+# The machine's id: it knows a login that the id of the package would not.
+ID = r"""#!BASH
+if [[ "$*" == -un && -e "$FIXTURE/login" ]]; then
+  cat "$FIXTURE/login"
+else
+  exec "$REAL_ID" "$@"
+fi
+"""
+
 # Assembled here: written out, these lines would be refused by the autosave of
 # the checkout this file lives in.
 AGE_KEY = "AGE-SECRET-KEY-1" + "Q" * 58
@@ -146,7 +174,7 @@ class SetupCase(unittest.TestCase):
         self.log.write_text("")
         stand_ins = self.tmp / "bin"
         stand_ins.mkdir()
-        for name, text in (("nix", NIX), ("ssh", SSH), ("sudo", SUDO), ("hostname", HOSTNAME)):
+        for name, text in (("nix", NIX), ("ssh", SSH), ("sudo", SUDO), ("hostname", HOSTNAME), ("id", ID)):
             (stand_ins / name).write_text(text.replace("#!BASH", "#!" + shutil.which("bash"), 1))
             (stand_ins / name).chmod(0o755)
         (self.fixture / "hostname").write_text("here\n")
@@ -161,6 +189,7 @@ class SetupCase(unittest.TestCase):
             "LOG": str(self.log),
             "FIXTURE": str(self.fixture),
             "SETUP_PACKAGE": str(PACKAGE),
+            "REAL_ID": shutil.which("id"),
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -193,8 +222,8 @@ class SetupCase(unittest.TestCase):
         return subprocess.run(["git", "-C", str(directory), *arguments], env=self.environment,
                               check=True, capture_output=True, text=True).stdout.strip()
 
-    def setup(self, *arguments, status=0, stdin=subprocess.DEVNULL, directory=None):
-        result = subprocess.run([str(SETUP), *arguments], cwd=directory or self.checkout, env=self.environment,
+    def setup(self, *arguments, status=0, stdin=subprocess.DEVNULL, directory=None, program=SETUP):
+        result = subprocess.run([str(program), *arguments], cwd=directory or self.checkout, env=self.environment,
                                 stdin=stdin, capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -265,11 +294,26 @@ class Arguments(SetupCase):
         del self.environment["NIX_CONFIG_FLAKE_DIR"]
         self.assertIn(f"no flake.nix in {elsewhere}", self.setup("-n", "--flake-dir=" + str(elsewhere), status=1))
 
+    def test_a_search_path_for_cd_does_not_lead_to_another_directory(self):
+        (self.tmp / "decoys" / "config").mkdir(parents=True)
+        self.environment["CDPATH"] = str(self.tmp / "decoys")
+        self.setup("--flake-dir", "config", "-n", "-u", ME, directory=self.tmp)
+        self.assertEqual(len(self.calls("nix build")), 1)
+
     def test_list_shows_every_profile_with_its_host_and_account(self):
         output = self.setup("--list")
         self.assertRegex(output, rf"here +{ME} +{ME}@here-x86_64")
         self.assertRegex(output, r"elsewhere +alice +alice@elsewhere-x86_64")
         self.assertEqual(self.calls("nix build"), [])
+
+    def test_the_metadata_is_read_with_the_functions_that_the_package_holds(self):
+        (self.fixture / "signing" / "deploy@far-x86_64").write_text(f"{self.tmp}/missing\tpublic")
+        self.setup("-n", "-s", "-t", "deploy@far-address", "-u", "deploy", status=1)
+        listing, key = [shlex.split(call)[:5] for call in self.calls("nix eval")]
+        self.assertEqual(listing, ["nix", "eval", "--raw", ".#homeMeta", "--apply"])
+        self.assertEqual(key, ["nix", "eval", "--raw", '.#homeMeta."deploy@far-x86_64"', "--apply"])
+        self.assertEqual((self.fixture / "applied").read_text().split("\0"), [
+            (SOURCES / "meta-lines.nix").read_text(), (SOURCES / "signing-key-line.nix").read_text(), ""])
 
 
 class LocalDeployment(SetupCase):
@@ -305,6 +349,15 @@ class LocalDeployment(SetupCase):
         # An activation gets the PATH setup was started with behind its account's
         # profile, without the programs the package brings for itself.
         self.assertEqual(self.calls("activation-path"), 2 * [self.activation_path()])
+
+    def test_who_runs_setup_is_what_the_machine_says_not_what_the_package_can_look_up(self):
+        # An account that only the host's directory service knows: the id that
+        # comes with the package cannot name it.
+        (self.fixture / "login").write_text("other\n")
+        self.setup("-n", "-s")
+        self.assertEqual([call.split()[2] for call in self.calls("activate")], ["as=" + ME, "as=self"])
+        self.assertEqual(len(self.calls(f"sudo -H -u {ME} sh -c")), 1)
+        self.assertEqual(self.calls("sudo -H -u other"), [])
 
     def test_user_selects_one_account_and_an_unknown_one_stops_before_builds(self):
         self.setup("-n", "-s", "--user", "other")
@@ -394,6 +447,25 @@ class LocalDeployment(SetupCase):
             self.assertNotIn("resock", self.setup("-n", "-u", ME, "-nrs"))
             del self.environment[session]
 
+    def test_a_stale_agent_socket_is_replaced_by_a_live_one_for_the_rest_of_the_run(self):
+        agent = shutil.which("ssh-agent")
+        if agent is None:
+            self.skipTest("no ssh-agent here")
+        # Where resock looks, and newer than any socket the machine has there.
+        live = self.tmp / "home" / ".ssh" / "agent" / "live"
+        live.parent.mkdir(parents=True)
+        started = subprocess.run([agent, "-a", str(live)], env=self.environment, check=True,
+                                 capture_output=True, text=True).stdout
+        self.addCleanup(os.kill, int(re.search(r"SSH_AGENT_PID=(\d+)", started).group(1)), signal.SIGTERM)
+        stale = self.tmp / "stale"
+        self.environment.update(TMUX="set", SSH_AUTH_SOCK=str(stale), XDG_RUNTIME_DIR=str(self.tmp))
+        seen = self.fixture / "agent-sockets"
+        self.setup("-n", "-u", ME)
+        self.assertEqual(set(seen.read_text().split()), {str(live)})
+        seen.unlink()
+        self.setup("-n", "-u", ME, "-nrs")
+        self.assertEqual(set(seen.read_text().split()), {str(stale)})
+
 
 class SystemProfile(SetupCase):
     def setUp(self):
@@ -410,6 +482,20 @@ class SystemProfile(SetupCase):
         installer = self.fixture / "store" / "._systemConfigs._here_" / "bin/system-installer"
         self.assertIn(f"    $ {installer} --check\n", output)
         self.assertIn(f"    $ sudo -H {installer} --apply\n", output)
+
+    def test_the_installer_is_the_program_the_metadata_names(self):
+        self.declare_profiles({f"{ME}@here-x86_64": "libexec/provision"})
+        (self.fixture / "system-state").write_text("needs-apply\n")
+        self.setup("-n", "-s", "-u", ME)
+        installer = self.fixture / "store" / "._systemConfigs._here_" / "libexec/provision"
+        self.assertEqual(self.calls("sudo"), [f"sudo -H {installer} --apply"])
+        self.assertEqual(self.calls("system-apply"), ["system-apply as=root"])
+
+    def test_an_installer_that_refuses_stops_the_run_before_any_activation(self):
+        (self.fixture / "installer-refuses").touch()
+        output = self.setup("-n", "-s", status=2)
+        self.assertIn("Failed (exit 2) during: Switching:", output)
+        self.assertEqual(self.calls("system-apply") + self.calls("activate"), [])
 
     def test_profiles_of_one_host_that_name_different_installers_are_refused(self):
         self.declare_profiles({f"{ME}@here-x86_64": "bin/system-installer", "other@here-x86_64": "bin/another"})
@@ -557,7 +643,8 @@ class Restart(SetupCase):
         return package
 
     def asked_for_the_pinned_tool(self):
-        return [call for call in self.calls("nix eval") if call.endswith("#setup")]
+        # By ".": the path of a checkout can hold what a flake reference cuts at.
+        return [call for call in self.calls("nix eval") if call == "nix eval --raw .#setup"]
 
     def test_a_sync_that_pins_another_tool_finishes_the_run_as_that_one_with_the_same_arguments(self):
         self.upstream_commit("tool-pin", str(self.another_tool()))
@@ -565,7 +652,7 @@ class Restart(SetupCase):
         before = self.git(self.origin, "rev-parse", "main")
         output = self.setup("-np", "-u", ME)
         self.assertEqual(output.count("Upstream changed the setup tool, restarting it"), 1)
-        self.assertIn(f"    $ nix run '{self.checkout}#setup' -- -np -u {ME} --flake-dir {self.checkout}\n", output)
+        self.assertIn(f"    $ nix run '.#setup' -- -np -u {ME} --flake-dir {self.checkout}\n", output)
         self.assertIn("this is the other setup (restarted: 1)", output)
         self.assertEqual(len(self.calls("nix build")), 1)
         self.assertEqual(self.git(self.origin, "rev-parse", "main"), before)
@@ -590,7 +677,11 @@ class Restart(SetupCase):
 
     def test_the_pinned_tool_is_asked_for_only_after_a_sync_that_brought_commits(self):
         self.upstream_commit("upstream.nix", "{ }\n")
-        output = self.setup("-np", "-u", ME)
+        # Started through a link, as from a result link or a profile: it is
+        # still the tool the checkout pins.
+        link = self.tmp / "result"
+        link.symlink_to(PACKAGE)
+        output = self.setup("-np", "-u", ME, program=link / "bin" / "setup")
         self.assertEqual(len(self.asked_for_the_pinned_tool()), 1)
         self.assertNotIn("restarting it", output)
         self.log.write_text("")
@@ -604,7 +695,7 @@ class Restart(SetupCase):
         (self.fixture / "no-tool").touch()
         self.upstream_commit("upstream.nix", "{ }\n")
         output = self.setup("-np", "-u", ME)
-        self.assertIn(f"config: {self.checkout}#setup does not evaluate; going on with the setup that is running", output)
+        self.assertIn("config: this flake's setup package (nix eval .#setup) does not evaluate; going on with the setup that is running", output)
         self.assertNotIn("error: flake does not provide", output)
         self.assertEqual(len(self.calls("nix build")), 1)
 

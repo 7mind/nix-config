@@ -31,9 +31,12 @@ file pins:
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# "." and not the path: a directory name with a # or a ? in it would be cut as
+# a flake reference.
+cd -- "$root"
 exec nix --extra-experimental-features 'nix-command flakes' --option warn-dirty false \
-  run "$root#setup" -- --flake-dir "$root" "$@"
+  run .#setup -- --flake-dir "$root" "$@"
 ```
 
 What follows from starting it through the flake:
@@ -41,9 +44,11 @@ What follows from starting it through the flake:
 - The flake has to evaluate as far as that package before setup does anything.
   A checkout whose `flake.nix` or `flake.lock` does not parse gets Nix's error,
   not one of setup's.
-- `--offline` reaches what setup runs. The launcher's own `nix run` needs the
-  pinned tool and what it is built from in the store, which they are after any
-  earlier run with the same lock file.
+- `--offline` reaches the Nix commands that setup runs, not the `nix run` that
+  starts setup. That one needs no network while the pinned tool is in the
+  store. Nothing keeps it there: a garbage collection removes it, and so does
+  a lock file that pins another one, and the next start then builds it, with
+  whatever of its inputs has to be fetched.
 - When the sync at the start of a run brings commits, setup asks the flake for
   `setup` again. If that is another package than the one running, the pinned
   one is started with the same arguments and finishes the run; this happens at
@@ -83,8 +88,10 @@ Without a launcher: `nix run .#setup -- -s` in the checkout, or anywhere with
 - `systemProfile`, optional, `{ installer; }`: the profile needs
   `systemConfigs.<hostname>` in place on its host, as root, before it is
   activated. `installer` is the path of a program inside that derivation.
-  `installer --check` prints `ready` when nothing is to be done and anything
-  else when `installer --apply` has to run, which setup does with `sudo -H`.
+  `installer --check` exits 0 and prints `ready` when nothing is to be done,
+  or anything else when `installer --apply` has to run, which setup does with
+  `sudo -H`. Another exit status of `--check` is a refusal: the run stops
+  there, before any activation.
   A system profile is deployed only from the host itself, together with a
   profile that names it. This attribute is read for all profiles at once, so it
   must not depend on a profile's configuration.
@@ -93,21 +100,28 @@ Without a launcher: `nix run .#setup -- -s` in the checkout, or anywhere with
 
 The package brings bash, coreutils, grep, sed, git and `resock` and puts them
 ahead of the caller's `PATH`, so the tests exercise the same programs that a
-run uses. Four commands are the machine's own on purpose: `nix`, which has to
+run uses. Some commands are the machine's own on purpose: `nix`, which has to
 suit the local daemon and store; `ssh`, which reads the caller's configuration
-and agent; `sudo`, which only works as the system's setuid binary; and
-`hostname`, the machine's answer about itself. An activation on the machine
-setup runs on is started with the `PATH` setup itself was started with, without
-the package's programs.
+and agent; `sudo`, which only works as the system's setuid binary; `hostname`,
+and the `id` that names the account setup runs as, since a program from the
+store cannot ask the host's directory services (sssd, LDAP, systemd-homed).
+An activation on the machine setup runs on is started with the `PATH` setup
+itself was started with, without the package's programs.
+
+ShellCheck is part of the flake check, not of the package's build: a newer
+ShellCheck with a new finding fails the check and leaves the tool buildable.
 
 Out-links of the builds are kept as GC roots under
 `${XDG_STATE_HOME:-~/.local/state}/nix-config/builds`.
 
 ## Tests
 
-The flake check `setup` runs `tests/test_setup.py` against the built package,
-with stand-ins for the four commands above and a real git. For work on
-`setup.sh`:
+The flake check `setup` runs ShellCheck and `tests/test_setup.py` against the
+built package, with stand-ins for `nix`, `ssh`, `sudo`, `hostname` and `id`
+and a real git. The stand-in for `nix` does not apply the two functions that
+setup hands to `nix eval` (`meta-lines.nix`, `signing-key-line.nix`); what they
+make of a flake's metadata is asserted in `tests/default.nix`, when the check
+is evaluated. For work on `setup.sh`:
 
 ```bash
 export SETUP=$(nix build .#setup --no-link --print-out-paths)/bin/setup
