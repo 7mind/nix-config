@@ -472,7 +472,10 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.git(self.repo, "add", ".gitattributes")
         self.git(self.repo, "commit", "-m", "text attributes")
         commit_lock = self.sync.git.commit_lock
-        for change in ("normalized bytes", "hidden untracked"):
+        for change, reason in (
+            ("normalized bytes", "Final restore rehearsal"),
+            ("hidden untracked", r"Restore rehearsal requires a clean trial.*\?\? late-file"),
+        ):
             with self.subTest(change=change):
                 def alter_trial(item):
                     commit_lock(item)
@@ -485,7 +488,7 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
                     self.assertEqual(self.git(item.trial, "status", "--porcelain"), "")
 
                 with patch.object(self.sync.git, "commit_lock", side_effect=alter_trial):
-                    with self.assertRaisesRegex(FlurryError, "Final restore rehearsal"):
+                    with self.assertRaisesRegex(FlurryError, reason):
                         self.run_sync(self.preserve)
                 self.assertEqual(self.remote_head("a"), initial)
                 self.assertEqual(self.git(self.repo, "for-each-ref", "refs/flurry/"), "")

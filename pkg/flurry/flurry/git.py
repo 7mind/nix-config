@@ -685,7 +685,9 @@ class Git:
     def rehearse_restore(self, prepared: Prepared, *, checkpoint_trial: bool = False) -> Snapshot:
         self._tree_filters(prepared, prepared.head)
         head = self._text(prepared.trial, 'rev-parse', 'HEAD')
-        dirt = self._text(prepared.trial, 'status', '--porcelain')
+        # Git's untracked cache can still report directories emptied by rehearsal cleanup.
+        dirt = self._text(prepared.trial, '--no-optional-locks', '-c', 'core.untrackedCache=false',
+                          'status', '--porcelain', '--untracked-files=normal')
         if head != prepared.head or dirt:
             found = f'HEAD is {head}, prepared {prepared.head}' if head != prepared.head else 'changes: ' + ', '.join(dirt.splitlines())
             raise FlurryError(f'Restore rehearsal requires a clean trial at the prepared commit: {prepared.trial} ({found})')

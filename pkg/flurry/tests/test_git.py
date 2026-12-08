@@ -547,6 +547,34 @@ class GitTests(unittest.TestCase):
         self.adapter.recover(record)
         self.assertEqual(self.snapshot(), before)
 
+    def test_lock_promotion_accepts_clean_trial_with_stale_untracked_cache(self):
+        relative = Path('.pi/.historian-settings-lock/session.lock')
+        preserved = self.repo / relative
+        preserved.parent.mkdir(parents=True)
+        preserved.write_text('local lock\n')
+        before = self.snapshot()
+        prepared = self.prepare()
+        trial = prepared.trial
+        (trial / 'flake.lock').write_text('new lock\n')
+        self.adapter.commit_lock(prepared)
+
+        self.git(trial, 'config', 'core.untrackedCache', 'true')
+        self.runner.environment['GIT_OPTIONAL_LOCKS'] = '1'
+        transient = trial / relative
+        transient.parent.mkdir(parents=True, exist_ok=True)
+        transient.write_text('trial lock\n')
+        # Give Git cacheable directory mtimes without sleeping.
+        stable_times = (946684800, 946684800)
+        os.utime(transient.parent, stable_times)
+        os.utime(transient.parent.parent, stable_times)
+        self.assertEqual(self.git(trial, 'status', '--porcelain', '--untracked-files=normal'), '?? .pi/')
+        transient.unlink()
+
+        self.adapter.promote(prepared, 'fixture')
+        self.assertEqual(self.git(self.repo, 'show', 'HEAD:flake.lock'), 'new lock')
+        self.assertEqual(self.snapshot()[1:], before[1:])
+        self.assertEqual(preserved.read_text(), 'local lock\n')
+
     def test_staged_commit_excludes_unstaged_and_untracked(self):
         self.dirty()
         before = self.snapshot()
