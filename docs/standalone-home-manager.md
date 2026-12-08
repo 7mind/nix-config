@@ -52,16 +52,15 @@ copy and its GC links after closing any running monitors.
 
 ## tmux GPU monitor
 
-Opt in on a Linux home with an NVIDIA driver and `nvidia-smi`:
-
-```nix
-smind.hm.tmux.gpu.enable = true;
-```
+The indicator defaults to on for Linux hosts that declare NVIDIA support
+(`smind.hm.globals.hw.nvidia.enable`), except laptops. On standalone Linux
+homes with an NVIDIA driver and `nvidia-smi`, set `smind.hm.tmux.gpu.enable = true;`
+to enable it explicitly. Set it to `false` to disable it.
 
 At 112 columns or more, the graphics-card icon shows the highest reported GPU
 utilization; `--` means unavailable. Polling is unprivileged and may wake a
-suspended GPU. It uses the host's `nvidia-smi` from the NixOS system profile or
-`/usr/bin` on Ubuntu.
+suspended GPU, which is why laptops default to off. It uses the host's
+`nvidia-smi` from the NixOS system profile or `/usr/bin` on Ubuntu.
 
 Click the icon to open NVTOP as root in a tmux window; click it again to close
 that window. It always uses the host's `sudo` (with a prompt in the window if

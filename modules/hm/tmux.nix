@@ -2,6 +2,7 @@
 
 let
   cfg = config.smind.hm.tmux;
+  host = config.smind.hm.globals;
   inherit (pkgs.stdenv.hostPlatform) isLinux;
   inherit (import ../../lib/tmux-status.nix {
     inherit pkgs;
@@ -113,7 +114,10 @@ in
   options.smind.hm.tmux = {
     enable = lib.mkEnableOption "tmux with custom configuration";
     gpu = {
-      enable = lib.mkEnableOption "the tmux GPU load indicator for NVIDIA on Linux";
+      enable = lib.mkEnableOption "the tmux GPU load indicator for NVIDIA on Linux" // {
+        default = isLinux && host.hw.nvidia.enable && !host.isLaptop;
+        defaultText = lib.literalMD "Enabled on Linux hosts that declare NVIDIA support and are not laptops";
+      };
       package = lib.mkOption {
         type = lib.types.package;
         default = defaultNvtop;
