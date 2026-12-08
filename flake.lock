@@ -1102,11 +1102,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1796736841,
-        "narHash": "sha256-CXUZgCsy7gB2DBV35GI+laemB/gbyVAoBYR38eCNi8I=",
+        "lastModified": 1796750569,
+        "narHash": "sha256-u21pULIMFFhUSnzW5Nsfht4K9SWVcbsUQAAFfOLWX5E=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "1414997c206b0b045c99f27933ce0fa211986de8",
+        "rev": "44e07d0604934cef6846ceea8c492139713b6056",
         "type": "github"
       },
       "original": {
