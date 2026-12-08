@@ -1,11 +1,13 @@
 { config, lib, pkgs, ... }:
 
 let
+  cfg = config.smind.hm.tmux;
+  inherit (pkgs.stdenv.hostPlatform) isLinux;
   inherit (import ../../lib/tmux-status.nix {
     inherit pkgs;
     fastfetch = pkgs.fastfetch-minimal;
     inherit (pkgs) coreutils;
-  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace;
+  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace mkGpuUsage;
   bandwhichWrapper = "/run/wrappers/bin/bandwhich";
   toggleStatusWindow = { name, command }: pkgs.writeShellApplication {
     name = "tmux-toggle-${name}";
@@ -73,11 +75,61 @@ let
       zfsDevice = "/dev/zfs";
     });
   };
+  gpuEnabled = isLinux && cfg.gpu.enable;
+  gpuStatusMinWidth = 112;
+  gpuUsage = mkGpuUsage [
+    "/run/current-system/sw/bin/nvidia-smi"
+    "/usr/bin/nvidia-smi"
+  ];
+  gpuSample = "#(${lib.getExe gpuUsage})";
+  # The format job starts empty; keep the chip the same width until it returns.
+  gpuStatus = lib.optionalString gpuEnabled "#{?#{e|<|:#{client_width},${toString gpuStatusMinWidth}},, | #[range=control|4]󰢮 #{?#{==:${gpuSample},},  --,${gpuSample}}#[norange]}";
+  ubuntuNvml = "/usr/lib/${pkgs.stdenv.hostPlatform.parsed.cpu.name}-linux-gnu/libnvidia-ml.so.1";
+  defaultNvtop = pkgs.writeShellApplication {
+    name = "nvtop";
+    text = ''
+      # Supply only Ubuntu's host NVML, from inside the command run by sudo.
+      if [[ ! -r /run/opengl-driver/lib/libnvidia-ml.so.1 && -r ${ubuntuNvml} ]]; then
+        export LD_PRELOAD=${ubuntuNvml}
+      fi
+      exec ${lib.getExe pkgs.nvtop} "$@"
+    '';
+  };
+  toggleNvtop = toggleStatusWindow {
+    name = "nvtop";
+    command = lib.getExe (
+      import ../../lib/tmux-nvtop.nix {
+        inherit pkgs;
+        inherit (cfg.gpu) package;
+        sudoPaths = [
+          "/run/wrappers/bin/sudo"
+          "/usr/bin/sudo"
+        ];
+      }
+    );
+  };
 in
 {
-  options.smind.hm.tmux.enable = lib.mkEnableOption "tmux with custom configuration";
+  options.smind.hm.tmux = {
+    enable = lib.mkEnableOption "tmux with custom configuration";
+    gpu = {
+      enable = lib.mkEnableOption "the tmux GPU load indicator for NVIDIA on Linux";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = defaultNvtop;
+        defaultText = lib.literalMD "Nixpkgs NVTOP with host NVML lookup for Ubuntu";
+        description = "NVTOP package to run via host sudo when the GPU indicator is clicked.";
+      };
+    };
+  };
 
-  config = lib.mkIf config.smind.hm.tmux.enable {
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.gpu.enable || isLinux;
+        message = "smind.hm.tmux.gpu.enable requires Linux.";
+      }
+    ];
     programs.tmux = {
       enable = true;
       clock24 = true;
@@ -177,7 +229,10 @@ in
         bind-key -n MouseDown1Control2 run-shell ${lib.getExe toggleBtm}
         bind-key -n MouseDown1Control3 run-shell ${lib.getExe toggleDisk}
         set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##(whoami)@##h#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${cpuUsageConfig})#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${memoryUsageConfig})#[norange] | #[range=control|1]##(${lib.getExe networkTraffic})#[norange]"
-        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}#{?#{e|<|:#{client_width},100},, | #[range=control|3]#(${lib.getExe diskSpace})#[norange]} }"
+        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}${gpuStatus}#{?#{e|<|:#{client_width},100},, | #[range=control|3]#(${lib.getExe diskSpace})#[norange]} }"
+      ''
+      + lib.optionalString gpuEnabled ''
+        bind-key -n MouseDown1Control4 run-shell ${lib.getExe toggleNvtop}
       '';
     };
   };

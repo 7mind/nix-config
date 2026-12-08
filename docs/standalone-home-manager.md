@@ -50,6 +50,27 @@ If the old per-UID copy under `/usr/local/libexec/smind-tmux-bandwhich/` was
 installed, an administrator can revoke its file capability and remove the
 copy and its GC links after closing any running monitors.
 
+## tmux GPU monitor
+
+Opt in on a Linux home with an NVIDIA driver and `nvidia-smi`:
+
+```nix
+smind.hm.tmux.gpu.enable = true;
+```
+
+At 112 columns or more, the graphics-card icon shows the highest reported GPU
+utilization; `--` means unavailable. Polling is unprivileged and may wake a
+suspended GPU. It uses the host's `nvidia-smi` from the NixOS system profile or
+`/usr/bin` on Ubuntu.
+
+Click the icon to open NVTOP as root in a tmux window; click it again to close
+that window. It always uses the host's `sudo` (with a prompt in the window if
+required). The feature adds no sudoers rules and never falls back to running
+NVTOP without sudo. The default package uses Nixpkgs NVTOP with a lookup for
+Ubuntu's host NVML library. Override `smind.hm.tmux.gpu.package` in Home Manager
+to select a different NVTOP package that supports the host's driver and is
+trusted to run as root. Reload the tmux config after switching Home Manager.
+
 ## Switching from any working directory
 
 The repository-root `switch-hm` helper selects a configuration through the

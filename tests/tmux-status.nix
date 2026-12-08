@@ -23,6 +23,33 @@ let
     [[ -n "$value" ]] || exit 1
     printf '%s\n' "$value"
   '';
+  nvidiaSmi = pkgs.writeShellScriptBin "nvidia-smi" ''
+    [[ $# == 2 && $1 == --query-gpu=utilization.gpu && $2 == --format=csv,noheader,nounits ]] || exit 64
+    if [[ $GPU_HANG == 1 ]]; then
+      trap "" TERM
+      ${lib.getExe' pkgs.coreutils "sleep"} 6
+    fi
+    printf '%s\n' "$GPU_SAMPLE"
+    exit "$GPU_EXIT"
+  '';
+  nvtop = pkgs.writeShellScriptBin "chosen-nvtop" ''
+    [[ $# == 0 ]] || exit 64
+    printf '%s' 'selected NVTOP'
+  '';
+  sudo = pkgs.writeShellScriptBin "sudo" ''
+    [[ $# == 5 && $1 == -H && $2 == -u && $3 == root && $4 == -- ]] || exit 64
+    [[ $SUDO_DENIED == 0 ]] || exit 1
+    exec "$5"
+  '';
+  notExecutable = toString (pkgs.writeText "not-executable" "");
+  nvtopView = import ../lib/tmux-nvtop.nix {
+    inherit pkgs;
+    package = nvtop;
+    sudoPaths = [
+      notExecutable
+      (lib.getExe sudo)
+    ];
+  };
   fixtures = import ../lib/tmux-status.nix {
     inherit pkgs;
     fastfetch = fakeFastfetch;
@@ -55,6 +82,29 @@ pkgs.runCommand "tmux-status" { } ''
   NET_SAMPLE='No default route' expect '↓   ? ↑   ?' "$network"
   NET_SAMPLE=$'0 0\n1 1' expect '↓   ? ↑   ?' "$network"
   NET_SAMPLE='0 0' NET_EXIT=1 expect '↓   ? ↑   ?' "$network"
+
+  gpu=${
+    lib.getExe (
+      fixtures.mkGpuUsage [
+        notExecutable
+        (lib.getExe nvidiaSmi)
+      ]
+    )
+  }
+  export GPU_EXIT=0 GPU_HANG=0
+  GPU_SAMPLE=$' 72\n0\nN/A\n42\n101\n100 4' expect ' 72%' "$gpu"
+  GPU_SAMPLE=$'2\n100' expect '100%' "$gpu"
+  GPU_SAMPLE=0 expect '  0%' "$gpu"
+  GPU_SAMPLE=$'N/A\n1000\n-1\n1.5\n40%' expect '  --' "$gpu"
+  GPU_SAMPLE=99 GPU_EXIT=1 expect '  --' "$gpu"
+  GPU_SAMPLE=99 GPU_HANG=1 expect '  --' "$gpu"
+  expect '  --' ${lib.getExe (fixtures.mkGpuUsage [ notExecutable ])}
+
+  viewer=${lib.getExe nvtopView}
+  SUDO_DENIED=0 expect 'selected NVTOP' "$viewer"
+  status=0
+  denied=$(SUDO_DENIED=1 "$viewer" </dev/null 2>&1) || status=$?
+  [[ $status == 1 && "$denied" == *'NVTOP via sudo failed (exit 1).'* && "$denied" != *'selected NVTOP'* ]]
 
   disk=${lib.getExe fixtures.diskSpace}
   export HOME='/fixture home' HOME_BLOCKS='30932992 4096' TMP_BLOCKS='1992295 4096'

@@ -67,6 +67,37 @@ in
     '';
   };
 
+  mkGpuUsage =
+    nvidiaSmiPaths:
+    pkgs.writeShellApplication {
+      name = "tmux-gpu-usage";
+      runtimeInputs = [
+        pkgs.coreutils
+        pkgs.gawk
+      ];
+      text = ''
+        export LC_ALL=C
+        sample=
+        nvidia_smi_paths=(${pkgs.lib.escapeShellArgs nvidiaSmiPaths})
+        for nvidia_smi in "''${nvidia_smi_paths[@]}"; do
+          [[ -x "$nvidia_smi" ]] || continue
+          if ! sample=$(timeout --kill-after=1s 2s "$nvidia_smi" \
+            --query-gpu=utilization.gpu --format=csv,noheader,nounits) 2>/dev/null; then
+            sample=
+          fi
+          break
+        done
+        awk '
+          NF == 1 && $1 ~ /^[0-9]{1,3}$/ && $1 <= 100 {
+            value = $1 + 0
+            if (!seen || value > peak) peak = value
+            seen = 1
+          }
+          END { printf "%4s", seen ? sprintf("%d%%", peak) : "--" }
+        ' <<< "$sample"
+      '';
+    };
+
   diskSpace = pkgs.writeShellApplication {
     name = "tmux-disk-space";
     runtimeInputs = [
