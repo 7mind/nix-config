@@ -16,6 +16,7 @@ let
           enable = true;
           hostname = "test-node";
           exposeShell = true;
+          exitNode = true;
           shellHosts = {
             alpha-ts = {
               address = "100.64.0.1";
@@ -63,6 +64,7 @@ pkgs.runCommand "tsnet-forward-module" { nativeBuildInputs = [ pkgs.openssh ]; }
   has '127.0.0.2:61009=100.64.0.1:61009' "$args" 'tsshd ports keep their number'
   has '22=127.0.0.1:22' "$args" 'exposeShell serves SSH'
   has '2022=127.0.0.1:2022' "$args" 'exposeShell serves ET'
+  grep -Fx -- '-exit-node' "$args" >/dev/null || fail 'exitNode must reach the binary'
   [ "$(grep -cx -- '-udp' "$args")" = 40 ] || fail 'two hosts x 20 UDP ports'
   [ "$(grep -cx -- '-expose-udp' "$args")" = 20 ] || fail '20 exposed UDP ports'
 

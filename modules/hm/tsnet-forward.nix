@@ -165,6 +165,12 @@ in
       default = { };
       description = "Tailnet hosts reached over SSH, ET, tssh and mosh; each name becomes an SSH alias.";
     };
+    exitNode = lib.mkEnableOption ''
+      offering this node as an exit node of its tailnet. It carries TCP only
+      (tsnet has no hook for arbitrary UDP) and relays to every address the
+      host reaches, including its LANs and any networks the host is routed
+      into. The tailnet admin must approve the exit routes. Turning it off
+      withdraws the advertisement'';
     exposeShell = lib.mkEnableOption ''
       serving SSH (port 22), Eternal Terminal (2022, a per-user etserver on
       127.0.0.1), tsshd and mosh (shellPorts) on this node'';
@@ -184,7 +190,8 @@ in
             "-dir ${lib.escapeShellArg cfg.stateDir}"
             "-hostname ${lib.escapeShellArg cfg.hostname}"
             "-auth-key-file ${lib.escapeShellArg cfg.authKeyFile}"
-          ] ++ forwardArgs "tcp" cfg.tcp ++ forwardArgs "udp" cfg.udp
+          ] ++ lib.optional cfg.exitNode "-exit-node"
+            ++ forwardArgs "tcp" cfg.tcp ++ forwardArgs "udp" cfg.udp
             ++ exposeArgs "expose-tcp" cfg.exposeTcp ++ exposeArgs "expose-udp" cfg.exposeUdp);
           Restart = "on-failure";
           RestartSec = 10;

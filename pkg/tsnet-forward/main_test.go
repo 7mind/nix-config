@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,5 +237,69 @@ func TestUDPForwardOneWayTrafficKeepsAssociation(t *testing.T) {
 	}
 	if string(buf[:n]) != "late" {
 		t.Fatalf("got %q", buf[:n])
+	}
+}
+
+func TestExitTCPHandler(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	self := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd7a:115c:a1e0::9")}
+	h := exitTCPHandler(ctx, netDialer{}, self)
+	for _, ip := range self {
+		if handler, intercept := h(netip.MustParseAddrPort("100.64.0.1:40000"), netip.AddrPortFrom(ip, 80)); intercept || handler != nil {
+			t.Fatalf("flow to the node itself (%v) must be left to listeners", ip)
+		}
+	}
+
+	// A flow to any other address is relayed there.
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		c, err := target.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		b, _ := io.ReadAll(c)
+		_, _ = c.Write(append([]byte("exit:"), b...))
+	}()
+	handler, intercept := h(netip.MustParseAddrPort("100.64.0.1:40000"), netip.MustParseAddrPort(target.Addr().String()))
+	if !intercept || handler == nil {
+		t.Fatal("foreign destination not handled")
+	}
+	// The relayed side is a real TCP connection, as netstack hands over.
+	front, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	go func() {
+		c, err := front.Accept()
+		if err != nil {
+			return
+		}
+		handler(c)
+	}()
+	client, err := net.Dial("tcp", front.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(testTimeout))
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "exit:ping" {
+		t.Fatalf("got %q", got)
 	}
 }

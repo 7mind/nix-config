@@ -1,8 +1,9 @@
 // tsnet-forward runs an unprivileged Tailscale node (tsnet, no TUN device, no
 // daemon). It forwards loopback TCP and UDP ports to addresses on the tailnet
 // (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
-// them to addresses of the host (-expose-tcp, -expose-udp). The node answers
-// nothing else.
+// them to addresses of the host (-expose-tcp, -expose-udp). With -exit-node it
+// also offers itself as an exit node for TCP, relaying flows to any address
+// the host reaches. The node answers nothing else.
 //
 // The node identity persists in -dir. On first start it is created from the
 // auth key in -auth-key-file; afterwards the key file is not needed. Without
@@ -28,7 +29,9 @@ import (
 	"syscall"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/net/netns"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 )
 
@@ -106,6 +109,7 @@ type config struct {
 	udp         forwardList
 	exposeTCP   forwardList
 	exposeUDP   forwardList
+	exitNode    bool
 	verbose     bool
 }
 
@@ -118,6 +122,7 @@ func parseFlags() (config, error) {
 	flag.Var(&c.udp, "udp", "UDP forward [LOOPBACK:]PORT=TAILNETHOST:PORT (repeatable; default address 127.0.0.1)")
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
+	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node; TCP only, to any address the host reaches")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()
 	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
@@ -188,6 +193,17 @@ func run(c config) error {
 	}
 	log.Printf("up as %s %v", c.hostname, st.TailscaleIPs)
 
+	if err := advertiseExitNode(ctx, srv, c.exitNode); err != nil {
+		return err
+	}
+	if c.exitNode {
+		// Flows to the node's own addresses stay with the listeners (or are
+		// refused); flows to any other address are exit traffic. tsnet has no
+		// equivalent hook for UDP, so the exit node carries TCP only.
+		defer srv.RegisterFallbackTCPHandler(exitTCPHandler(ctx, hostDialer{}, st.TailscaleIPs))()
+		log.Printf("offering exit node (TCP); the tailnet admin must approve its routes")
+	}
+
 	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs))
 	for _, f := range c.tcp.items {
 		ln, err := net.Listen("tcp", f.listen.String())
@@ -240,6 +256,37 @@ func run(c config) error {
 	}
 }
 
+// advertiseExitNode sets or clears the exit routes in the node's preferences,
+// which persist; clearing them withdraws an earlier offer.
+func advertiseExitNode(ctx context.Context, srv *tsnet.Server, on bool) error {
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	var routes []netip.Prefix
+	if on {
+		routes = tsaddr.ExitRoutes()
+	}
+	_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+		AdvertiseRoutesSet: true,
+		Prefs:              ipn.Prefs{AdvertiseRoutes: routes},
+	})
+	return err
+}
+
+// exitTCPHandler relays TCP flows addressed to anything but the node itself
+// through d.
+func exitTCPHandler(ctx context.Context, d dialer, self []netip.Addr) tsnet.FallbackTCPHandler {
+	return func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+		for _, ip := range self {
+			if dst.Addr() == ip {
+				return nil, false
+			}
+		}
+		return func(conn net.Conn) { relayTCP(ctx, d, conn, dst.String()) }, true
+	}
+}
+
 func serveTCP(ctx context.Context, srv dialer, ln net.Listener, target string) error {
 	for {
 		conn, err := ln.Accept()
@@ -249,21 +296,24 @@ func serveTCP(ctx context.Context, srv dialer, ln net.Listener, target string) e
 			}
 			return err
 		}
-		go func() {
-			defer conn.Close()
-			up, err := srv.Dial(ctx, "tcp", target)
-			if err != nil {
-				log.Printf("tcp %s: %v", target, err)
-				return
-			}
-			defer up.Close()
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() { defer wg.Done(); pipe(up, conn) }()
-			go func() { defer wg.Done(); pipe(conn, up) }()
-			wg.Wait()
-		}()
+		go relayTCP(ctx, srv, conn, target)
 	}
+}
+
+// relayTCP connects conn to target through d and copies both ways.
+func relayTCP(ctx context.Context, d dialer, conn net.Conn, target string) {
+	defer conn.Close()
+	up, err := d.Dial(ctx, "tcp", target)
+	if err != nil {
+		log.Printf("tcp %s: %v", target, err)
+		return
+	}
+	defer up.Close()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); pipe(up, conn) }()
+	go func() { defer wg.Done(); pipe(conn, up) }()
+	wg.Wait()
 }
 
 // pipe copies until EOF and then half-closes the destination so the other
