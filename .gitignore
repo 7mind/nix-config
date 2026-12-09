@@ -12,6 +12,7 @@ __pycache__
 worktrees
 nix/
 debug/
+/docs/drafts/
 .codegraph/
 tmp/
 /private/
