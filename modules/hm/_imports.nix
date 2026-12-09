@@ -27,6 +27,7 @@
   ./megasync.nix
   ./niri.nix
   ./nix-access-tokens.nix
+  ./netbird-userspace.nix
   ./nushell.nix
   ./prusa-3d-printing.nix
   ./services.nix
@@ -38,4 +39,5 @@
   ./wezterm.nix
   ./zed.nix
   ./zsh.nix
+  ./tsnet-forward.nix
 ]

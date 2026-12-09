@@ -1,0 +1,355 @@
+// tsnet-forward runs an unprivileged Tailscale node (tsnet, no TUN device, no
+// daemon). It forwards loopback TCP and UDP ports to addresses on the tailnet
+// (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
+// them to addresses of the host (-expose-tcp, -expose-udp). The node answers
+// nothing else.
+//
+// The node identity persists in -dir. On first start it is created from the
+// auth key in -auth-key-file; afterwards the key file is not needed. Without
+// either the program exits instead of waiting for an interactive login.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"tailscale.com/net/netns"
+	"tailscale.com/tsnet"
+)
+
+// stateFileName is where tsnet's default FileStore keeps the node identity.
+const stateFileName = "tailscaled.state"
+
+// udpIdleTimeout ends a UDP association after this long without traffic in
+// either direction.
+const udpIdleTimeout = 5 * time.Minute
+
+const maxUDPDatagram = 65535
+
+// dialer opens connections; *tsnet.Server dials the tailnet and hostDialer the
+// host's network.
+type dialer interface {
+	Dial(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+type hostDialer struct{}
+
+func (hostDialer) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, address)
+}
+
+var defaultLoopback = netip.MustParseAddr("127.0.0.1")
+
+// forward maps a listening address to a target HOST:PORT.
+type forward struct {
+	listen netip.AddrPort
+	target string
+}
+
+// forwardList parses [ADDR:]PORT=HOST:PORT. ADDR must be a loopback address
+// when allowAddr is set, and is not accepted otherwise.
+type forwardList struct {
+	allowAddr bool
+	items     []forward
+}
+
+func (f *forwardList) String() string { return fmt.Sprint(f.items) }
+
+func (f *forwardList) Set(v string) error {
+	listen, target, ok := strings.Cut(v, "=")
+	if !ok {
+		return fmt.Errorf("%q: want [ADDR:]PORT=HOST:PORT", v)
+	}
+	addr, port := defaultLoopback, listen
+	if a, p, err := net.SplitHostPort(listen); err == nil {
+		if !f.allowAddr {
+			return fmt.Errorf("%q: only a port may be given", v)
+		}
+		parsed, err := netip.ParseAddr(a)
+		if err != nil || !parsed.IsLoopback() {
+			return fmt.Errorf("%q: listen address must be loopback", v)
+		}
+		addr, port = parsed, p
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return fmt.Errorf("%q: bad listen port", v)
+	}
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		return fmt.Errorf("%q: bad target: %w", v, err)
+	}
+	f.items = append(f.items, forward{listen: netip.AddrPortFrom(addr, uint16(n)), target: target})
+	return nil
+}
+
+type config struct {
+	dir         string
+	hostname    string
+	authKeyFile string
+	tcp         forwardList
+	udp         forwardList
+	exposeTCP   forwardList
+	exposeUDP   forwardList
+	verbose     bool
+}
+
+func parseFlags() (config, error) {
+	c := config{tcp: forwardList{allowAddr: true}, udp: forwardList{allowAddr: true}}
+	flag.StringVar(&c.dir, "dir", "", "state directory (required)")
+	flag.StringVar(&c.hostname, "hostname", "", "node name in the tailnet (required)")
+	flag.StringVar(&c.authKeyFile, "auth-key-file", "", "auth key for the first login (required; may be absent once enrolled)")
+	flag.Var(&c.tcp, "tcp", "TCP forward [LOOPBACK:]PORT=TAILNETHOST:PORT (repeatable; default address 127.0.0.1)")
+	flag.Var(&c.udp, "udp", "UDP forward [LOOPBACK:]PORT=TAILNETHOST:PORT (repeatable; default address 127.0.0.1)")
+	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
+	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
+	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
+	flag.Parse()
+	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
+		return c, errors.New("-dir, -hostname and -auth-key-file are required")
+	}
+	if flag.NArg() != 0 {
+		return c, fmt.Errorf("unexpected arguments: %v", flag.Args())
+	}
+	return c, nil
+}
+
+// readAuthKey returns the key from the file, or "" when the node is already
+// enrolled and the file is absent.
+func readAuthKey(c config) (string, error) {
+	b, err := os.ReadFile(c.authKeyFile)
+	if err == nil {
+		return strings.TrimSpace(string(b)), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if _, serr := os.Stat(filepath.Join(c.dir, stateFileName)); serr != nil {
+		return "", fmt.Errorf("no identity in %s and no auth key at %s", c.dir, c.authKeyFile)
+	}
+	return "", nil
+}
+
+func main() {
+	c, err := parseFlags()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := run(c); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(c config) error {
+	authKey, err := readAuthKey(c)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return err
+	}
+	// Tailscale pins its control, DERP and WireGuard sockets to the default
+	// route's interface (SO_BINDTODEVICE) to keep them out of its own kernel
+	// routes. A tsnet node installs no kernel routes, and since Linux allows
+	// the option unprivileged, the pinning drops replies that arrive on another
+	// interface, e.g. on a host with Ethernet and Wi-Fi in one subnet.
+	netns.SetEnabled(false)
+	srv := &tsnet.Server{Dir: c.dir, Hostname: c.hostname, AuthKey: authKey}
+	if c.verbose {
+		srv.Logf = log.Printf
+	}
+	defer srv.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	st, err := srv.Up(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			// Stopped by a signal before the node came up.
+			return nil
+		}
+		return err
+	}
+	log.Printf("up as %s %v", c.hostname, st.TailscaleIPs)
+
+	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs))
+	for _, f := range c.tcp.items {
+		ln, err := net.Listen("tcp", f.listen.String())
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		log.Printf("tcp %s -> tailnet %s", f.listen, f.target)
+		go func() { errc <- serveTCP(ctx, srv, ln, f.target) }()
+	}
+	for _, f := range c.udp.items {
+		pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(f.listen))
+		if err != nil {
+			return err
+		}
+		defer pc.Close()
+		log.Printf("udp %s -> tailnet %s", f.listen, f.target)
+		go func() { errc <- serveUDP(ctx, srv, pc, f.target, udpIdleTimeout) }()
+	}
+	for _, f := range c.exposeTCP.items {
+		ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", f.listen.Port()))
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		log.Printf("tailnet tcp :%d -> host %s", f.listen.Port(), f.target)
+		go func() { errc <- serveTCP(ctx, hostDialer{}, ln, f.target) }()
+	}
+	for _, f := range c.exposeUDP.items {
+		for _, ip := range st.TailscaleIPs {
+			network := "udp4"
+			if ip.Is6() {
+				network = "udp6"
+			}
+			pc, err := srv.ListenPacket(network, netip.AddrPortFrom(ip, f.listen.Port()).String())
+			if err != nil {
+				return err
+			}
+			defer pc.Close()
+			log.Printf("tailnet udp %s -> host %s", netip.AddrPortFrom(ip, f.listen.Port()), f.target)
+			go func() { errc <- serveUDP(ctx, hostDialer{}, pc, f.target, udpIdleTimeout) }()
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-errc:
+		return err
+	}
+}
+
+func serveTCP(ctx context.Context, srv dialer, ln net.Listener, target string) error {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func() {
+			defer conn.Close()
+			up, err := srv.Dial(ctx, "tcp", target)
+			if err != nil {
+				log.Printf("tcp %s: %v", target, err)
+				return
+			}
+			defer up.Close()
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); pipe(up, conn) }()
+			go func() { defer wg.Done(); pipe(conn, up) }()
+			wg.Wait()
+		}()
+	}
+}
+
+// pipe copies until EOF and then half-closes the destination so the other
+// direction can still finish.
+func pipe(dst, src net.Conn) {
+	_, _ = io.Copy(dst, src)
+	if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	} else {
+		_ = dst.Close()
+	}
+}
+
+// udpSession is one local client's association with the target.
+type udpSession struct {
+	up          net.Conn
+	idleTimeout time.Duration
+	lastSeen    atomic.Int64
+}
+
+func (s *udpSession) touch() { s.lastSeen.Store(time.Now().UnixNano()) }
+
+func (s *udpSession) idle() bool {
+	return time.Since(time.Unix(0, s.lastSeen.Load())) >= s.idleTimeout
+}
+
+func serveUDP(ctx context.Context, srv dialer, pc net.PacketConn, target string, idleTimeout time.Duration) error {
+	var mu sync.Mutex
+	// Keyed by the client address's string form: tsnet and the host stack
+	// return different net.Addr types.
+	sessions := map[string]*udpSession{}
+	buf := make([]byte, maxUDPDatagram)
+	for {
+		n, client, err := pc.ReadFrom(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		mu.Lock()
+		key := client.String()
+		s := sessions[key]
+		if s == nil {
+			up, err := srv.Dial(ctx, "udp", target)
+			if err != nil {
+				mu.Unlock()
+				log.Printf("udp %s: %v", target, err)
+				continue
+			}
+			s = &udpSession{up: up, idleTimeout: idleTimeout}
+			s.touch()
+			sessions[key] = s
+			go func() {
+				relayReplies(pc, client, s)
+				mu.Lock()
+				delete(sessions, key)
+				mu.Unlock()
+			}()
+		}
+		mu.Unlock()
+		s.touch()
+		if _, err := s.up.Write(buf[:n]); err != nil {
+			log.Printf("udp %s: %v", target, err)
+		}
+	}
+}
+
+// relayReplies sends the target's datagrams back to the client until the
+// association has been idle for its timeout or the connection fails.
+func relayReplies(pc net.PacketConn, client net.Addr, s *udpSession) {
+	defer s.up.Close()
+	buf := make([]byte, maxUDPDatagram)
+	for {
+		_ = s.up.SetReadDeadline(time.Now().Add(s.idleTimeout))
+		n, err := s.up.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && !s.idle() {
+				continue
+			}
+			return
+		}
+		s.touch()
+		if _, err := pc.WriteTo(buf[:n], client); err != nil {
+			return
+		}
+	}
+}
