@@ -1,25 +1,28 @@
 diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
-index 014611a..0df4773 100644
+index 014611a..2af30b4 100644
 --- a/ipn/ipnlocal/local.go
 +++ b/ipn/ipnlocal/local.go
-@@ -3787,6 +3787,12 @@ func (b *LocalBackend) setFilter(f *filter.Filter) {
+@@ -3787,6 +3787,14 @@ func (b *LocalBackend) setFilter(f *filter.Filter) {
  	}
  }
  
-+// exitNodePrivateRanges keeps the IPv4 private ranges (RFC 1918) in the
-+// default route an exit node offers, so its clients reach the private
-+// networks the host routes into. The exit node's own LAN is still removed.
-+// Added by nix-config's tsnet-forward patch.
++// exitNodePrivateRanges keeps the IPv4 private ranges (RFC 1918) and the
++// Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48, which every tailnet
++// shares) in the default route an exit node offers, so its clients reach the
++// private networks and other tailnets the host routes into. The exit node's
++// own LAN, link-local and multicast are still removed. Added by nix-config's
++// tsnet-forward patch.
 +var exitNodePrivateRanges = envknob.RegisterBool("TS_EXIT_NODE_PRIVATE_RANGES")
 +
  var removeFromDefaultRoute = []netip.Prefix{
  	// RFC1918 LAN ranges
  	netip.MustParsePrefix("192.168.0.0/16"),
-@@ -3909,6 +3915,9 @@ func shrinkDefaultRoute(route netip.Prefix, localInterfaceRoutes *netipx.IPSet,
+@@ -3909,6 +3917,10 @@ func shrinkDefaultRoute(route netip.Prefix, localInterfaceRoutes *netipx.IPSet,
  	}
  
  	for _, pfx := range removeFromDefaultRoute {
-+		if exitNodePrivateRanges() && pfx.Addr().Is4() && pfx.Addr().IsPrivate() {
++		if exitNodePrivateRanges() && (pfx.Addr().Is4() && pfx.Addr().IsPrivate() ||
++			pfx == tsaddr.CGNATRange() || pfx == tsaddr.TailscaleULARange()) {
 +			continue
 +		}
  		b.RemovePrefix(pfx)

@@ -10,7 +10,7 @@ buildGoModule {
   modPostBuild = ''
     patch -p1 -d vendor/tailscale.com < ${./exit-node-private-ranges.patch}
   '';
-  vendorHash = "sha256-mvwyp2m9vuHGPu2IUgWzk8mNChzvqw+qLKJy3GhKZ6Q=";
+  vendorHash = "sha256-cajWiVCV0DuGbwbvnrp2IrSKHLX+exM8/ZSoFUeN4ks=";
   env.CGO_ENABLED = 0;
   meta.mainProgram = "tsnet-forward";
 }

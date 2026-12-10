@@ -3,8 +3,8 @@
 // (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
 // them to addresses of the host (-expose-tcp, -expose-udp). With -exit-node it
 // also offers itself as an exit node for TCP, relaying flows to any address
-// the host reaches, private ranges included with -exit-node-private-ranges
-// (a patch to Tailscale); with -advertise-route it relays TCP to the given subnets,
+// the host reaches, private and Tailscale ranges included with
+// -exit-node-private-ranges (a patch to Tailscale); with -advertise-route it relays TCP to the given subnets,
 // which an exit node does not carry when they are private. The node answers
 // nothing else.
 //
@@ -40,8 +40,9 @@ import (
 )
 
 // exitNodePrivateRangesKnob is the setting that exit-node-private-ranges.patch
-// adds to Tailscale: an exit node then keeps the RFC 1918 ranges in its default
-// route instead of stripping them.
+// adds to Tailscale: an exit node then keeps the RFC 1918 ranges and the
+// Tailscale ranges (100.64.0.0/10, fd7a:115c:a1e0::/48, which other tailnets
+// use too) in its default route instead of stripping them.
 const exitNodePrivateRangesKnob = "TS_EXIT_NODE_PRIVATE_RANGES"
 
 // stateFileName is where tsnet's default FileStore keeps the node identity.
@@ -154,7 +155,7 @@ func parseFlags() (config, error) {
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
 	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node; TCP only, to any address the host reaches")
-	flag.BoolVar(&c.exitPrivate, "exit-node-private-ranges", false, "with -exit-node, carry the IPv4 private ranges (RFC 1918) too, except the host's own LANs")
+	flag.BoolVar(&c.exitPrivate, "exit-node-private-ranges", false, "with -exit-node, carry the IPv4 private ranges (RFC 1918) and the Tailscale ranges of other tailnets too, except the host's own LANs")
 	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP to it (repeatable); exit nodes do not carry private ranges")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()

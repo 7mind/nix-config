@@ -173,11 +173,14 @@ in
       withdraws the advertisement'';
     exitNodePrivateRanges = lib.mkEnableOption ''
       carrying the IPv4 private ranges (10.0.0.0/8, 172.16.0.0/12,
-      192.168.0.0/16) through the exit node too, so its clients reach the
-      private networks the host routes into (corporate VPNs and the like).
-      Tailscale strips them from an exit node's default route; a patch to the
-      Tailscale built into tsnet-forward keeps them. The host's own LANs stay
-      excluded. Needs exitNode'';
+      192.168.0.0/16) and the Tailscale ranges (100.64.0.0/10,
+      fd7a:115c:a1e0::/48) through the exit node too, so its clients reach the
+      private networks and the other tailnets the host routes into (corporate
+      VPNs and the like). Tailscale strips them from an exit node's default
+      route; a patch to the Tailscale built into tsnet-forward keeps them. The
+      host's own LANs stay excluded. Every tailnet uses the same Tailscale
+      ranges, so an address that is also a node of the client's own tailnet
+      goes to that node, not through the exit node. Needs exitNode'';
     advertiseRoutes = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
