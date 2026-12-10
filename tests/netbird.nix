@@ -42,8 +42,12 @@ let
   desktop = evaluate true { };
   disabledDesktop = evaluate true { smind.net.netbird.enable = false; };
   disabledGraphical = evaluate false { services.xserver.enable = true; };
+  enabledDesktop = evaluate true { smind.net.netbird.enable = true; };
   enabledHeadless = evaluate false { smind.net.netbird.enable = true; };
-  desktopWithoutUI = evaluate true { services.netbird.ui.enable = false; };
+  desktopWithoutUI = evaluate true {
+    smind.net.netbird.enable = true;
+    services.netbird.ui.enable = false;
+  };
   headlessWithUI = evaluate false {
     smind.net.netbird.enable = true;
     services.netbird.ui.enable = true;
@@ -57,7 +61,7 @@ let
   tailscaleBaseline = evaluate false {
     services.tailscale = { enable = true; useRoutingFeatures = "client"; };
   };
-  enabled = [ desktop enabledHeadless desktopWithoutUI headlessWithUI customized ];
+  enabled = [ enabledDesktop enabledHeadless desktopWithoutUI headlessWithUI customized ];
   client = config: config.services.netbird.clients.default;
   wrapper = config: (client config).wrapper;
   noEnrollment = config:
@@ -76,19 +80,19 @@ assert lib.assertMsg (builtins.all (config:
   && config.services.netbird.clients == { }
   && !(config.systemd.services ? netbird)
   && !(builtins.elem "wt0" config.systemd.network.wait-online.ignoredInterfaces)
-) [ headless disabledDesktop disabledGraphical ]) "Headless defaults and explicit desktop opt-out must not create a NetBird client";
+) [ headless desktop disabledDesktop disabledGraphical ]) "Classification defaults and explicit desktop opt-out must not create a NetBird client";
 assert lib.assertMsg (disabledGraphical.services.netbird.ui.enable
   && !(builtins.any (package: lib.hasInfix "netbird" package.name) disabledGraphical.environment.systemPackages))
   "Native UI defaults on a disabled graphical host must not install NetBird wrappers";
-assert lib.assertMsg (desktop.smind.net.netbird.enable && desktop.services.netbird.enable
-  && desktop.services.netbird.ui.enable && (client desktop).ui.enable)
-  "Desktop classification must enable the native client and desktop UI by default";
+assert lib.assertMsg (enabledDesktop.smind.net.netbird.enable && enabledDesktop.services.netbird.enable
+  && enabledDesktop.services.netbird.ui.enable && (client enabledDesktop).ui.enable)
+  "Explicit desktop opt-in must enable the native client and desktop UI";
 assert lib.assertMsg (enabledHeadless.services.netbird.enable && !enabledHeadless.services.netbird.ui.enable)
   "Explicit headless opt-in must enable the client without UI";
 assert lib.assertMsg (!desktopWithoutUI.services.netbird.ui.enable && headlessWithUI.services.netbird.ui.enable)
   "Explicit native UI enable/disable must override classification defaults";
-assert lib.assertMsg ((client desktop).interface == "wt0" && (client desktop).port == 51820
-  && (client desktop).name == "netbird" && !(client desktop).hardened)
+assert lib.assertMsg ((client enabledDesktop).interface == "wt0" && (client enabledDesktop).port == 51820
+  && (client enabledDesktop).name == "netbird" && !(client enabledDesktop).hardened)
   "Native single-client convenience defaults must remain intact";
 assert lib.assertMsg (builtins.all (config:
   config.systemd.services.netbird.serviceConfig.ExecStart == "${lib.getExe (wrapper config)} service run"
@@ -105,16 +109,16 @@ assert lib.assertMsg ((client customized).interface == "nb-test" && (client cust
 assert lib.assertMsg (builtins.all (config:
   config.services.netbird.useRoutingFeatures == "none"
   && config.networking.firewall.checkReversePath == headless.networking.firewall.checkReversePath
-) [ desktop enabledHeadless ]) "NetBird must not enable routing features or relax reverse-path filtering";
-assert lib.assertMsg (!desktop.services.tailscale.enable
+) [ enabledDesktop enabledHeadless ]) "NetBird must not enable routing features or relax reverse-path filtering";
+assert lib.assertMsg (!enabledDesktop.services.tailscale.enable
   && customized.services.tailscale.enable
   && customized.services.tailscale.useRoutingFeatures == tailscaleBaseline.services.tailscale.useRoutingFeatures
   && customized.systemd.services.tailscaled.serviceConfig == tailscaleBaseline.systemd.services.tailscaled.serviceConfig)
   "NetBird must leave both disabled and explicitly enabled Tailscale configurations untouched";
 pkgs.runCommand "netbird-module" { } ''
-  test "$(${wrapper desktop}/bin/netbird status)" = 'wt0:51820:status'
+  test "$(${wrapper enabledDesktop}/bin/netbird status)" = 'wt0:51820:status'
   test "$(${wrapper customized}/bin/netbird status)" = 'nb-test:51842:status'
-  for desktopWrapper in ${wrapper desktop} ${wrapper headlessWithUI}; do
+  for desktopWrapper in ${wrapper enabledDesktop} ${wrapper headlessWithUI}; do
     test -x "$desktopWrapper/bin/netbird-ui"
     test "$("$desktopWrapper/bin/netbird-ui" status)" = '--daemon-addr=unix:///var/run/netbird/sock status'
     grep -Fx 'Exec=netbird-ui' "$desktopWrapper/share/applications/netbird.desktop"

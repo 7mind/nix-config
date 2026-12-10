@@ -4,10 +4,7 @@ let
   cfg = config.smind.net.netbird;
 in
 {
-  options.smind.net.netbird.enable = lib.mkEnableOption "NetBird client service" // {
-    default = config.smind.isDesktop;
-    defaultText = lib.literalExpression "config.smind.isDesktop";
-  };
+  options.smind.net.netbird.enable = lib.mkEnableOption "NetBird client service";
 
   config = lib.mkIf cfg.enable {
     services.netbird = {
