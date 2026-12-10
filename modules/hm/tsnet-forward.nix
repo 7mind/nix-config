@@ -12,8 +12,8 @@
 # - shellHosts: reach tailnet hosts over SSH, Eternal Terminal, tssh (UDP)
 #   and mosh, each on its own loopback address with one port layout
 #   (shellPorts), with an SSH alias per host and pinned host keys;
-# - exposeShell: serve those protocols on this node, with a per-user
-#   Eternal Terminal server on loopback.
+# - exposeShell: serve those protocols on this node, using a per-user
+#   Eternal Terminal server on loopback or existing host services.
 let
   cfg = config.smind.hm.tsnetForward;
   package = pkgs.callPackage ../../pkg/tsnet-forward { };
@@ -152,7 +152,13 @@ in
       tsshd = lib.mkOption {
         type = portRangeType;
         default = { from = 61000; to = 61009; };
-        description = "UDP ports of tsshd, forwarded and exposed alike; above the kernel's ephemeral range.";
+        description = "UDP ports forwarded to remote tsshd servers; above the kernel's ephemeral range.";
+      };
+      exposeTsshd = lib.mkOption {
+        type = portRangeType;
+        default = ports.tsshd;
+        defaultText = lib.literalExpression "config.smind.hm.tsnetForward.shellPorts.tsshd";
+        description = "UDP ports exposed for the local tsshd, if different from the forwarded ports.";
       };
       mosh = lib.mkOption {
         type = portRangeType;
@@ -195,8 +201,18 @@ in
       '';
     };
     exposeShell = lib.mkEnableOption ''
-      serving SSH (port 22), Eternal Terminal (2022, a per-user etserver on
-      127.0.0.1), tsshd and mosh (shellPorts) on this node'';
+      serving SSH (port 22), Eternal Terminal (2022), tsshd and mosh
+      (shellPorts) on this node, forwarded to 127.0.0.1'';
+    shellServer = lib.mkOption {
+      type = lib.types.enum [ "managed" "existing" ];
+      default = "managed";
+      description = ''
+        How exposeShell provides the shell tools and Eternal Terminal server.
+        Managed installs the tools and starts a per-user etserver. Existing
+        relies on the host's tools and etserver already listening on port 2022.
+        Both modes rely on the host's SSH server.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -267,8 +283,11 @@ in
         exposeUdp = lib.listToAttrs (map (port: lib.nameValuePair "udp-${toString port}" {
           inherit port;
           target = "127.0.0.1:${toString port}";
-        }) shellUdpPorts);
+        }) (range ports.exposeTsshd ++ range ports.mosh));
       };
+    })
+
+    (lib.mkIf (cfg.exposeShell && cfg.shellServer == "managed") {
       # tsshd, etterminal and mosh-server are started over SSH and must be on
       # the login PATH.
       home.packages = [ pkgs.eternal-terminal pkgs.tsshd pkgs.mosh ];

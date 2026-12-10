@@ -38,10 +38,29 @@ let
       }
     ];
   };
+  existing = (home.extendModules {
+    modules = [ {
+      smind.hm.tsnetForward = {
+        shellServer = "existing";
+        shellPorts.exposeTsshd = { from = 61010; to = 61019; };
+        exposeTcp.dns = { port = 53; target = "192.0.2.1:53"; };
+        exposeUdp.dns = { port = 53; target = "192.0.2.1:53"; };
+      };
+    } ];
+  }).config;
   sshConfig = pkgs.writeText "tsnet-forward-ssh.config" home.config.home.file.".ssh/config".text;
-  execStart = pkgs.lib.concatStringsSep " " (pkgs.lib.toList home.config.systemd.user.services.tsnet-forward.Service.ExecStart);
+  execStartFor = config: pkgs.lib.concatStringsSep " " (pkgs.lib.toList config.systemd.user.services.tsnet-forward.Service.ExecStart);
+  execStart = execStartFor home.config;
   argsFile = pkgs.writeText "tsnet-forward-args" (builtins.concatStringsSep "\n" (pkgs.lib.splitString " " execStart));
+  existingHas = flag: target: pkgs.lib.hasInfix " ${flag} ${target} " " ${execStartFor existing} ";
 in
+assert home.config.systemd.user.services ? etserver;
+assert !(existing.systemd.user.services ? etserver);
+assert !(builtins.elem pkgs.eternal-terminal existing.home.packages);
+assert builtins.all (existingHas "-expose-tcp") [ "22=127.0.0.1:22" "2022=127.0.0.1:2022" "53=192.0.2.1:53" ];
+assert builtins.all (existingHas "-expose-udp") [ "60000=127.0.0.1:60000" "61010=127.0.0.1:61010" "61019=127.0.0.1:61019" "53=192.0.2.1:53" ];
+assert !(existingHas "-expose-udp" "61000=127.0.0.1:61000");
+assert existingHas "-udp" "127.0.0.2:61000=100.64.0.1:61000";
 # Behavioral-Effectual-GoodCommunication: OpenSSH parses the generated aliases
 # and the real binary parses the generated command line.
 pkgs.runCommand "tsnet-forward-module" { nativeBuildInputs = [ pkgs.openssh ]; } ''
