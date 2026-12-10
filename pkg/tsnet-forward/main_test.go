@@ -338,3 +338,14 @@ func TestAdvertisedRoutes(t *testing.T) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+// The patched Tailscale reads the knob that the flag sets.
+func TestExitNodePrivateRangesKnobIsPatchedIn(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("vendor", "tailscale.com", "ipn", "ipnlocal", "local.go"))
+	if err != nil {
+		t.Skipf("no vendored Tailscale here: %v", err)
+	}
+	if !strings.Contains(string(src), `envknob.RegisterBool("`+exitNodePrivateRangesKnob+`")`) {
+		t.Fatal("exit-node-private-ranges.patch is not applied to the vendored Tailscale")
+	}
+}

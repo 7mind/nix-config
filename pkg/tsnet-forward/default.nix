@@ -6,7 +6,11 @@ buildGoModule {
     src = ./.;
     filter = path: _: builtins.elem (baseNameOf path) [ "go.mod" "go.sum" "main.go" "main_test.go" ];
   };
-  vendorHash = "sha256-R4DhYfEhBNUHEP4zjUDIYY3NTPHSbHAWuQTlfRMIJ/A=";
+  # An exit node keeps the RFC 1918 ranges on request (-exit-node-private-ranges).
+  modPostBuild = ''
+    patch -p1 -d vendor/tailscale.com < ${./exit-node-private-ranges.patch}
+  '';
+  vendorHash = "sha256-mvwyp2m9vuHGPu2IUgWzk8mNChzvqw+qLKJy3GhKZ6Q=";
   env.CGO_ENABLED = 0;
   meta.mainProgram = "tsnet-forward";
 }

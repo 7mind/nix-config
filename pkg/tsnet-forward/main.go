@@ -3,7 +3,8 @@
 // (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
 // them to addresses of the host (-expose-tcp, -expose-udp). With -exit-node it
 // also offers itself as an exit node for TCP, relaying flows to any address
-// the host reaches; with -advertise-route it relays TCP to the given subnets,
+// the host reaches, private ranges included with -exit-node-private-ranges
+// (a patch to Tailscale); with -advertise-route it relays TCP to the given subnets,
 // which an exit node does not carry when they are private. The node answers
 // nothing else.
 //
@@ -31,11 +32,17 @@ import (
 	"syscall"
 	"time"
 
+	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
 )
+
+// exitNodePrivateRangesKnob is the setting that exit-node-private-ranges.patch
+// adds to Tailscale: an exit node then keeps the RFC 1918 ranges in its default
+// route instead of stripping them.
+const exitNodePrivateRangesKnob = "TS_EXIT_NODE_PRIVATE_RANGES"
 
 // stateFileName is where tsnet's default FileStore keeps the node identity.
 const stateFileName = "tailscaled.state"
@@ -132,6 +139,7 @@ type config struct {
 	exposeTCP   forwardList
 	exposeUDP   forwardList
 	exitNode    bool
+	exitPrivate bool
 	subnets     prefixList
 	verbose     bool
 }
@@ -146,11 +154,15 @@ func parseFlags() (config, error) {
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
 	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node; TCP only, to any address the host reaches")
+	flag.BoolVar(&c.exitPrivate, "exit-node-private-ranges", false, "with -exit-node, carry the IPv4 private ranges (RFC 1918) too, except the host's own LANs")
 	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP to it (repeatable); exit nodes do not carry private ranges")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()
 	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
 		return c, errors.New("-dir, -hostname and -auth-key-file are required")
+	}
+	if c.exitPrivate && !c.exitNode {
+		return c, errors.New("-exit-node-private-ranges needs -exit-node")
 	}
 	if flag.NArg() != 0 {
 		return c, fmt.Errorf("unexpected arguments: %v", flag.Args())
@@ -198,6 +210,10 @@ func run(c config) error {
 	// the option unprivileged, the pinning drops replies that arrive on another
 	// interface, e.g. on a host with Ethernet and Wi-Fi in one subnet.
 	netns.SetEnabled(false)
+	if c.exitPrivate {
+		// Read by the patched shrinkDefaultRoute when the filter is built.
+		envknob.Setenv(exitNodePrivateRangesKnob, "true")
+	}
 	srv := &tsnet.Server{Dir: c.dir, Hostname: c.hostname, AuthKey: authKey}
 	if c.verbose {
 		srv.Logf = log.Printf
@@ -228,7 +244,7 @@ func run(c config) error {
 		defer srv.RegisterFallbackTCPHandler(exitTCPHandler(ctx, hostDialer{}, st.TailscaleIPs))()
 	}
 	if c.exitNode {
-		log.Printf("offering exit node (TCP); the tailnet admin must approve its routes")
+		log.Printf("offering exit node (TCP, private ranges: %v); the tailnet admin must approve its routes", c.exitPrivate)
 	}
 	if len(c.subnets) > 0 {
 		log.Printf("advertising subnet routes %v (TCP); the tailnet admin must approve them", []netip.Prefix(c.subnets))

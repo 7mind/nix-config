@@ -171,6 +171,13 @@ in
       host reaches, including its LANs and any networks the host is routed
       into. The tailnet admin must approve the exit routes. Turning it off
       withdraws the advertisement'';
+    exitNodePrivateRanges = lib.mkEnableOption ''
+      carrying the IPv4 private ranges (10.0.0.0/8, 172.16.0.0/12,
+      192.168.0.0/16) through the exit node too, so its clients reach the
+      private networks the host routes into (corporate VPNs and the like).
+      Tailscale strips them from an exit node's default route; a patch to the
+      Tailscale built into tsnet-forward keeps them. The host's own LANs stay
+      excluded. Needs exitNode'';
     advertiseRoutes = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -191,6 +198,10 @@ in
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
     {
+      assertions = [{
+        assertion = cfg.exitNodePrivateRanges -> cfg.exitNode;
+        message = "smind.hm.tsnetForward.exitNodePrivateRanges needs exitNode.";
+      }];
       systemd.user.services.tsnet-forward = {
         Unit = {
           Description = "Userspace Tailscale node ${cfg.hostname} with loopback forwards";
@@ -204,6 +215,7 @@ in
             "-hostname ${lib.escapeShellArg cfg.hostname}"
             "-auth-key-file ${lib.escapeShellArg cfg.authKeyFile}"
           ] ++ lib.optional cfg.exitNode "-exit-node"
+            ++ lib.optional cfg.exitNodePrivateRanges "-exit-node-private-ranges"
             ++ map (route: "-advertise-route ${route}") cfg.advertiseRoutes
             ++ forwardArgs "tcp" cfg.tcp ++ forwardArgs "udp" cfg.udp
             ++ exposeArgs "expose-tcp" cfg.exposeTcp ++ exposeArgs "expose-udp" cfg.exposeUdp);
