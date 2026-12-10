@@ -48,11 +48,15 @@ let
             self.wfile.write(body)
     http.server.HTTPServer((sys.argv[2], int(sys.argv[3])), Handler).serve_forever()
   '';
-  profile = "/home/browser/.config/BraveSoftware/Brave-Browser-NetBird";
-  # Takes the instance lock the way the launcher of the given namespace does.
+  profileRoot = "/home/browser/.local/share/nslaunch/profiles/legacy";
+  profileSuffix = ".config/BraveSoftware/Brave-Browser";
+  legacyProfile = "/home/browser/.config/BraveSoftware/Brave-Browser-NetBird";
   holdInstance = pkgs.writeShellScript "isolated-instance-holder" ''
-    source ${../pkg/nslaunch/brave-isolated-instance.sh}
-    acquire_isolated_instance_lock ${profile} "$1" "$$"
+    set -euo pipefail
+    exec 9>>${profileRoot}/active.lock
+    flock -x 9
+    printf '%s %s\n' "$(stat -Lc %i "/run/netns/$1")" "$(stat -Lc %d:%i /run/probe-runtime/nslaunch/legacy/tmp)" >${profileRoot}/active.lock
+    flock -s 9
     exec sleep 600
   '';
   # The namespaced tailscaled is not enrolled in this test, so the exit path is
@@ -110,6 +114,11 @@ pkgs.testers.runNixOSTest {
         slot = 0;
         ts = { authKeyFile = "/var/lib/tailscale-brave/authkey"; exitNode = "test-exit"; };
         brave.package = browserProbe;
+        apps.probe = {
+          package = browserProbe;
+          name = "Sandbox Probe";
+          icon = "utilities-terminal";
+        };
       };
       other = {
         user = "browser";
@@ -135,7 +144,8 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("tailscaled-brave.service")
     machine.wait_for_unit("tailscaled.service")
     run = "runuser -u browser -- nslaunch ts legacy "
-    launch = run + "brave"
+    isolated = "runuser -u browser -- env XDG_RUNTIME_DIR=/run/probe-runtime nslaunch ts legacy "
+    launch = isolated + "brave"
     other = "runuser -u browser -- nslaunch ts other "
     curl = "${pkgs.curl}/bin/curl --noproxy '*' --max-time 4 --silent --show-error --fail"
     raw = "ip netns exec tsbrave runuser -u browser -- "
@@ -165,10 +175,35 @@ pkgs.testers.runNixOSTest {
     machine.succeed("runuser -u browser -- ssh -G example.test | grep -Fx 'controlpath /tmp/host-ssh.sock'")
     machine.succeed(run + "ssh -G example.test | grep -q '^hostname example.test$'")
     machine.fail(run + "ssh -G example.test | grep -Fx 'controlpath /tmp/host-ssh.sock'")
+
+    machine.succeed("install -d -o browser -g users -m 0700 /run/probe-runtime")
+    app = isolated + "probe "
+    check = json.loads(machine.succeed(app + "'argument with spaces'"))
+    assert check["uid"] == 1000 and check["netns"] == namespace, check
+    assert check["args"] == ["argument with spaces"], check
+    assert "nameserver 100.100.100.100" in check["resolv"] and len(check["blocked"]) == 4, check
+    machine.succeed(app + "--probe-command /bin/sh -c 'test \"$HOME\" = /home/sandbox && test ! -e /home/browser/.ssh/config && touch profile-marker'")
+    machine.succeed("test -f /home/browser/.local/share/nslaunch/profiles/legacy/home/profile-marker")
+    machine.succeed("grep -Eq '^Exec=.* ts legacy probe %U$' /run/current-system/sw/share/applications/nslaunch-ts-legacy-probe.desktop")
+    enter = "/run/wrappers/bin/nslaunch-enter-netns"
+    machine.fail(f"runuser -u nobody -- {enter} tsbrave ${pkgs.coreutils}/bin/true")
+    machine.fail(f"runuser -u browser -- {enter} unknown ${pkgs.coreutils}/bin/true")
+    machine.fail(f"{enter} tsbrave ${pkgs.coreutils}/bin/true")
+    privileges = machine.succeed(f"runuser -u browser -- {enter} tsbrave ${pkgs.coreutils}/bin/cat /proc/self/status")
+    fields = dict(line.split(':', 1) for line in privileges.splitlines() if ':' in line)
+    assert all(int(fields[key], 16) == 0 for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')), fields
+    assert fields['NoNewPrivs'].strip() == '1', fields
     machine.fail("runuser -u browser -- nslaunch ts missing true")
     machine.fail("runuser -u browser -- nslaunch nb legacy true")
     machine.fail("nslaunch ts legacy true")
-    machine.succeed("nsmaint ts legacy status --json | grep -q BackendState")
+    root_status = json.loads(machine.succeed("nsmaint ts legacy status --json"))
+    owner_control = "runuser -u browser -- nsmaint ts legacy desktop "
+    result = json.loads(machine.succeed(owner_control + "status"))["status"]
+    assert result["state"] == root_status["BackendState"], result
+    assert result["exit"] is None and result["defaultExit"] == "test-exit", result
+    machine.fail("runuser -u nobody -- nsmaint ts legacy desktop status")
+    status, output = machine.execute(owner_control + "connect")
+    assert status != 0 and "check enrollment" in json.loads(output)["error"], output
 
     # Enrollment without a readable key file fails and says so; the exit node
     # reconciliation stays pending until the client is enrolled.
@@ -186,9 +221,20 @@ pkgs.testers.runNixOSTest {
     host_dns = machine.succeed("cat /etc/resolv.conf")
     host_rules = machine.succeed("ip -4 rule show")
 
+    legacy_profile = "${legacyProfile}"
+    migrated_profile = "${profileRoot}/home/${profileSuffix}"
+    machine.succeed(f"runuser -u browser -- sh -c 'mkdir -p {legacy_profile}; printf old-data > {legacy_profile}/Local\\ State'")
+    status, output = machine.execute(launch + " 2>&1")
+    assert status != 0 and "nsmaint migrate-brave legacy" in output, output
+    machine.fail(f"test -e {migrated_profile}")
+    machine.fail("nsmaint migrate-brave legacy")
+    machine.succeed("runuser -u browser -- nsmaint migrate-brave legacy")
+    machine.succeed(f"cmp '{legacy_profile}/Local State' '{migrated_profile}/Local State'")
+    machine.fail("runuser -u browser -- nsmaint migrate-brave legacy")
+
     record = json.loads(machine.succeed(launch + " 'https://example.test/a b'"))
     assert record["uid"] == 1000
-    assert record["args"][0] == "--user-data-dir=${profile}"
+    assert record["args"][0] == "--user-data-dir=/home/sandbox/${profileSuffix}"
     assert "--class=brave-tailscale" in record["args"]
     assert record["args"][-1] == "https://example.test/a b"
     assert record["netns"] == namespace
@@ -203,30 +249,39 @@ pkgs.testers.runNixOSTest {
     # The profile is shared with the other isolated instance: a launch must not
     # be forwarded to an instance of another namespace. That instance is
     # simulated by taking the lock its launcher takes.
-    lock = "${profile}/.isolated-instance.lock"
+    lock = "${profileRoot}/active.lock"
     free = "flock -n " + lock + " true"
     machine.wait_until_succeeds(free)
     machine.succeed("ip netns add nbbrave")
     machine.execute("ip netns exec nbbrave ${holdInstance} nbbrave >/run/held-nbbrave.log 2>&1 & echo $! >/run/held-nbbrave.pid")
-    machine.wait_until_succeeds("grep -qx \"$(stat -L -c %i /run/netns/nbbrave)\" " + lock)
+    machine.wait_until_succeeds("grep -q \"^$(stat -L -c %i /run/netns/nbbrave) \" " + lock)
     machine.fail(free)
-    status, output = machine.execute(launch + " 2>&1")
-    assert status != 0 and "outside the tsbrave namespace" in output, output
+    machine.succeed("install -d -o browser -g users -m 0700 /run/other-probe-runtime")
+    status, output = machine.execute(launch.replace("/run/probe-runtime", "/run/other-probe-runtime") + " 2>&1")
+    assert status != 0 and "close apps using the other VPN" in output, output
     machine.succeed("kill $(cat /run/held-nbbrave.pid)")
     machine.wait_until_succeeds(free)
     # An instance of the requested namespace may receive the launch.
     machine.execute("ip netns exec tsbrave ${holdInstance} tsbrave >/run/held-tsbrave.log 2>&1 & echo $! >/run/held-tsbrave.pid")
-    machine.wait_until_succeeds("grep -qx \"$(stat -L -c %i /run/netns/tsbrave)\" " + lock)
+    machine.wait_until_succeeds("grep -q \"^$(stat -L -c %i /run/netns/tsbrave) \" " + lock)
     assert json.loads(machine.succeed(launch))["netns"] == namespace
+    status, output = machine.execute(launch.replace("/run/probe-runtime", "/run/other-probe-runtime") + " 2>&1")
+    assert status != 0 and "other VPN or desktop runtime" in output, output
     machine.succeed("kill $(cat /run/held-tsbrave.pid)")
     machine.wait_until_succeeds(free)
     # A real launch holds the lock until its browser is gone, and a second
     # launch in the same namespace is forwarded to it.
     machine.execute(launch + " --probe-command ${pkgs.coreutils}/bin/sleep 60 >/run/held-launch.log 2>&1 &")
     machine.wait_until_fails(free, timeout=60)
+    inventory = "runuser -u browser -- env XDG_RUNTIME_DIR=/run/probe-runtime nsmaint desktop-apps"
+    machine.wait_until_succeeds(inventory + " | grep -q Brave")
+    assert json.loads(machine.succeed(inventory)) == [{"profile": "legacy", "backend": "ts", "app": "Brave"}]
+    declarations = json.loads(machine.succeed("runuser -u browser -- nsmaint desktop-profiles"))
+    assert {(item["name"], item["tailscale"]) for item in declarations} == {("legacy", True), ("other", True)}
     assert json.loads(machine.succeed(launch))["netns"] == namespace
     machine.execute("pkill -u browser -f -- '--probe-command' || true")
     machine.wait_until_succeeds(free, timeout=60)
+    assert json.loads(machine.succeed(inventory)) == []
 
     machine.succeed("systemctl stop tailscaled-brave.service")
     machine.fail(launch)
@@ -249,6 +304,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds("ip netns exec tsbrave ss -ltn | grep -q '127.0.0.1:8081'")
     machine.wait_until_succeeds("ip netns exec exit ss -ltn | grep -q '198.51.100.10:8080'")
     machine.succeed(run + curl + " http://exit.test:8080 | grep -qx exit")
+    machine.succeed(app + "--probe-command " + curl + " http://exit.test:8080 | grep -qx exit")
     machine.succeed(launch + " --probe-command " + curl + " http://198.51.100.10:8080 | grep -qx exit")
     machine.fail(other + curl + " http://198.51.100.10:8080")
     machine.fail(launch + " --probe-command " + curl + " http://127.0.0.1:8081")
@@ -261,6 +317,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("ip -n tsbrave route replace default via 10.205.0.1")
     machine.succeed(root + curl + " http://198.51.100.10:8080 | grep -qx direct")
     machine.fail(launch + " --probe-command " + curl + " http://198.51.100.10:8080")
+    machine.fail(app + "--probe-command " + curl + " http://198.51.100.10:8080")
     status, output = machine.execute(launch + " --probe-command " + dns_lookup + " 2>&1")
     assert status != 0 and "socket.gaierror" in output
     machine.succeed("ip -n tsbrave route replace default dev ts-brave")

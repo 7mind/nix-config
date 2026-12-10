@@ -9,6 +9,10 @@ let
   exitNodeService = "${state}-exit-node";
   statePath = "/var/lib/${state}";
   socketPath = "/run/${state}/tailscaled.sock";
+  control = "nslaunch-control-${namespace}";
+  controlPath = "/run/nslaunch-control/${namespace}.sock";
+  controlLock = "/run/${state}/nsmaint.lock";
+  controlScript = ../../pkg/nslaunch/tailscale-control.py;
   hostname = "${config.networking.hostName}-${if legacy then "brave" else profileName}";
   enroll = pkgs.writeShellApplication {
     name = enrollService;
@@ -25,7 +29,7 @@ let
         exit 1
       fi
       backend_state=$(tailscale --socket="$socket" status --json | jq -r .BackendState)
-      if [[ $backend_state == Running ]]; then
+      if [[ $backend_state == Running || $backend_state == Stopped ]]; then
         exit 0
       fi
       if [[ ! -r $key_file ]]; then
@@ -39,17 +43,27 @@ let
   };
   exitNode = pkgs.writeShellApplication {
     name = exitNodeService;
-    runtimeInputs = [ pkgs.tailscale pkgs.jq ];
+    runtimeInputs = [ pkgs.tailscale pkgs.jq pkgs.util-linux ];
     text = ''
       socket=${lib.escapeShellArg socketPath}
       if [[ ! -S $socket ]]; then
         echo "The namespaced Tailscale daemon socket $socket is not available." >&2
         exit 75
       fi
+      exec 9>>${lib.escapeShellArg controlLock}
+      flock -w 10 9
       backend_state=$(tailscale --socket="$socket" status --json | jq -r .BackendState)
       if [[ $backend_state != Running ]]; then
-        echo "The namespaced Tailscale client is not enrolled yet." >&2
+        echo "The namespaced Tailscale client is not connected." >&2
         exit 75
+      fi
+      if [[ $# == 0 ]]; then
+        prefs=$(tailscale --socket="$socket" debug prefs)
+        selection=$(jq -er '[.ExitNodeID, .ExitNodeIP, .AutoExitNode] | map(select(. != null and . != "")) | length' <<< "$prefs")
+        if [[ $selection != 0 ]]; then exit 0; fi
+      elif [[ $# != 1 || $1 != --force ]]; then
+        echo 'Unexpected arguments to exit reconciliation' >&2
+        exit 2
       fi
       tailscale --socket="$socket" set --exit-node=${lib.escapeShellArg cfg.exitNode} --accept-dns=true
     '';
@@ -57,6 +71,9 @@ let
 in
 {
   inherit daemon;
+  desktopControl = ''
+    exec ${lib.getExe pkgs.python3} ${controlScript} request ${lib.escapeShellArg controlPath} "$@"
+  '';
   maintenance = ''
     case "$1" in
       enroll|apply-exit)
@@ -64,7 +81,7 @@ in
         if [[ $1 == enroll ]]; then
           exec systemctl start ${enrollService}.service
         fi
-        exec systemctl start ${exitNodeService}.service
+        exec ${lib.getExe exitNode} --force
         ;;
       login|up)
         shift
@@ -82,6 +99,35 @@ in
     transportMark = null;
   };
   config.systemd = {
+    sockets.${control} = {
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenStream = controlPath;
+        Accept = true;
+        DirectoryMode = "0755";
+        SocketMode = "0600";
+        SocketUser = profile.user;
+        MaxConnections = 4;
+        RemoveOnStop = true;
+      };
+    };
+    services."${control}@" = {
+      serviceConfig = {
+        Type = "exec";
+        StandardInput = "socket";
+        StandardOutput = "journal";
+        ExecStart = lib.escapeShellArgs [ (lib.getExe pkgs.python3) "${controlScript}" "serve"
+          (lib.getExe pkgs.tailscale) socketPath profile.user cfg.exitNode controlLock ];
+        RuntimeMaxSec = "30s";
+        CapabilityBoundingSet = "";
+        NoNewPrivileges = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [ "-/run/${state}" ];
+        PrivateTmp = true;
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+      };
+    };
     services.${daemon} = {
       description = "Tailscale daemon bound into the ${namespace} network namespace";
       wantedBy = [ "multi-user.target" ];
@@ -131,6 +177,7 @@ in
         ExecStart = lib.getExe exitNode;
         SuccessExitStatus = [ 75 ];
         ProtectSystem = "strict";
+        ReadWritePaths = [ "-/run/${state}" ];
         ProtectHome = true;
         PrivateTmp = true;
       };

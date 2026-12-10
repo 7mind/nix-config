@@ -19,6 +19,10 @@ let
   hibernateExtensionPatched = patchGnomeExtension (pkgs.callPackage ../../pkg/hibernate-status-button { });
 
   ghosttyCfg = config.smind.desktop.gnome.ghostty-toggle;
+  nslaunchEnabled = (config.smind.nslaunch.profiles or { }) != { };
+  nslaunchExtension = pkgs.callPackage ../../pkg/nslaunch/gnome {
+    nsmaint = config.system.build.nsmaint;
+  };
 
   extensions = extCfg.packages;
 in
@@ -47,7 +51,8 @@ in
     smind.desktop.gnome.extensions.extraPackages =
       lib.optional hibernateCfg.enable hibernateExtensionPatched
       ++ lib.optional config.smind.desktop.gnome.sticky-keys.enable pkgs.gnomeExtensions.keyboard-modifiers-status
-      ++ lib.optional hasKanataSwitcher config.services.kanata-switcher.gnomeExtension.package;
+      ++ lib.optional hasKanataSwitcher config.services.kanata-switcher.gnomeExtension.package
+      ++ lib.optional nslaunchEnabled nslaunchExtension;
 
     security.polkit.extraConfig = ''
       // Allow any local session to claim sensors from iio-sensor-proxy (ALS)

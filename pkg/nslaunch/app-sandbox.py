@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+import argparse
+from contextlib import ExitStack, nullcontext
+import fcntl
+import os
+import pwd
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+from nslaunch_status import running_app
+
+
+GUEST_HOME = Path("/home/sandbox")
+
+
+def wayland_mount(runtime: Path, stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    display = os.environ.get("WAYLAND_DISPLAY")
+    if not display:
+        return []
+    source_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not source_runtime.is_absolute() or display in (".", "..") or "/" in display:
+        raise ValueError("Wayland requires an absolute XDG_RUNTIME_DIR and a display socket basename")
+    runtime_fd = private_directory(source_runtime, os.getuid(), stack)
+    source_fd = os.open(display, os.O_PATH | os.O_NOFOLLOW, dir_fd=runtime_fd)
+    stack.callback(os.close, source_fd)
+    if not stat.S_ISSOCK(os.fstat(source_fd).st_mode):
+        raise ValueError("Wayland display is not a Unix socket")
+    pass_fds.append(source_fd)
+    return ["--ro-bind-fd", str(source_fd), str(runtime / display), "--setenv", "WAYLAND_DISPLAY", display,
+            "--setenv", "XDG_SESSION_TYPE", "wayland", "--setenv", "NIXOS_OZONE_WL", "1"]
+
+
+def data_file(name: str, data: str) -> int:
+    fd = os.memfd_create(name)
+    os.write(fd, data.encode())
+    os.lseek(fd, 0, os.SEEK_SET)
+    return fd
+
+
+def private_directory(path: Path, uid: int, stack: ExitStack, *, dir_fd: int | None = None) -> int:
+    if dir_fd is None and not path.is_absolute():
+        raise ValueError("sandbox storage paths must be absolute")
+    try:
+        fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except NotADirectoryError as error:
+        raise ValueError(f"{path} must be a private directory owned by the desktop user") from error
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if info.st_uid != uid or info.st_mode & 0o077:
+        raise ValueError(f"{path} must be a private directory owned by the desktop user")
+    return fd
+
+
+def lock_file(directory: int, name: str, uid: int, stack: ExitStack) -> int:
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise ValueError(f"{name} must be a private regular file owned by the desktop user")
+    return fd
+
+
+def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitStack) -> int:
+    # The lock lives beside the home, so desktop sessions with different
+    # runtime dirs cannot use the same persistent home in different VPNs.
+    temp = os.fstat(temp_dir)
+    identity = f"{namespace} {temp.st_dev}:{temp.st_ino}\n".encode()
+    with ExitStack() as coordination:
+        fcntl.flock(lock_file(directory, "launch.lock", uid, coordination), fcntl.LOCK_EX)
+        fd = lock_file(directory, "active.lock", uid, stack)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if os.pread(fd, len(identity) + 1, 0) != identity:
+                raise ValueError("close apps using the other VPN or desktop runtime before switching")
+        else:
+            os.ftruncate(fd, 0)
+            os.write(fd, identity)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+
+
+def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
+           bin_path: Path, certificate_archive: Path | None, app_tag: list[str] | None, command: list[str]) -> int:
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0:
+        raise ValueError("app sandbox must run as an unprivileged user")
+    if os.stat("/proc/self/ns/net").st_ino != expected_netns:
+        raise ValueError("app sandbox did not enter the requested network namespace")
+    if not Path(command[0]).is_absolute() or not bin_path.is_absolute():
+        raise ValueError("bin path and application executable must be absolute")
+    user = pwd.getpwuid(uid).pw_name
+    runtime = Path("/run/user") / str(uid)
+    with ExitStack() as stack:
+        profile_fd = private_directory(home.parent, uid, stack)
+        home_fd = private_directory(Path(home.name), uid, stack, dir_fd=profile_fd)
+        tmp_fd = private_directory(temporary, uid, stack)
+        lease_fd = lease(profile_fd, expected_netns, tmp_fd, uid, stack)
+        passwd = data_file("sandbox-passwd", f"{user}:x:{uid}:{gid}::{GUEST_HOME}:/bin/sh\n")
+        stack.callback(os.close, passwd)
+        group = data_file("sandbox-group", f"{user}:x:{gid}:\n")
+        stack.callback(os.close, group)
+        pass_fds = [home_fd, tmp_fd, lease_fd, passwd, group]
+        desktop = wayland_mount(runtime, stack, pass_fds)
+        args = [str(bwrap), "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "nslaunch",
+                "--new-session", "--die-with-parent", "--sync-fd", str(lease_fd), "--cap-drop", "ALL", "--clearenv",
+                "--ro-bind", "/nix/store", "/nix/store", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm",
+                "--bind-fd", str(tmp_fd), "/tmp", "--bind-fd", str(home_fd), str(GUEST_HOME), "--chdir", str(GUEST_HOME),
+                "--ro-bind", str(namespace_config / "resolv.conf"), "/etc/resolv.conf",
+                "--ro-bind", str(namespace_config / "nsswitch.conf"), "/etc/nsswitch.conf",
+                "--ro-bind", "/etc/os-release", "/etc/os-release",
+                "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--ro-bind-try", "/etc/fonts", "/etc/fonts",
+                "--ro-bind-data", str(passwd), "/etc/passwd", "--ro-bind-data", str(group), "/etc/group",
+                "--symlink", str(bin_path / "sh"), "/bin/sh", "--symlink", str(bin_path / "env"), "/usr/bin/env",
+                "--perms", "0700", "--dir", str(runtime), "--setenv", "XDG_RUNTIME_DIR", str(runtime),
+                "--setenv", "HOME", str(GUEST_HOME), "--setenv", "USER", user, "--setenv", "LOGNAME", user,
+                "--setenv", "PATH", str(bin_path), "--setenv", "XDG_CONFIG_HOME", str(GUEST_HOME / ".config"),
+                "--setenv", "XDG_DATA_HOME", str(GUEST_HOME / ".local/share"), "--setenv", "XDG_STATE_HOME",
+                str(GUEST_HOME / ".local/state"), "--setenv", "XDG_CACHE_HOME", str(GUEST_HOME / ".cache")]
+        if certificate_archive is not None:
+            archive_fd = os.open(certificate_archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            stack.callback(os.close, archive_fd)
+            if not stat.S_ISREG(os.fstat(archive_fd).st_mode):
+                raise ValueError("configured certificate archive must be a regular file")
+            args += ["--ro-bind-fd", str(archive_fd), "/run/nslaunch/brave-ca-archive"]
+            pass_fds.append(archive_fd)
+        child = subprocess.Popen([*args, *desktop, "--", *command], pass_fds=pass_fds)
+        try:
+            record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
+            with record:
+                status = child.wait()
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait()
+        return status if status >= 0 else 128 - status
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run one application in an already-selected network namespace")
+    parser.add_argument("--bwrap", type=Path, required=True)
+    parser.add_argument("--home", type=Path, required=True)
+    parser.add_argument("--tmp", type=Path, required=True)
+    parser.add_argument("--netns-inode", type=int, required=True)
+    parser.add_argument("--namespace-config", type=Path, required=True)
+    parser.add_argument("--bin-path", type=Path, required=True)
+    parser.add_argument("--certificate-archive", type=Path)
+    parser.add_argument("--app-tag", nargs=3, metavar=("PROFILE", "BACKEND", "APP"))
+    parser.add_argument("command", nargs="+")
+    args = parser.parse_args()
+    try:
+        return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
+                      args.bin_path, args.certificate_archive, args.app_tag, args.command)
+    except (OSError, ValueError) as error:
+        print(f"nslaunch: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

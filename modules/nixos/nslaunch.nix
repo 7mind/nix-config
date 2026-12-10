@@ -6,6 +6,15 @@ let
   namespaceFirejail = pkgs.firejail.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../../pkg/nslaunch/netns-resolved-parent.patch ];
   });
+  sandboxTools = pkgs.buildEnv {
+    name = "nslaunch-sandbox-tools";
+    paths = [ pkgs.bash pkgs.coreutils pkgs.openssl ];
+    pathsToLink = [ "/bin" ];
+  };
+  sandboxSources = lib.fileset.toSource {
+    root = ../../pkg/nslaunch;
+    fileset = lib.fileset.unions [ ../../pkg/nslaunch/app-sandbox.py ../../pkg/nslaunch/nslaunch_status.py ];
+  };
 
   mkLayout = backend: profileName: { slot, ... }:
     let
@@ -50,6 +59,35 @@ let
     backend = import ./nslaunch-netbird.nix { inherit config lib pkgs layout ordinaryClients policyLock; profile = profiles.${name}; };
   }) nbLayouts;
 
+  braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
+  guestBraveDir = "/home/sandbox/${braveRelativeDir}";
+  guestArchive = "/run/nslaunch/brave-ca-archive";
+  legacyBraveName = profile: if profile.slot == 0 then "Brave-Browser-NetBird" else "Brave-Browser-nslaunch-${profile.profileName}";
+  storageFunctions = ''
+    sandbox_home() {
+      local data_home="''${XDG_DATA_HOME:-}"
+      if [[ $data_home != /* ]]; then data_home="''${HOME:?HOME must be set}/.local/share"; fi
+      printf '%s/nslaunch/profiles/%s/home\n' "$data_home" "$1"
+    }
+    legacy_brave_dir() {
+      printf '%s/BraveSoftware/%s\n' "''${XDG_CONFIG_HOME:-''${HOME:?HOME must be set}/.config}" "$1"
+    }
+  '';
+  appEntryManifest = pkgs.writeText "nslaunch-profiles.inc" (lib.concatMapStrings ({ layout, profile, ... }: ''
+    { ${builtins.toJSON layout.namespace}, ${builtins.toJSON profile.user}, ${builtins.toJSON "/run/netns/${layout.namespace}"} },
+  '') entries);
+  enterNetns = pkgs.pkgsStatic.stdenv.mkDerivation {
+    name = "nslaunch-enter-netns";
+    dontUnpack = true;
+    buildPhase = ''
+      cp ${appEntryManifest} profiles.inc
+      $CC -std=c17 -Wall -Wextra -Werror -I. ${../../pkg/nslaunch/enter-netns.c} -o nslaunch-enter-netns
+    '';
+    installPhase = ''
+      install -Dm755 nslaunch-enter-netns "$out/bin/nslaunch-enter-netns"
+    '';
+  };
+
   # OpenSSH's ordinary config can otherwise reuse a host-network ControlMaster.
   # Keep the shim in PATH for commands such as mosh that invoke ssh themselves.
   isolatedSsh = pkgs.writeShellScriptBin "ssh" ''
@@ -58,11 +96,18 @@ let
 
   launchCase = { layout, profile, backend }:
     let
-      inherit (layout) profileName namespace desktop legacy;
+      inherit (layout) profileName namespace desktop;
       inherit (backend) daemon;
       kind = layout.backend;
-      profileDir = if legacy then "Brave-Browser-NetBird" else "Brave-Browser-nslaunch-${profileName}";
+      profileDir = legacyBraveName { inherit (profile) slot; inherit profileName; };
       archive = profile.brave.certificateArchive;
+      appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app: ''
+        ${lib.escapeShellArg name})
+          shift
+          run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg app.name} "" ${lib.getExe app.package} "$@"
+          exit 0
+          ;;
+      '') profile.apps);
     in ''
       ${lib.escapeShellArg "${kind}/${profileName}"})
         shift 2
@@ -78,23 +123,31 @@ let
         jail=(/run/wrappers/bin/firejail --quiet --noprofile --netns=${namespace}
           --blacklist=/run/nscd --blacklist=/run/systemd/resolve/io.systemd.Resolve
           --blacklist=/run/dbus/system_bus_socket --)
-        export PATH="${isolatedSsh}/bin:$PATH"
+        ${lib.optionalString (appCases != "") ''
+          case "$1" in
+            ${appCases}
+          esac
+        ''}
         if [[ $1 == brave ]]; then
           shift
-          browser_profile="''${XDG_CONFIG_HOME:-''${HOME:?HOME must be set}/.config}/BraveSoftware/${profileDir}"
-          mkdir -p -- "$browser_profile"
-          # shellcheck source=/dev/null
-          source ${../../pkg/nslaunch/brave-isolated-instance.sh}
-          acquire_isolated_instance_lock "$browser_profile" ${namespace} "$$"
+          browser_profile="$(sandbox_home ${profileName})/${braveRelativeDir}"
+          legacy_profile=$(legacy_brave_dir ${profileDir})
+          if [[ ! -d $browser_profile && ( -e $legacy_profile || -L $legacy_profile ) ]]; then
+            echo 'nslaunch: close the old Brave instance and run nsmaint migrate-brave ${profileName} first' >&2
+            exit 1
+          fi
           prepare=()
           ${lib.optionalString (archive != null) ''
             prepare=(${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-ca-import.py} --managed
-              --user-data-dir "$browser_profile" --archive ${lib.escapeShellArg archive.path}
+              --user-data-dir ${guestBraveDir} --archive ${guestArchive}
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
-          exec "''${prepare[@]}" "''${jail[@]}" ${lib.getExe profile.brave.package} \
-            --user-data-dir="$browser_profile" --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
+          run_app ${profileName} ${kind} ${namespace} Brave ${lib.escapeShellArg (if archive == null then "" else archive.path)} \
+            "''${prepare[@]}" ${lib.getExe profile.brave.package} \
+            --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
+          exit 0
         fi
+        export PATH="${isolatedSsh}/bin:$PATH"
         exec "''${jail[@]}" "$@"
         ;;
     '';
@@ -102,6 +155,27 @@ let
     name = "nslaunch";
     runtimeInputs = [ pkgs.coreutils pkgs.systemd pkgs.util-linux pkgs.openssl ];
     text = ''
+      ${storageFunctions}
+        run_app() (
+          local profile=$1 backend=$2 namespace=$3 app=$4 archive=$5 profile_home app_tmp expected_netns
+          local -a archive_args=()
+          shift 5
+          umask 077
+          if [[ -n $archive ]]; then archive_args=(--certificate-archive "$archive"); fi
+          if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
+            echo 'nslaunch: an absolute XDG_RUNTIME_DIR is required for sandboxed apps' >&2
+            return 1
+          fi
+          app_tmp="$XDG_RUNTIME_DIR/nslaunch/$profile/tmp"
+          profile_home=$(sandbox_home "$profile")
+          mkdir -p -- "$app_tmp" "$profile_home"
+          expected_netns=$(stat -Lc %i "/run/netns/$namespace")
+          exec ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
+            ${lib.getExe pkgs.python3} ${sandboxSources}/app-sandbox.py \
+            --bwrap ${lib.getExe pkgs.bubblewrap} --home "$profile_home" --tmp "$app_tmp" \
+            --netns-inode "$expected_netns" --namespace-config "/etc/netns/$namespace" \
+            --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app" "''${archive_args[@]}" -- "$@"
+        )
       if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
         echo 'Usage: nslaunch ts|nb PROFILE COMMAND [ARGS...]'
         exit 0
@@ -118,10 +192,59 @@ let
   };
   maintain = pkgs.writeShellApplication {
     name = "nsmaint";
-    runtimeInputs = [ pkgs.systemd ];
+    runtimeInputs = [ pkgs.systemd pkgs.coreutils ];
     text = ''
+      ${storageFunctions}
+      if [[ $# == 1 && $1 == desktop-profiles ]]; then
+        case "$(id -un)" in
+          ${lib.concatMapStrings ({ user, ownedProfiles }: ''
+            ${lib.escapeShellArg user}) printf '%s\n' ${lib.escapeShellArg (builtins.toJSON ownedProfiles)} ;;
+          '') (lib.mapAttrsToList (user: ownedProfiles: { inherit user ownedProfiles; }) (lib.groupBy (profile: profile.user)
+            (lib.mapAttrsToList (name: profile: { inherit name; inherit (profile) user; tailscale = profile.ts != null; netbird = profile.nb != null; }) profiles)))}
+          *) echo '[]' ;;
+        esac
+        exit 0
+      fi
+      if [[ $# == 1 && $1 == desktop-apps ]]; then
+        if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
+          echo 'nsmaint: an absolute XDG_RUNTIME_DIR is required for sandbox activity' >&2
+          exit 1
+        fi
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py "$XDG_RUNTIME_DIR/nslaunch"
+      fi
+      if [[ $# == 2 && $1 == migrate-brave ]]; then
+        case "$2" in
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList (profileName: profile: ''
+            ${lib.escapeShellArg profileName})
+              if [[ $(id -un) != ${lib.escapeShellArg profile.user} || $EUID -eq 0 ]]; then
+                echo 'Run Brave migration as the profile owner, without sudo' >&2
+                exit 1
+              fi
+              umask 077
+              destination="$(sandbox_home ${profileName})/${braveRelativeDir}"
+              mkdir -p -- "''${destination%/*}"
+              exec ${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-migrate.py} \
+                "$(legacy_brave_dir ${legacyBraveName { inherit (profile) slot; inherit profileName; }})" "$destination"
+              ;;
+          '') profiles)}
+          *) echo 'nsmaint: unknown Brave profile' >&2; exit 2 ;;
+        esac
+      fi
+      if [[ $# -ge 3 && $1 == ts && $3 == desktop ]]; then
+        case "$2" in
+          ${lib.concatMapStrings ({ layout, backend, ... }: ''
+            ${lib.escapeShellArg layout.profileName})
+              shift 3
+              ${backend.desktopControl}
+              ;;
+          '') (lib.filter ({ layout, ... }: layout.backend == "ts") entries)}
+          *) echo 'nsmaint: unknown Tailscale profile' >&2; exit 2 ;;
+        esac
+      fi
       if [[ $# -lt 3 || -z $3 ]]; then
-        echo 'Usage: sudo nsmaint ts|nb PROFILE OPERATION [ARGS...]' >&2
+        printf '%s\n' 'Usage: sudo nsmaint ts|nb PROFILE OPERATION [ARGS...]' \
+          '       nsmaint migrate-brave PROFILE (without sudo)' \
+          '       nsmaint ts PROFILE desktop status|connect|disconnect|select-exit [ID]' >&2
         exit 2
       fi
       if [[ $EUID -ne 0 ]]; then echo 'Run nsmaint with sudo' >&2; exit 1; fi
@@ -146,6 +269,13 @@ let
     startupWMClass = layout.desktop;
     terminal = false;
   };
+  appDesktopItems = { layout, profile, ... }: lib.mapAttrsToList (name: app: pkgs.makeDesktopItem {
+    name = "nslaunch-${layout.backend}-${layout.profileName}-${name}";
+    desktopName = "${app.name} — ${layout.profileName} (${if layout.backend == "ts" then "Tailscale" else "NetBird"})";
+    exec = "${lib.getExe launch} ${layout.backend} ${layout.profileName} ${name} %U";
+    inherit (app) icon;
+    terminal = false;
+  }) profile.apps;
   slots = lib.mapAttrsToList (_: profile: profile.slot) profiles;
   mergeEntries = select: lib.mkMerge (map ({ backend, ... }: select backend) entries);
 in
@@ -195,6 +325,26 @@ in
             };
           });
         };
+        apps = mkOption {
+          default = { };
+          description = "Applications to run in the profile's persistent isolated home, with generated desktop launchers.";
+          type = types.attrsOf (types.submodule {
+            options = {
+              package = mkOption {
+                type = types.package;
+                description = "Application package; its main program is launched in the sandbox.";
+              };
+              name = mkOption {
+                type = types.nonEmptyStr;
+                description = "Application name shown in the desktop launcher.";
+              };
+              icon = mkOption {
+                type = types.nonEmptyStr;
+                description = "Desktop icon name or absolute icon path.";
+              };
+            };
+          });
+        };
         brave.package = lib.mkPackageOption pkgs "brave" { };
         brave.certificateArchive = mkOption {
           default = null;
@@ -225,10 +375,19 @@ in
         && (profile.ts != null || profile.nb != null)
         && (config.users.users.${profile.user}.isNormalUser or false);
       message = "nslaunch profile ${name} needs a valid name, a normal user and at least one backend.";
+    }) profiles ++ lib.mapAttrsToList (name: profile: {
+      assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
+      message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);
-    environment.systemPackages = [ launch maintain ] ++ map desktopItem entries;
+    security.wrappers.nslaunch-enter-netns = {
+      source = "${enterNetns}/bin/nslaunch-enter-netns";
+      owner = "root";
+      group = "root";
+      capabilities = "cap_sys_admin+ep";
+    };
+    environment.systemPackages = [ launch maintain ] ++ map desktopItem entries ++ lib.concatMap appDesktopItems entries;
     environment.etc = mergeEntries (backend: backend.namespaceConfig.environment.etc);
     networking = mergeEntries (backend: backend.namespaceConfig.networking);
     services.netbird.clients = mergeEntries (backend: backend.config.services.netbird.clients or { });
@@ -250,6 +409,7 @@ in
         };
       })
     ];
+    systemd.sockets = mergeEntries (backend: backend.config.systemd.sockets or { });
     systemd.timers = mergeEntries (backend: backend.config.systemd.timers);
     system.build.nslaunch = launch;
     system.build.nsmaint = maintain;

@@ -187,6 +187,7 @@ in
             tsnet-forward = import ../tests/tsnet-forward.nix { inherit pkgs; home-manager = inputs.home-manager; };
             nix-access-tokens = import ../tests/nix-access-tokens.nix { inherit pkgs; home-manager = inputs.home-manager; };
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
+            nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };
@@ -196,11 +197,17 @@ in
             } ''
               mkdir -p pkg/nslaunch tests
               cp ${../pkg/nslaunch/brave-profile-ca-import.py} pkg/nslaunch/brave-profile-ca-import.py
+              cp ${../pkg/nslaunch/brave-profile-migrate.py} pkg/nslaunch/brave-profile-migrate.py
               cp ${../pkg/nslaunch/netbird-network-policy.py} pkg/nslaunch/netbird-network-policy.py
+              cp ${../pkg/nslaunch/tailscale-control.py} pkg/nslaunch/tailscale-control.py
               cp ${../tests/brave-profile-ca-managed-test.py} tests/brave-profile-ca-managed-test.py
+              cp ${../tests/brave-profile-migrate-test.py} tests/brave-profile-migrate-test.py
               cp ${../tests/netbird-network-policy-test.py} tests/netbird-network-policy-test.py
+              cp ${../tests/nslaunch-tailscale-control-test.py} tests/nslaunch-tailscale-control-test.py
               python3 tests/brave-profile-ca-managed-test.py
+              python3 tests/brave-profile-migrate-test.py
               python3 tests/netbird-network-policy-test.py
+              python3 tests/nslaunch-tailscale-control-test.py
               touch "$out"
             '';
             brave-netbird = import ../tests/brave-netbird.nix { inherit pkgs; resolved = false; };

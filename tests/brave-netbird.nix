@@ -51,6 +51,8 @@ let
         address_family = socket.AF_INET6
     Server(("::", int(sys.argv[2])), Handler).serve_forever()
   '';
+  probeHome = "/home/browser/.local/share/nslaunch/profiles/legacy/home";
+  guestBrave = "/home/sandbox/.config/BraveSoftware/Brave-Browser";
   resolverProbe = pkgs.writeText "brave-netbird-resolver-probe.py" ''
     from pathlib import Path
     import time
@@ -58,7 +60,7 @@ let
     TIMEOUT_SECONDS = 30
     POLL_INTERVAL_SECONDS = 0.1
 
-    state = Path("/home/browser")
+    state = Path.home()
     resolver = Path("/etc/resolv.conf")
     state.joinpath("resolver-before").write_text(resolver.read_text())
     deadline = time.monotonic() + TIMEOUT_SECONDS
@@ -168,8 +170,8 @@ pkgs.testers.runNixOSTest {
 
     start_all()
     machine.wait_for_unit("netbird-brave.service")
-    run = "runuser -u browser -- nslaunch nb legacy "
-    launch = run + "brave"
+    machine.succeed("install -d -o browser -g users -m 0700 /run/probe-runtime")
+    launch = "runuser -u browser -- env XDG_RUNTIME_DIR=/run/probe-runtime nslaunch nb legacy brave"
     curl = "${pkgs.curl}/bin/curl --noproxy '*' --max-time 4 --silent --show-error --fail"
     raw = "ip netns exec nbbrave runuser -u browser -- "
     dns_lookup = "${pkgs.python3}/bin/python3 -c 'import socket; print(socket.getaddrinfo(\"uncached.exit.test\", 8080))'"
@@ -184,7 +186,7 @@ pkgs.testers.runNixOSTest {
     machine.succeed("grep -Eq '\"DisableIPv6\"[[:space:]]*:[[:space:]]*false' /var/lib/netbird-brave/config.json")
     record = json.loads(machine.succeed(launch + " 'https://example.test/a b'"))
     assert record["uid"] == 1000
-    assert record["args"][0] == "--user-data-dir=/home/browser/.config/BraveSoftware/Brave-Browser-NetBird"
+    assert record["args"][0] == "--user-data-dir=${guestBrave}"
     assert record["args"][-1] == "https://example.test/a b"
     assert record["netns"] == machine.succeed("ip netns exec nbbrave readlink /proc/self/ns/net").strip()
     assert record["netns"] != machine.succeed("readlink /proc/1/ns/net").strip()
@@ -193,10 +195,10 @@ pkgs.testers.runNixOSTest {
     ${pkgs.lib.optionalString resolved ''
       # Regression: an already-running browser must retain its own resolver.
       machine.execute(launch + " --probe-command ${pkgs.python3}/bin/python3 ${resolverProbe} > /run/resolver-probe.log 2>&1 &")
-      machine.wait_until_succeeds("test -e /home/browser/resolver-before")
-      machine.succeed("cp /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/stub-resolv.conf.next && mv -f /run/systemd/resolve/stub-resolv.conf.next /run/systemd/resolve/stub-resolv.conf && touch /home/browser/resolver-replaced")
-      machine.wait_until_succeeds("test -e /home/browser/resolver-after")
-      assert "nameserver 1.1.1.1" in machine.succeed("cat /home/browser/resolver-after")
+      machine.wait_until_succeeds("test -e ${probeHome}/resolver-before")
+      machine.succeed("cp /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/stub-resolv.conf.next && mv -f /run/systemd/resolve/stub-resolv.conf.next /run/systemd/resolve/stub-resolv.conf && touch ${probeHome}/resolver-replaced")
+      machine.wait_until_succeeds("test -e ${probeHome}/resolver-after")
+      assert "nameserver 1.1.1.1" in machine.succeed("cat ${probeHome}/resolver-after")
     ''}
     assert "hosts: files dns" in record["nsswitch"]
     assert len(record["blocked"]) == 4
@@ -263,9 +265,9 @@ pkgs.testers.runNixOSTest {
       brave = "${pkgs.lib.getExe pkgs.brave} --headless=new --incognito --disable-gpu --disable-background-networking --no-first-run --no-default-browser-check --timeout=10000"
       direct_dom = machine.succeed("runuser -u browser -- " + brave + " --user-data-dir=/home/browser/brave-direct-probe --dump-dom http://198.51.100.10:8080", timeout=timedelta(seconds=30))
       assert ">direct<" in direct_dom
-      dom = machine.succeed(launch + " --probe-command " + brave + " --user-data-dir=/home/browser/.config/BraveSoftware/Brave-Browser-NetBird --dump-dom http://exit.test:8080", timeout=timedelta(seconds=30))
+      dom = machine.succeed(launch + " --probe-command " + brave + " --user-data-dir=${guestBrave} --dump-dom http://exit.test:8080", timeout=timedelta(seconds=30))
       assert ">exit<" in dom
-      v6_dom = machine.succeed(launch + " --probe-command " + brave + " --user-data-dir=/home/browser/.config/BraveSoftware/Brave-Browser-NetBird --dump-dom http://v6.exit.test:8080", timeout=timedelta(seconds=30))
+      v6_dom = machine.succeed(launch + " --probe-command " + brave + " --user-data-dir=${guestBrave} --dump-dom http://v6.exit.test:8080", timeout=timedelta(seconds=30))
       assert ">exit<" in v6_dom
     ''}
     machine.succeed("ip netns exec nbbrave sleep infinity >/run/held-ns.log 2>&1 & echo $! >/run/held-ns.pid")

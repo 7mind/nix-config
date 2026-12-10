@@ -11,24 +11,33 @@ smind.nslaunch.profiles.work = {
     exitNode = "work-exit";
   };
   # nb = { managementUrl = "https://netbird.example.org"; exitNetwork = "work-exit"; };
+  apps.slack = {
+    package = pkgs.slack;
+    name = "Slack";
+    icon = "${pkgs.slack}/share/icons/hicolor/512x512/apps/slack.png";
+  };
 };
 ```
 
-Use a unique slot `1`–`63` for each new profile. Slot `0` is for migrating the old isolated Brave layout without changing its state directories, sockets, units, default node names, or browser data directory. Keep auth keys in runtime files, not Git or the Nix store. An optional `brave.certificateArchive` declares the runtime path and SHA-256 of a CA archive to import into that Brave profile only.
+Use a unique slot `1`–`63` for each new profile. Slot `0` preserves the old VPN state directories, sockets, units and default node names. Browser data is migrated separately. Keep auth keys in runtime files, not Git or the Nix store. An optional `brave.certificateArchive` declares the runtime path and SHA-256 of a CA archive to import into that Brave profile only.
 
 ## Launch applications
 
 Run `nslaunch ts|nb PROFILE COMMAND [ARGS...]` as the profile's desktop user:
 
 ```bash
-nslaunch ts work ssh user@tailnet-machine
 nslaunch ts work brave https://example.com/
-nslaunch ts work bash
+nslaunch ts work slack
+nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH configuration
 ```
 
-The command keeps the caller's working directory and PATH, with an SSH shim that prevents reuse of a host-network ControlMaster. An unavailable daemon prevents launch, and a disconnected VPN does not fall back to the physical uplink. `mosh` and `tssh` still need working UDP to their destination.
+Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus, host keyring and audio sockets are not shared. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
 
-Use the `brave` entry point to select the isolated browser profile. A profile that enables both backends shares a Brave data directory between them: close the browser before switching backends. Launching a process in a namespace does not change the route of any existing external application or Unix-socket service it talks to.
+An unregistered command uses only the VPN namespace and retains the caller's working directory, PATH and home; use this for trusted tools only. An SSH shim prevents reuse of a host-network ControlMaster. An unavailable VPN daemon prevents launch. A disconnected VPN does not fall back to the physical uplink.
+
+### Move an existing Brave profile
+
+On the desktop where the original profile lives, quit old Brave and stop launching it from the old configuration. Then run `nsmaint migrate-brave PROFILE` **without sudo**. It copies into the new home without replacing an existing destination or removing the original. Launch with the new launcher and check bookmarks, settings and logins before treating the copy as authoritative. Saved passwords and cookies encrypted through the host keyring may not work in the new sandbox; the old profile stays available for rollback. Ordinary Brave is not touched.
 
 ## Maintain the VPN
 
@@ -41,6 +50,8 @@ sudo nsmaint ts work apply-exit  # Reapply the configured exit
 
 Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interactive sign-in links in the ordinary browser. NetBird relays the callback from host loopback and permits one login at a time on port 53000.
 
-`nsmaint` targets the profile's daemon socket. In contrast, `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The Tailscale exit node is reconciled from configuration, so a manual change can be overwritten by the timer. The namespaced daemon may report a read-only DNS warning because it cannot write the host resolver; applications use its Quad100 resolver instead.
+`nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
+
+In GNOME, open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. A disconnect keeps the apps open and blocks their traffic rather than switching them to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
 
 On the NetBird management side, distribute only the intended exit network and routing peer to each dedicated identity. The local reconciler excludes these exit networks from ordinary clients; it cannot pin a routing peer against management changes.
