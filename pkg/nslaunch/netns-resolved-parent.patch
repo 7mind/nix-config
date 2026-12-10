@@ -1,0 +1,45 @@
+diff --git a/src/firejail/netns.c b/src/firejail/netns.c
+--- a/src/firejail/netns.c
++++ b/src/firejail/netns.c
+@@ -85,3 +85,30 @@
+ }
+ 
++static int netns_resolvconf_parent(void) {
++	char *target = realpath("/etc/resolv.conf", NULL);
++	if (!target)
++		return 0;
++
++	const char resolved_dir[] = "/run/systemd/resolve/";
++	const size_t prefix_len = sizeof(resolved_dir) - 1;
++	int private_parent = 0;
++	if (!strncmp(target, resolved_dir, prefix_len) &&
++	    !strchr(target + prefix_len, '/')) {
++		// A file bind follows the resolver symlink. Pin its parent so
++		// resolved's atomic replacements cannot expose the host resolver.
++		if (mount("tmpfs", resolved_dir, "tmpfs",
++			  MS_NOSUID | MS_NODEV | MS_NOEXEC,
++			  "mode=0755,uid=0,gid=0") < 0)
++			errExit("mount private resolver directory");
++		int fd = open(target, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
++		if (fd < 0)
++			errExit("create private resolver file");
++		if (close(fd) < 0)
++			errExit("close private resolver file");
++		private_parent = 1;
++	}
++	free(target);
++	return private_parent;
++}
++
+ void netns_mounts(const char *nsname) {
+@@ -103,6 +130,10 @@ void netns_mounts(const char *nsname) {
+ 		if (asprintf(&netns_name, "%s/%s", etcdir, entry->d_name) < 0 ||
+ 		    asprintf(&etc_name, "/etc/%s", entry->d_name) < 0)
+ 			errExit("asprintf");
++		int private_resolver = !strcmp(entry->d_name, "resolv.conf") &&
++				       netns_resolvconf_parent();
+ 		if (mount(netns_name, etc_name, "none", MS_BIND, 0) < 0) {
++			if (private_resolver)
++				errExit("mount namespace resolver");
+ 			fwarning("bind %s -> %s failed: %s\n",
+ 				netns_name, etc_name, strerror(errno));

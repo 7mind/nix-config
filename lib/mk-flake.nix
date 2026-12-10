@@ -191,6 +191,23 @@ in
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };
             netbird = import ../tests/netbird.nix { inherit pkgs; };
+            brave-netbird-tools = pkgs.runCommand "brave-netbird-tools-tests" {
+              nativeBuildInputs = [ pkgs.python3 pkgs.openssl ];
+            } ''
+              mkdir -p pkg/nslaunch tests
+              cp ${../pkg/nslaunch/brave-profile-ca-import.py} pkg/nslaunch/brave-profile-ca-import.py
+              cp ${../pkg/nslaunch/netbird-network-policy.py} pkg/nslaunch/netbird-network-policy.py
+              cp ${../tests/brave-profile-ca-managed-test.py} tests/brave-profile-ca-managed-test.py
+              cp ${../tests/netbird-network-policy-test.py} tests/netbird-network-policy-test.py
+              python3 tests/brave-profile-ca-managed-test.py
+              python3 tests/netbird-network-policy-test.py
+              touch "$out"
+            '';
+            brave-netbird = import ../tests/brave-netbird.nix { inherit pkgs; resolved = false; };
+            brave-netbird-resolved = import ../tests/brave-netbird.nix { inherit pkgs; resolved = true; };
+            brave-netbird-login = import ../tests/brave-netbird-login.nix { inherit pkgs; };
+            brave-tailscale = import ../tests/brave-tailscale.nix { inherit pkgs; resolved = false; };
+            brave-tailscale-resolved = import ../tests/brave-tailscale.nix { inherit pkgs; resolved = true; };
             promoted-core = import ../tests/promoted-core.nix { inherit pkgs; };
             promoted-mosquitto = import ../tests/promoted-mosquitto.nix { inherit pkgs; };
             llama-swap = import ../tests/llama-swap.nix { inherit pkgs inputs; };
@@ -219,6 +236,7 @@ in
             dev-llm-plugins = import ../tests/dev-llm-plugins.nix { flake = self; inherit pkgs; };
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            brave-profile-ca = import ../tests/brave-profile-ca.nix { inherit pkgs; };
             hyprwhspr = import ../tests/hyprwhspr.nix {
               inherit pkgs;
               package = self.packages.${system}.hyprwhspr;

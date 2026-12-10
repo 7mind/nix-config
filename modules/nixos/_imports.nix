@@ -94,6 +94,7 @@
   ./sudo.nix
   ./tailscale.nix
   ./netbird.nix
+  ./nslaunch.nix
   ./three-finger-drag.nix
   ./trezor.nix
   ./uhk-keyboard.nix
