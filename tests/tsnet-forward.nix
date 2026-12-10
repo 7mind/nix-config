@@ -17,6 +17,7 @@ let
           hostname = "test-node";
           exposeShell = true;
           exitNode = true;
+          advertiseRoutes = [ "10.4.0.0/15" "10.224.1.100/32" ];
           shellHosts = {
             alpha-ts = {
               address = "100.64.0.1";
@@ -65,6 +66,9 @@ pkgs.runCommand "tsnet-forward-module" { nativeBuildInputs = [ pkgs.openssh ]; }
   has '22=127.0.0.1:22' "$args" 'exposeShell serves SSH'
   has '2022=127.0.0.1:2022' "$args" 'exposeShell serves ET'
   grep -Fx -- '-exit-node' "$args" >/dev/null || fail 'exitNode must reach the binary'
+  has '10.4.0.0/15' "$args" 'advertiseRoutes must reach the binary'
+  has '10.224.1.100/32' "$args" 'every advertised route must reach the binary'
+  [ "$(grep -cx -- '-advertise-route' "$args")" = 2 ] || fail 'one flag per advertised route'
   [ "$(grep -cx -- '-udp' "$args")" = 40 ] || fail 'two hosts x 20 UDP ports'
   [ "$(grep -cx -- '-expose-udp' "$args")" = 20 ] || fail '20 exposed UDP ports'
 

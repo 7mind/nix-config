@@ -3,7 +3,9 @@
 // (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
 // them to addresses of the host (-expose-tcp, -expose-udp). With -exit-node it
 // also offers itself as an exit node for TCP, relaying flows to any address
-// the host reaches. The node answers nothing else.
+// the host reaches; with -advertise-route it relays TCP to the given subnets,
+// which an exit node does not carry when they are private. The node answers
+// nothing else.
 //
 // The node identity persists in -dir. On first start it is created from the
 // auth key in -auth-key-file; afterwards the key file is not needed. Without
@@ -101,6 +103,26 @@ func (f *forwardList) Set(v string) error {
 	return nil
 }
 
+// prefixList parses repeated CIDR prefixes.
+type prefixList []netip.Prefix
+
+func (p *prefixList) String() string { return fmt.Sprint(*p) }
+
+func (p *prefixList) Set(v string) error {
+	pfx, err := netip.ParsePrefix(v)
+	if err != nil {
+		return err
+	}
+	if pfx != pfx.Masked() {
+		return fmt.Errorf("%q: host bits set; want %v", v, pfx.Masked())
+	}
+	if pfx.Bits() == 0 {
+		return fmt.Errorf("%q: use -exit-node for a default route", v)
+	}
+	*p = append(*p, pfx)
+	return nil
+}
+
 type config struct {
 	dir         string
 	hostname    string
@@ -110,6 +132,7 @@ type config struct {
 	exposeTCP   forwardList
 	exposeUDP   forwardList
 	exitNode    bool
+	subnets     prefixList
 	verbose     bool
 }
 
@@ -123,6 +146,7 @@ func parseFlags() (config, error) {
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
 	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node; TCP only, to any address the host reaches")
+	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP to it (repeatable); exit nodes do not carry private ranges")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()
 	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
@@ -193,15 +217,21 @@ func run(c config) error {
 	}
 	log.Printf("up as %s %v", c.hostname, st.TailscaleIPs)
 
-	if err := advertiseExitNode(ctx, srv, c.exitNode); err != nil {
+	if err := advertiseRoutes(ctx, srv, advertisedRoutes(c.exitNode, c.subnets)); err != nil {
 		return err
 	}
-	if c.exitNode {
+	if c.exitNode || len(c.subnets) > 0 {
 		// Flows to the node's own addresses stay with the listeners (or are
-		// refused); flows to any other address are exit traffic. tsnet has no
-		// equivalent hook for UDP, so the exit node carries TCP only.
+		// refused); flows to any other address are exit or subnet traffic,
+		// which netstack only hands over for advertised routes. tsnet has no
+		// equivalent hook for UDP, so both carry TCP only.
 		defer srv.RegisterFallbackTCPHandler(exitTCPHandler(ctx, hostDialer{}, st.TailscaleIPs))()
+	}
+	if c.exitNode {
 		log.Printf("offering exit node (TCP); the tailnet admin must approve its routes")
+	}
+	if len(c.subnets) > 0 {
+		log.Printf("advertising subnet routes %v (TCP); the tailnet admin must approve them", []netip.Prefix(c.subnets))
 	}
 
 	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs))
@@ -256,16 +286,22 @@ func run(c config) error {
 	}
 }
 
-// advertiseExitNode sets or clears the exit routes in the node's preferences,
-// which persist; clearing them withdraws an earlier offer.
-func advertiseExitNode(ctx context.Context, srv *tsnet.Server, on bool) error {
+// advertisedRoutes lists the routes the node offers: the exit routes if it is
+// an exit node, and the given subnets.
+func advertisedRoutes(exitNode bool, subnets []netip.Prefix) []netip.Prefix {
+	var routes []netip.Prefix
+	if exitNode {
+		routes = append(routes, tsaddr.ExitRoutes()...)
+	}
+	return append(routes, subnets...)
+}
+
+// advertiseRoutes replaces the advertised routes in the node's preferences,
+// which persist; an empty list withdraws an earlier offer.
+func advertiseRoutes(ctx context.Context, srv *tsnet.Server, routes []netip.Prefix) error {
 	lc, err := srv.LocalClient()
 	if err != nil {
 		return err
-	}
-	var routes []netip.Prefix
-	if on {
-		routes = tsaddr.ExitRoutes()
 	}
 	_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
 		AdvertiseRoutesSet: true,

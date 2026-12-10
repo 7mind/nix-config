@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tailscale.com/net/tsaddr"
 )
 
 // netDialer stands in for the tailnet with the host network stack.
@@ -301,5 +304,37 @@ func TestExitTCPHandler(t *testing.T) {
 	}
 	if string(got) != "exit:ping" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestPrefixListSet(t *testing.T) {
+	var p prefixList
+	for _, v := range []string{"10.4.0.0/15", "10.224.1.100/32", "fd00::/8"} {
+		if err := p.Set(v); err != nil {
+			t.Fatalf("%s: %v", v, err)
+		}
+	}
+	if len(p) != 3 || p[0] != netip.MustParsePrefix("10.4.0.0/15") {
+		t.Fatalf("got %v", p)
+	}
+	for _, v := range []string{"10.4.0.1/15", "0.0.0.0/0", "::/0", "10.4.0.0", "nonsense"} {
+		if err := p.Set(v); err == nil {
+			t.Fatalf("%s accepted", v)
+		}
+	}
+}
+
+func TestAdvertisedRoutes(t *testing.T) {
+	subnets := []netip.Prefix{netip.MustParsePrefix("10.4.0.0/15")}
+	if got := advertisedRoutes(false, nil); len(got) != 0 {
+		t.Fatalf("nothing to offer, got %v", got)
+	}
+	if got := advertisedRoutes(false, subnets); len(got) != 1 || got[0] != subnets[0] {
+		t.Fatalf("subnets only, got %v", got)
+	}
+	got := advertisedRoutes(true, subnets)
+	want := append(tsaddr.ExitRoutes(), subnets...)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

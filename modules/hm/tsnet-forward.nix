@@ -171,6 +171,19 @@ in
       host reaches, including its LANs and any networks the host is routed
       into. The tailnet admin must approve the exit routes. Turning it off
       withdraws the advertisement'';
+    advertiseRoutes = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "10.4.0.0/15" ];
+      description = ''
+        Subnet routes (CIDR, not a default route) offered to the tailnet and
+        relayed, TCP only, through the host network. An exit node does not
+        carry private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and
+        the like): Tailscale strips them from its default route, so those must
+        be offered here. The tailnet admin approves the routes, and clients
+        use them only with --accept-routes.
+      '';
+    };
     exposeShell = lib.mkEnableOption ''
       serving SSH (port 22), Eternal Terminal (2022, a per-user etserver on
       127.0.0.1), tsshd and mosh (shellPorts) on this node'';
@@ -191,6 +204,7 @@ in
             "-hostname ${lib.escapeShellArg cfg.hostname}"
             "-auth-key-file ${lib.escapeShellArg cfg.authKeyFile}"
           ] ++ lib.optional cfg.exitNode "-exit-node"
+            ++ map (route: "-advertise-route ${route}") cfg.advertiseRoutes
             ++ forwardArgs "tcp" cfg.tcp ++ forwardArgs "udp" cfg.udp
             ++ exposeArgs "expose-tcp" cfg.exposeTcp ++ exposeArgs "expose-udp" cfg.exposeUdp);
           Restart = "on-failure";
