@@ -349,3 +349,71 @@ func TestExitNodePrivateRangesKnobIsPatchedIn(t *testing.T) {
 		t.Fatal("exit-node-private-ranges.patch is not applied to the vendored Tailscale")
 	}
 }
+
+func TestExitUDPHandler(t *testing.T) {
+	self := []netip.Addr{netip.MustParseAddr("100.64.0.9"), netip.MustParseAddr("fd7a:115c:a1e0::9")}
+	const idle = 200 * time.Millisecond
+	h := exitUDPHandler(netDialer{}, self, idle)
+	for _, ip := range self {
+		if handler, intercept := h(netip.MustParseAddrPort("100.64.0.1:40000"), netip.AddrPortFrom(ip, 53)); intercept || handler != nil {
+			t.Fatalf("flow to the node itself (%v) must be left to listeners", ip)
+		}
+	}
+
+	// The target echoes with a prefix.
+	target, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		buf := make([]byte, maxUDPDatagram)
+		for {
+			n, from, err := target.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			_, _ = target.WriteTo(append([]byte("exit:"), buf[:n]...), from)
+		}
+	}()
+	handler, intercept := h(netip.MustParseAddrPort("100.64.0.1:40000"), target.LocalAddr().(*net.UDPAddr).AddrPort())
+	if !intercept || handler == nil {
+		t.Fatal("foreign destination not handled")
+	}
+
+	// netstack hands over a UDP flow connected to the client; a connected
+	// host socket stands in for it.
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	flow, err := net.DialUDP("udp", nil, client.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { handler(flow); close(done) }()
+
+	_ = client.SetDeadline(time.Now().Add(testTimeout))
+	buf := make([]byte, maxUDPDatagram)
+	for _, msg := range []string{"one", "two"} {
+		if _, err := client.WriteTo([]byte(msg), flow.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := client.ReadFrom(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(buf[:n]); got != "exit:"+msg {
+			t.Fatalf("got %q", got)
+		}
+	}
+
+	// An idle flow ends and releases its sockets.
+	select {
+	case <-done:
+	case <-time.After(testTimeout):
+		t.Fatal("idle flow not closed")
+	}
+}

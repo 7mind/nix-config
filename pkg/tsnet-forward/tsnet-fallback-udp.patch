@@ -1,0 +1,61 @@
+diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
+index f0ed92f..5dd1523 100644
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -383,6 +383,7 @@ type Server struct {
+ 	listeners           map[listenKey]*listener
+ 	nextEphemeralPort   uint16 // next port to try in ephemeral range; 0 means use ephemeralPortFirst
+ 	fallbackTCPHandlers set.HandleSet[FallbackTCPHandler]
++	fallbackUDPHandlers set.HandleSet[FallbackUDPHandler]
+ 	dialer              *tsdial.Dialer
+ 	advertisedServices  map[tailcfg.ServiceName]int
+ 	closeOnce           sync.Once
+@@ -401,6 +402,12 @@ type Server struct {
+ // over the TCP conn.
+ type FallbackTCPHandler func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool)
+ 
++// FallbackUDPHandler is the UDP counterpart of FallbackTCPHandler: it is
++// called for a UDP flow that no listener handles, and the flow is dropped
++// unless it returns intercept=true and a non-nil handler. Added by
++// nix-config's tsnet-forward patch.
++type FallbackUDPHandler func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool)
++
+ // Dial connects to the address on the tailnet.
+ // It will start the server if it has not been started yet.
+ func (s *Server) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+@@ -1341,6 +1348,14 @@ func (s *Server) getTCPHandlerForFlow(src, dst netip.AddrPort) (handler func(net
+ func (s *Server) getUDPHandlerForFlow(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+ 	ln, ok := s.listenerForDstAddr("udp", dst, false)
+ 	if !ok {
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		for _, handler := range s.fallbackUDPHandlers {
++			connHandler, intercept := handler(src, dst)
++			if intercept {
++				return connHandler, intercept
++			}
++		}
+ 		return nil, true // don't handle, don't forward to localhost
+ 	}
+ 	return func(c nettype.ConnPacketConn) { ln.handle(c) }, true
+@@ -1534,6 +1549,20 @@ func (s *Server) RegisterFallbackTCPHandler(cb FallbackTCPHandler) func() {
+ 	}
+ }
+ 
++// RegisterFallbackUDPHandler registers a callback which will be called to
++// handle a UDP flow to this tsnet node, for which no listeners will handle.
++// See FallbackUDPHandler. The returned function deregisters the callback.
++func (s *Server) RegisterFallbackUDPHandler(cb FallbackUDPHandler) func() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	hnd := s.fallbackUDPHandlers.Add(cb)
++	return func() {
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		delete(s.fallbackUDPHandlers, hnd)
++	}
++}
++
+ // FunnelOption is an option passed to ListenFunnel to configure the listener.
+ type FunnelOption interface {
+ 	funnelOption()

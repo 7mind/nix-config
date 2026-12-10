@@ -2,10 +2,11 @@
 // daemon). It forwards loopback TCP and UDP ports to addresses on the tailnet
 // (-tcp, -udp) and exposes chosen ports of the node to the tailnet, relaying
 // them to addresses of the host (-expose-tcp, -expose-udp). With -exit-node it
-// also offers itself as an exit node for TCP, relaying flows to any address
-// the host reaches, private and Tailscale ranges included with
-// -exit-node-private-ranges (a patch to Tailscale); with -advertise-route it relays TCP to the given subnets,
-// which an exit node does not carry when they are private. The node answers
+// also offers itself as an exit node, relaying TCP and UDP flows (UDP through
+// a patch to tsnet) to any address the host reaches, private and Tailscale
+// ranges included with -exit-node-private-ranges (a patch to Tailscale); with
+// -advertise-route it relays to the given subnets, which an exit node does
+// not carry when they are private. ICMP is not relayed. The node answers
 // nothing else.
 //
 // The node identity persists in -dir. On first start it is created from the
@@ -37,6 +38,7 @@ import (
 	"tailscale.com/net/netns"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tsnet"
+	"tailscale.com/types/nettype"
 )
 
 // exitNodePrivateRangesKnob is the setting that exit-node-private-ranges.patch
@@ -154,9 +156,9 @@ func parseFlags() (config, error) {
 	flag.Var(&c.udp, "udp", "UDP forward [LOOPBACK:]PORT=TAILNETHOST:PORT (repeatable; default address 127.0.0.1)")
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
-	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node; TCP only, to any address the host reaches")
+	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node for TCP and UDP, to any address the host reaches")
 	flag.BoolVar(&c.exitPrivate, "exit-node-private-ranges", false, "with -exit-node, carry the IPv4 private ranges (RFC 1918) and the Tailscale ranges of other tailnets too, except the host's own LANs")
-	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP to it (repeatable); exit nodes do not carry private ranges")
+	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP and UDP to it (repeatable); exit nodes do not carry private ranges")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()
 	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
@@ -240,15 +242,16 @@ func run(c config) error {
 	if c.exitNode || len(c.subnets) > 0 {
 		// Flows to the node's own addresses stay with the listeners (or are
 		// refused); flows to any other address are exit or subnet traffic,
-		// which netstack only hands over for advertised routes. tsnet has no
-		// equivalent hook for UDP, so both carry TCP only.
+		// which netstack only hands over for advertised routes. The UDP hook
+		// comes from tsnet-fallback-udp.patch.
 		defer srv.RegisterFallbackTCPHandler(exitTCPHandler(ctx, hostDialer{}, st.TailscaleIPs))()
+		defer srv.RegisterFallbackUDPHandler(exitUDPHandler(hostDialer{}, st.TailscaleIPs, udpIdleTimeout))()
 	}
 	if c.exitNode {
-		log.Printf("offering exit node (TCP, private ranges: %v); the tailnet admin must approve its routes", c.exitPrivate)
+		log.Printf("offering exit node (TCP and UDP, private ranges: %v); the tailnet admin must approve its routes", c.exitPrivate)
 	}
 	if len(c.subnets) > 0 {
-		log.Printf("advertising subnet routes %v (TCP); the tailnet admin must approve them", []netip.Prefix(c.subnets))
+		log.Printf("advertising subnet routes %v (TCP and UDP); the tailnet admin must approve them", []netip.Prefix(c.subnets))
 	}
 
 	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs))
@@ -327,16 +330,70 @@ func advertiseRoutes(ctx context.Context, srv *tsnet.Server, routes []netip.Pref
 	return err
 }
 
+// isSelf reports whether addr is one of the node's own addresses.
+func isSelf(self []netip.Addr, addr netip.Addr) bool {
+	for _, ip := range self {
+		if addr == ip {
+			return true
+		}
+	}
+	return false
+}
+
 // exitTCPHandler relays TCP flows addressed to anything but the node itself
 // through d.
 func exitTCPHandler(ctx context.Context, d dialer, self []netip.Addr) tsnet.FallbackTCPHandler {
 	return func(src, dst netip.AddrPort) (func(net.Conn), bool) {
-		for _, ip := range self {
-			if dst.Addr() == ip {
-				return nil, false
-			}
+		if isSelf(self, dst.Addr()) {
+			return nil, false
 		}
 		return func(conn net.Conn) { relayTCP(ctx, d, conn, dst.String()) }, true
+	}
+}
+
+// exitUDPHandler relays UDP flows addressed to anything but the node itself
+// through d, one association per client address and destination.
+func exitUDPHandler(d dialer, self []netip.Addr, idleTimeout time.Duration) tsnet.FallbackUDPHandler {
+	return func(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
+		if isSelf(self, dst.Addr()) {
+			return nil, false
+		}
+		return func(conn nettype.ConnPacketConn) { relayUDPFlow(d, conn, dst.String(), idleTimeout) }, true
+	}
+}
+
+// relayUDPFlow copies datagrams between client, a connected UDP flow, and
+// target until the flow has been idle for idleTimeout in both directions.
+func relayUDPFlow(d dialer, client net.Conn, target string, idleTimeout time.Duration) {
+	defer client.Close()
+	up, err := d.Dial(context.Background(), "udp", target)
+	if err != nil {
+		log.Printf("udp %s: %v", target, err)
+		return
+	}
+	s := &udpSession{up: up, idleTimeout: idleTimeout}
+	s.touch()
+	go func() {
+		relayReplies(func(b []byte) error { _, err := client.Write(b); return err }, s)
+		// Unblocks the read below once the target side is done.
+		client.Close()
+	}()
+	defer up.Close()
+	buf := make([]byte, maxUDPDatagram)
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := client.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && !s.idle() {
+				continue
+			}
+			return
+		}
+		s.touch()
+		if _, err := up.Write(buf[:n]); err != nil {
+			log.Printf("udp %s: %v", target, err)
+		}
 	}
 }
 
@@ -421,7 +478,7 @@ func serveUDP(ctx context.Context, srv dialer, pc net.PacketConn, target string,
 			s.touch()
 			sessions[key] = s
 			go func() {
-				relayReplies(pc, client, s)
+				relayReplies(func(b []byte) error { _, err := pc.WriteTo(b, client); return err }, s)
 				mu.Lock()
 				delete(sessions, key)
 				mu.Unlock()
@@ -435,9 +492,9 @@ func serveUDP(ctx context.Context, srv dialer, pc net.PacketConn, target string,
 	}
 }
 
-// relayReplies sends the target's datagrams back to the client until the
-// association has been idle for its timeout or the connection fails.
-func relayReplies(pc net.PacketConn, client net.Addr, s *udpSession) {
+// relayReplies sends the target's datagrams back to the client through send
+// until the association has been idle for its timeout or the connection fails.
+func relayReplies(send func([]byte) error, s *udpSession) {
 	defer s.up.Close()
 	buf := make([]byte, maxUDPDatagram)
 	for {
@@ -451,7 +508,7 @@ func relayReplies(pc net.PacketConn, client net.Addr, s *udpSession) {
 			return
 		}
 		s.touch()
-		if _, err := pc.WriteTo(buf[:n], client); err != nil {
+		if err := send(buf[:n]); err != nil {
 			return
 		}
 	}

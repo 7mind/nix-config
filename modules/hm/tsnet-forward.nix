@@ -166,11 +166,11 @@ in
       description = "Tailnet hosts reached over SSH, ET, tssh and mosh; each name becomes an SSH alias.";
     };
     exitNode = lib.mkEnableOption ''
-      offering this node as an exit node of its tailnet. It carries TCP only
-      (tsnet has no hook for arbitrary UDP) and relays to every address the
-      host reaches, including its LANs and any networks the host is routed
-      into. The tailnet admin must approve the exit routes. Turning it off
-      withdraws the advertisement'';
+      offering this node as an exit node of its tailnet. It carries TCP and
+      UDP (UDP through a patch to tsnet), not ICMP, and relays to the public
+      addresses the host reaches; Tailscale withholds private ranges and the
+      host's own LANs (see exitNodePrivateRanges). The tailnet admin must
+      approve the exit routes. Turning it off withdraws the advertisement'';
     exitNodePrivateRanges = lib.mkEnableOption ''
       carrying the IPv4 private ranges (10.0.0.0/8, 172.16.0.0/12,
       192.168.0.0/16) and the Tailscale ranges (100.64.0.0/10,
@@ -187,7 +187,7 @@ in
       example = [ "10.4.0.0/15" ];
       description = ''
         Subnet routes (CIDR, not a default route) offered to the tailnet and
-        relayed, TCP only, through the host network. An exit node does not
+        relayed (TCP and UDP) through the host network. An exit node does not
         carry private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and
         the like): Tailscale strips them from its default route, so those must
         be offered here. The tailnet admin approves the routes, and clients
