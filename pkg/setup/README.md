@@ -129,9 +129,11 @@ package; the optional Home Manager attributes are not added automatically.
   warning and lets the target decide whether it already trusts the closure. Without this option, profile-specific
   signing uses `homeMeta` as described above.
 - `--attic FILE` uses the host’s `attic-push-closure` command and the configured
-  local inhibit marker to suppress per-build pushes. A pre-existing marker is
-  not replaced. `--no-cache` and `--offline` disable bulk publishing; the
-  marker is still used during builds when its parent directory exists.
+  local inhibit marker to suppress per-build pushes. Concurrent setup builds
+  share the marker; the last one removes it. A marker not owned by setup's
+  current locking protocol is not replaced. `--no-cache` and `--offline`
+  disable bulk publishing; the marker is still used during builds when its
+  parent directory exists.
 - Operations target the selected Git checkout, not a nested submodule.
   `--no-git` disables sync, commit and push but still stages files for Nix.
   With autosave enabled, commits only happen after a successful build and any
@@ -139,7 +141,7 @@ package; the optional Home Manager attributes are not added automatically.
 
 ## What comes from where
 
-The package brings bash, coreutils, grep, sed, git and `resock` and puts them
+The package brings bash, coreutils, `flock`, grep, sed, git and `resock` and puts them
 ahead of the caller's `PATH`, so the tests exercise the same programs that a
 run uses. Some commands are the machine's own on purpose: `nix`, which has to
 suit the local daemon and store; `ssh`, which reads the caller's configuration

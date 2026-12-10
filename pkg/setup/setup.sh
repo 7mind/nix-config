@@ -142,7 +142,8 @@ REKEY_WITH=""
 SIGNING_NIX=""
 SYSTEM_SIGNING_KEY=""
 ATTIC_FILE=""
-ATTIC_HELD=false
+ATTIC_LEASE_FD=""
+ATTIC_LOCK_CONFLICT=75
 DO_CACHE_PUSH=true
 DO_REFRESH=false
 DO_GIT=true
@@ -225,10 +226,7 @@ die() {
 # shellcheck disable=SC2329
 report_failure() {
     local status=$?
-    if [[ "$ATTIC_HELD" == true ]] && ! rm -f -- "$ATTIC_FILE"; then
-        echo "Error: could not remove Attic inhibit marker: $ATTIC_FILE" >&2
-        if [[ $status -eq 0 ]]; then status=1; fi
-    fi
+    if ! release_attic && [[ $status -eq 0 ]]; then status=1; fi
     if [[ -n "$QUERY_DIR" ]]; then rm -rf -- "$QUERY_DIR"; fi
     if [[ $status -ne 0 ]]; then
         echo "==> Failed (exit ${status}) during: ${PHASE}" >&2
@@ -1042,13 +1040,25 @@ do_build() {
     build_system_profile
 }
 
+attic_owns_marker() {
+    [[ ! -L "$ATTIC_FILE" && "$ATTIC_FILE" -ef "${ATTIC_FILE}.setup-lock" ]]
+}
+
 inhibit_attic() {
     [[ -n "$ATTIC_FILE" && -d "$(dirname -- "$ATTIC_FILE")" ]] || return 0
-    # Claim the marker under noclobber so another run's marker is not removed.
-    if ! (set -o noclobber; : > "$ATTIC_FILE"); then
+    phase "Inhibiting Attic per-build pushes"
+    local lease="${ATTIC_FILE}.setup-lock"
+    if [[ ! -e "$lease" && ! -L "$lease" ]]; then
+        (umask 0002; set -o noclobber; : > "$lease") 2>/dev/null || true
+    fi
+    [[ -f "$lease" && ! -L "$lease" ]] || die "cannot use Attic setup lock: $lease"
+    exec {ATTIC_LEASE_FD}< "$lease"
+    flock -s "$ATTIC_LEASE_FD" || die "cannot acquire Attic setup lock: $lease"
+    # The hook tests for a regular file. A hard link identifies our marker
+    # without claiming an older or externally managed marker at the same path.
+    if ! attic_owns_marker && ! ln -T -- "$lease" "$ATTIC_FILE" 2>/dev/null && ! attic_owns_marker; then
         die "cannot claim Attic inhibit marker (already exists or is inaccessible): $ATTIC_FILE"
     fi
-    ATTIC_HELD=true
 }
 
 push_attic() {
@@ -1061,10 +1071,21 @@ push_attic() {
 }
 
 release_attic() {
-    if [[ "$ATTIC_HELD" == true ]]; then
-        rm -f -- "$ATTIC_FILE"
-        ATTIC_HELD=false
+    [[ -n "$ATTIC_LEASE_FD" ]] || return 0
+    local status=0
+    if ! flock -u "$ATTIC_LEASE_FD"; then
+        status=1
+    elif flock -nx -E "$ATTIC_LOCK_CONFLICT" "$ATTIC_LEASE_FD"; then
+        if attic_owns_marker; then rm -f -- "$ATTIC_FILE" || status=1; fi
+    elif [[ $? -ne "$ATTIC_LOCK_CONFLICT" ]]; then
+        status=1
     fi
+    exec {ATTIC_LEASE_FD}<&-
+    ATTIC_LEASE_FD=""
+    if [[ $status -ne 0 ]]; then
+        echo "Error: could not release Attic inhibit marker: $ATTIC_FILE" >&2
+    fi
+    return "$status"
 }
 
 # A profile can come with a system profile: what its host needs in place as

@@ -1,4 +1,4 @@
-{ lib, stdenv, writeShellApplication, callPackage, coreutils, gnugrep, gnused, git }:
+{ lib, stdenv, writeShellApplication, callPackage, coreutils, flock, gnugrep, gnused, git }:
 
 let
   # nix, ssh, sudo, hostname and the id that names the caller are left to the
@@ -6,7 +6,7 @@ let
   # ssh reads the caller's configuration and agent, sudo only works as the
   # system's setuid binary, and who and where one is are the machine's answers
   # (an id from the store cannot ask the host's directory services).
-  tools = [ coreutils gnugrep gnused git (callPackage ../resock { }) ];
+  tools = [ coreutils flock gnugrep gnused git (callPackage ../resock { }) ];
 in
 writeShellApplication {
   name = "setup";

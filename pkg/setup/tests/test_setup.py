@@ -26,6 +26,7 @@ import signal
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 if "SETUP" not in os.environ:
@@ -62,6 +63,10 @@ case "$1" in
     esac ;;
   build)
     [[ ! -e "$FIXTURE/fail-build" ]] || exit 1
+    if [[ -n ${BUILD_GATE:-} ]]; then
+      touch "$BUILD_GATE.ready"
+      until [[ -e "$BUILD_GATE.release" ]]; do sleep 0.02; done
+    fi
     closure="$FIXTURE/store/$(printf %s "$2" | tr -c 'A-Za-z0-9@._-' _)"
     mkdir -p "$closure"
     printf '#!%s\n' "$BASH" | tee "$closure/activate" > "$closure/installer"
@@ -842,6 +847,43 @@ class SystemDeployment(SetupCase):
         self.assertIn(".switchPackage", builds[0])
         self.assertEqual(self.calls("switch-home"), ["switch-home as=self via=local"])
         self.assertNotIn("hostMeta", self.log.read_text())
+
+    def test_parallel_builds_share_inhibition_until_the_last_build_finishes(self):
+        inhibit = self.tmp / "inhibit"
+
+        def start_build(host):
+            gate = self.tmp / host
+            process = subprocess.Popen([str(SETUP), "--system", "-n", "--attic", str(inhibit), host],
+                                       cwd=self.checkout, env=dict(self.environment, BUILD_GATE=str(gate)),
+                                       start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+            def stop():
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
+
+            self.addCleanup(stop)
+            deadline = time.monotonic() + 10
+            while not gate.with_suffix(".ready").exists():
+                if process.poll() is not None:
+                    self.fail(f"{host} never reached the build:\n{process.communicate()[0]}")
+                if time.monotonic() >= deadline:
+                    self.fail(f"{host} did not reach the build gate")
+                time.sleep(0.02)
+            return process, gate.with_suffix(".release")
+
+        first, release_first = start_build("here")
+        self.assertTrue(inhibit.is_file())
+        second, release_second = start_build("far")
+        release_first.touch()
+        output, _ = first.communicate(timeout=10)
+        self.assertEqual(first.returncode, 0, output)
+        self.assertTrue(inhibit.is_file(), "the other build is still running")
+        release_second.touch()
+        output, _ = second.communicate(timeout=10)
+        self.assertEqual(second.returncode, 0, output)
+        self.assertFalse(inhibit.exists())
 
     def test_attic_inhibits_builds_and_bulk_pushes_only_when_enabled(self):
         inhibit = self.tmp / "inhibit"
