@@ -49,6 +49,7 @@ let
     directory = "nslaunch-netbird-policy";
   };
   ordinaryClients = lib.filterAttrs (name: _: !lib.elem name managedNbClients) config.services.netbird.clients;
+  backendNames = { ts = "Tailscale"; nb = "NetBird"; wg = "WireGuard"; };
   entries = lib.mapAttrsToList (name: layout: {
     inherit layout;
     profile = profiles.${name};
@@ -57,7 +58,20 @@ let
     inherit layout;
     profile = profiles.${name};
     backend = import ./nslaunch-netbird.nix { inherit config lib pkgs layout ordinaryClients policyLock; profile = profiles.${name}; };
-  }) nbLayouts;
+  }) nbLayouts ++ lib.mapAttrsToList (name: profile:
+    let
+      layout = rec {
+        backend = "wg";
+        profileName = name;
+        namespace = "wg-${name}";
+        namespaceService = "nslaunch-${namespace}";
+        tunnelInterface = "wg-${toString profile.slot}";
+        desktop = "brave-${namespace}";
+      };
+    in {
+      inherit layout profile;
+      backend = import ./nslaunch-wireguard.nix { inherit lib pkgs layout profile; };
+    }) (lib.filterAttrs (_: profile: profile.wg != null) profiles);
 
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
@@ -71,8 +85,13 @@ let
       if [[ $data_home != /* ]]; then data_home="''${HOME:?HOME must be set}/.local/share"; fi
       printf '%s/nslaunch/profiles/%s/home\n' "$data_home" "$1"
     }
+    legacy_config_dir() {
+      local config_home="''${XDG_CONFIG_HOME:-}"
+      if [[ $config_home != /* ]]; then config_home="''${HOME:?HOME must be set}/.config"; fi
+      printf '%s/%s\n' "$config_home" "$1"
+    }
     legacy_brave_dir() {
-      printf '%s/BraveSoftware/%s\n' "''${XDG_CONFIG_HOME:-''${HOME:?HOME must be set}/.config}" "$1"
+      legacy_config_dir "BraveSoftware/$1"
     }
   '';
   appEntryManifest = pkgs.writeText "nslaunch-profiles.inc" (lib.concatMapStrings ({ layout, profile, ... }: ''
@@ -106,6 +125,14 @@ let
       appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app: ''
         ${lib.escapeShellArg name})
           shift
+          ${lib.optionalString (app.legacyConfigDir != null) ''
+            target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
+            source=$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})
+            if [[ ! -d $target && ( -e $source || -L $source ) ]]; then
+              echo 'nslaunch: close the old application and run nsmaint migrate-app ${profileName} ${name} first' >&2
+              exit 1
+            fi
+          ''}
           run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg app.name} "" ${lib.getExe app.package} "$@"
           exit 0
           ;;
@@ -117,8 +144,9 @@ let
           echo ${lib.escapeShellArg "nslaunch ${kind} ${profileName} must run as ${profile.user}, not root or another user"} >&2
           exit 1
         fi
-        if ! systemctl is-active --quiet ${layout.namespaceService}.service \
-          || ! systemctl is-active --quiet ${daemon}.service; then
+        if ! systemctl is-active --quiet ${layout.namespaceService}.service${
+          lib.optionalString (daemon != layout.namespaceService) " || ! systemctl is-active --quiet ${daemon}.service"
+        }; then
           echo ${lib.escapeShellArg "The namespace or VPN daemon is not active; check sudo nsmaint ${kind} ${profileName} status"} >&2
           exit 1
         fi
@@ -189,11 +217,11 @@ let
             --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app" "''${archive_args[@]}" -- "$@"
         )
       if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
-        echo 'Usage: nslaunch ts|nb PROFILE COMMAND [ARGS...]'
+        echo 'Usage: nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]'
         exit 0
       fi
       if [[ $# -lt 3 || -z $3 ]]; then
-        echo 'Usage: nslaunch ts|nb PROFILE COMMAND [ARGS...]' >&2
+        echo 'Usage: nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]' >&2
         exit 2
       fi
       case "$1/$2" in
@@ -207,12 +235,22 @@ let
     runtimeInputs = [ pkgs.systemd pkgs.coreutils ];
     text = ''
       ${storageFunctions}
+      migrate_profile() {
+        local owner=$1 source=$2 destination=$3
+        if [[ $(id -un) != "$owner" || $EUID -eq 0 ]]; then
+          echo 'Run profile migration as the profile owner, without sudo' >&2
+          exit 1
+        fi
+        umask 077
+        mkdir -p -- "''${destination%/*}"
+        exec ${lib.getExe pkgs.python3} ${../../pkg/nslaunch/chromium-profile-migrate.py} "$source" "$destination"
+      }
       if [[ $# == 1 && $1 == desktop-profiles ]]; then
         case "$(id -un)" in
           ${lib.concatMapStrings ({ user, ownedProfiles }: ''
             ${lib.escapeShellArg user}) printf '%s\n' ${lib.escapeShellArg (builtins.toJSON ownedProfiles)} ;;
           '') (lib.mapAttrsToList (user: ownedProfiles: { inherit user ownedProfiles; }) (lib.groupBy (profile: profile.user)
-            (lib.mapAttrsToList (name: profile: { inherit name; inherit (profile) user; tailscale = profile.ts != null; netbird = profile.nb != null; }) profiles)))}
+            (lib.mapAttrsToList (name: profile: { inherit name; inherit (profile) user; tailscale = profile.ts != null; netbird = profile.nb != null; wireguard = profile.wg != null; }) profiles)))}
           *) echo '[]' ;;
         esac
         exit 0
@@ -228,18 +266,26 @@ let
         case "$2" in
           ${lib.concatStringsSep "\n" (lib.mapAttrsToList (profileName: profile: ''
             ${lib.escapeShellArg profileName})
-              if [[ $(id -un) != ${lib.escapeShellArg profile.user} || $EUID -eq 0 ]]; then
-                echo 'Run Brave migration as the profile owner, without sudo' >&2
-                exit 1
-              fi
-              umask 077
-              destination="$(sandbox_home ${profileName})/${braveRelativeDir}"
-              mkdir -p -- "''${destination%/*}"
-              exec ${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-migrate.py} \
-                "$(legacy_brave_dir ${legacyBraveName { inherit (profile) slot; inherit profileName; }})" "$destination"
+              migrate_profile ${lib.escapeShellArg profile.user} \
+                "$(legacy_brave_dir ${legacyBraveName { inherit (profile) slot; inherit profileName; }})" \
+                "$(sandbox_home ${profileName})/${braveRelativeDir}"
               ;;
           '') profiles)}
           *) echo 'nsmaint: unknown Brave profile' >&2; exit 2 ;;
+        esac
+      fi
+      if [[ $# == 3 && $1 == migrate-app ]]; then
+        case "$2/$3" in
+          ${lib.concatStringsSep "\n" (lib.concatLists (lib.mapAttrsToList (profileName: profile:
+            lib.mapAttrsToList (name: app: ''
+              ${lib.escapeShellArg "${profileName}/${name}"})
+                migrate_profile ${lib.escapeShellArg profile.user} \
+                  "$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})" \
+                  "$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
+                ;;
+            '') (lib.filterAttrs (_: app: app.legacyConfigDir != null) profile.apps)
+          ) profiles))}
+          *) echo 'nsmaint: unknown app migration' >&2; exit 2 ;;
         esac
       fi
       if [[ $# -ge 3 && $1 == ts && $3 == desktop ]]; then
@@ -254,8 +300,9 @@ let
         esac
       fi
       if [[ $# -lt 3 || -z $3 ]]; then
-        printf '%s\n' 'Usage: sudo nsmaint ts|nb PROFILE OPERATION [ARGS...]' \
+        printf '%s\n' 'Usage: sudo nsmaint ts|wg|nb PROFILE OPERATION [ARGS...]' \
           '       nsmaint migrate-brave PROFILE (without sudo)' \
+          '       nsmaint migrate-app PROFILE APP (without sudo)' \
           '       nsmaint ts PROFILE desktop status|connect|disconnect|select-exit [ID]' >&2
         exit 2
       fi
@@ -273,7 +320,7 @@ let
   };
   desktopItem = { layout, ... }: pkgs.makeDesktopItem {
     name = layout.desktop;
-    desktopName = "Brave — ${layout.profileName} (${if layout.backend == "ts" then "Tailscale" else "NetBird"})";
+    desktopName = "Brave — ${layout.profileName} (${backendNames.${layout.backend}})";
     genericName = "Isolated web browser";
     exec = "${lib.getExe launch} ${layout.backend} ${layout.profileName} brave %U";
     icon = "brave-browser";
@@ -283,9 +330,9 @@ let
   };
   appDesktopItems = { layout, profile, ... }: lib.mapAttrsToList (name: app: pkgs.makeDesktopItem {
     name = "nslaunch-${layout.backend}-${layout.profileName}-${name}";
-    desktopName = "${app.name} — ${layout.profileName} (${if layout.backend == "ts" then "Tailscale" else "NetBird"})";
+    desktopName = "${app.name} — ${layout.profileName} (${backendNames.${layout.backend}})";
     exec = "${lib.getExe launch} ${layout.backend} ${layout.profileName} ${name} %U";
-    inherit (app) icon;
+    inherit (app) icon mimeTypes;
     terminal = false;
   }) profile.apps;
   slots = lib.mapAttrsToList (_: profile: profile.slot) profiles;
@@ -294,7 +341,7 @@ in
 {
   options.smind.nslaunch.profiles = mkOption {
     default = { };
-    description = "Named fail-closed namespace profiles. NetBird and Tailscale enrollment is independent for each profile and backend.";
+    description = "Named fail-closed network profiles with independent Tailscale, WireGuard or NetBird identities.";
     type = types.attrsOf (types.submodule {
       options = {
         user = mkOption {
@@ -337,6 +384,35 @@ in
             };
           });
         };
+        wg = mkOption {
+          default = null;
+          description = "WireGuard backend settings; null disables it for this profile.";
+          type = types.nullOr (types.submodule {
+            options = {
+              privateKeyFile = mkOption {
+                type = types.strMatching "/.*";
+                description = "Absolute runtime private key file; never copied to the store.";
+              };
+              address = mkOption {
+                type = types.nonEmptyStr;
+                description = "IPv4 address of the WireGuard interface, including its prefix length.";
+              };
+              dns = mkOption {
+                type = types.strMatching "[0-9.]+";
+                description = "IPv4 DNS resolver reachable over the tunnel.";
+              };
+              peerPublicKey = mkOption {
+                type = types.nonEmptyStr;
+                description = "Base64 public key for the configured default peer.";
+              };
+              peerEndpoints = mkOption {
+                type = types.nonEmptyListOf types.nonEmptyStr;
+                description = "Default numeric IP:port endpoints sharing one peer key; one is selected at start or explicit reset.";
+              };
+              nordvpn = lib.mkEnableOption "NordVPN exit discovery for this WireGuard profile";
+            };
+          });
+        };
         apps = mkOption {
           default = { };
           description = "Applications to run in the profile's persistent isolated home, with generated desktop launchers.";
@@ -353,6 +429,16 @@ in
               icon = mkOption {
                 type = types.nonEmptyStr;
                 description = "Desktop icon name or absolute icon path.";
+              };
+              mimeTypes = mkOption {
+                type = types.listOf types.nonEmptyStr;
+                default = [ ];
+                description = "Desktop MIME types and URI schemes this launcher handles.";
+              };
+              legacyConfigDir = mkOption {
+                type = types.nullOr (types.strMatching "[A-Za-z0-9][A-Za-z0-9.-]*");
+                default = null;
+                description = "Chromium/Electron profile directory basename under XDG_CONFIG_HOME to copy with nsmaint migrate-app.";
               };
             };
           });
@@ -384,9 +470,10 @@ in
       message = "nslaunch profile slots must be unique on each host.";
     } ] ++ lib.mapAttrsToList (name: profile: {
       assertion = builtins.match "[a-z0-9][a-z0-9-]{0,23}" name != null
-        && (profile.ts != null || profile.nb != null)
+        && (profile.ts != null || profile.nb != null || profile.wg != null)
+        && (profile.wg == null || profile.slot != 0)
         && (config.users.users.${profile.user}.isNormalUser or false);
-      message = "nslaunch profile ${name} needs a valid name, a normal user and at least one backend.";
+      message = "nslaunch profile ${name} needs a valid name, a normal user and at least one backend; WireGuard requires a nonzero slot.";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
       message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";

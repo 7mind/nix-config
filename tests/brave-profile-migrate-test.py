@@ -10,12 +10,12 @@ import tempfile
 import unittest
 
 
-HELPER = Path(__file__).resolve().parents[1] / "pkg/nslaunch/brave-profile-migrate.py"
+HELPER = Path(__file__).resolve().parents[1] / "pkg/nslaunch/chromium-profile-migrate.py"
 
 
 # Behavioral / Active / Effectual / Good Communication: the real Linux filesystem
 # and flock semantics are the behavior under test; no substitute adapter is useful.
-class BraveProfileMigrationTest(unittest.TestCase):
+class ChromiumProfileMigrationTest(unittest.TestCase):
     def setUp(self):
         fixture = tempfile.TemporaryDirectory()
         self.addCleanup(fixture.cleanup)
@@ -74,6 +74,48 @@ class BraveProfileMigrationTest(unittest.TestCase):
         self.assertEqual(launcher_lock.stat().st_mtime_ns, old_lock_info.st_mtime_ns)
         self.assertEqual(source_state.read_bytes(), local_state)
         self.assertEqual((self.source / "SingletonSocket").readlink(), self.directory / "outside")
+
+    def test_copies_slack_profile_without_replacing_source_or_destination(self):
+        host_home = self.directory / "desktop home"
+        isolated_home = self.directory / "isolated Slack home"
+        source = host_home / ".config/Slack"
+        destination = isolated_home / ".config/Slack"
+        files = {
+            "Preferences": b'{"spellcheck":{"dictionaries":["en-US"]}}',
+            "storage/slack-workspaces": b'[{"url":"https://example.invalid"}]',
+            "Local Storage/leveldb/000003.log": b"\x00\x01\xff",
+        }
+        for name, content in files.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        keyring = host_home / ".local/share/keyrings/login.keyring"
+        keyring.parent.mkdir(parents=True)
+        keyring.write_bytes(b"not profile data")
+        destination.parent.mkdir(parents=True, mode=0o700)
+        source_inode = source.stat().st_ino
+
+        result = self.run_helper(source, destination)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(set(isolated_home.iterdir()), {destination.parent})
+        self.assertEqual(set(destination.parent.iterdir()), {destination})
+        self.assertEqual(
+            {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()},
+            set(files),
+        )
+        for name, content in files.items():
+            self.assertEqual((destination / name).read_bytes(), content)
+        destination_inode = destination.stat().st_ino
+        preferences = destination / "Preferences"
+        preferences.write_bytes(b'{"spellcheck":{"dictionaries":["en-GB"]}}')
+
+        self.assert_rejected("Destination already exists", source, destination)
+        self.assertEqual(destination.stat().st_ino, destination_inode)
+        self.assertEqual(preferences.read_bytes(), b'{"spellcheck":{"dictionaries":["en-GB"]}}')
+        self.assertEqual(source.stat().st_ino, source_inode)
+        for name, content in files.items():
+            self.assertEqual((source / name).read_bytes(), content)
+        self.assertEqual(keyring.read_bytes(), b"not profile data")
 
     def test_does_not_create_a_missing_launcher_lock(self):
         result = self.run_helper()

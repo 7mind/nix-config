@@ -188,6 +188,7 @@ in
             nix-access-tokens = import ../tests/nix-access-tokens.nix { inherit pkgs; home-manager = inputs.home-manager; };
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
             nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
+            nslaunch-wireguard = import ../tests/nslaunch-wireguard.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };
@@ -197,7 +198,7 @@ in
             } ''
               mkdir -p pkg/nslaunch tests
               cp ${../pkg/nslaunch/brave-profile-ca-import.py} pkg/nslaunch/brave-profile-ca-import.py
-              cp ${../pkg/nslaunch/brave-profile-migrate.py} pkg/nslaunch/brave-profile-migrate.py
+              cp ${../pkg/nslaunch/chromium-profile-migrate.py} pkg/nslaunch/chromium-profile-migrate.py
               cp ${../pkg/nslaunch/netbird-network-policy.py} pkg/nslaunch/netbird-network-policy.py
               cp ${../pkg/nslaunch/tailscale-control.py} pkg/nslaunch/tailscale-control.py
               cp ${../tests/brave-profile-ca-managed-test.py} tests/brave-profile-ca-managed-test.py

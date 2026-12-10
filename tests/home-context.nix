@@ -83,7 +83,9 @@ assert lib.assertMsg (testbenchPavel.smind.hm.dev.git.enable && testbenchPavel.p
 assert lib.assertMsg (builtins.any (p: lib.getName p == "tig") testbenchPavel.home.packages) "testbench: tig must be in home.packages";
 assert lib.assertMsg (!hasTrx40 || !trx40Pavel.smind.hm.dev.git.rewriteGithubToSsh) "pavel-trx40: GitHub must stay on HTTPS (the host SSH key is not registered on GitHub)";
 assert lib.assertMsg (!hasTrx40 || lib.hasInfix "gh auth git-credential" (trx40Pavel.programs.git.settings.credential."https://github.com".helper or "")) "pavel-trx40: GitHub HTTPS credentials must come from gh (a manual ~/.gitconfig would shadow the HM git config)";
-assert lib.assertMsg (!hasPrivate || am5Pavel.smind.hm.electron-wrappers.slack.netns == (if builtins.elem "vpn" am5Pavel.smind.hm.globals.net.namespaces then "vpn" else null)) "pavel-am5: Slack namespace must follow declared host namespaces";
+assert lib.assertMsg (!hasPrivate || (if am5Pavel.smind.hm.electron-wrappers.slack.providedByHost then
+  builtins.all (package: !(builtins.elem (lib.getName package) [ "slack" "slack-wrapped" ])) am5Pavel.home.packages
+else am5Pavel.smind.hm.electron-wrappers.slack.netns == (if builtins.elem "vpn" am5Pavel.smind.hm.globals.net.namespaces then "vpn" else null))) "pavel-am5: Slack must not be installed outside its declared host sandbox";
 # BG @specified: Flurry reaches every harness independently of VM support.
 assert lib.assertMsg (skillWiring false && skillWiring true) "Flurry must reach Claude/Codex/Pi with or without VMs; local-test-vms must remain conditional";
 assert lib.assertMsg (scratchWiring (yoloHome true false { }) "/home/pavel/.cache"

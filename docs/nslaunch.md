@@ -11,6 +11,9 @@ smind.nslaunch.profiles.work = {
     exitNode = "work-exit";
   };
   # nb = { managementUrl = "https://netbird.example.org"; exitNetwork = "work-exit"; };
+  # wg = { privateKeyFile = "/run/agenix/work-wireguard"; address = "10.5.0.2/32";
+  #        dns = "194.242.2.4"; peerPublicKey = "<base64 peer key>";
+  #        peerEndpoints = [ "192.0.2.1:51820" ]; nordvpn = true; };
   apps.slack = {
     package = pkgs.slack;
     name = "Slack";
@@ -23,7 +26,7 @@ Use a unique slot `1`–`63` for each new profile. Slot `0` preserves the old VP
 
 ## Launch applications
 
-Run `nslaunch ts|nb PROFILE COMMAND [ARGS...]` as the profile's desktop user:
+Run `nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]` as the profile's desktop user:
 
 ```bash
 nslaunch ts work brave https://example.com/
@@ -41,6 +44,8 @@ An unregistered command uses only the VPN namespace and retains the caller's wor
 
 On the desktop where the original profile lives, quit old Brave and stop launching it from the old configuration. Then run `nsmaint migrate-brave PROFILE` **without sudo**. It copies into the new home without replacing an existing destination or removing the original. Launch with the new launcher and check bookmarks, settings and logins before treating the copy as authoritative. Saved passwords and cookies encrypted through the host keyring may not work in the new sandbox; the old profile stays available for rollback. Ordinary Brave is not touched.
 
+For an Electron app declared with `legacyConfigDir` (for example `"Slack"`), quit the old app and run `nsmaint migrate-app PROFILE APP` as the desktop user. The same offline copy rules apply. This imports `$XDG_CONFIG_HOME/<legacyConfigDir>` (`~/.config` by default) into the sandbox's `.config` directory. When legacy data exists, the launcher refuses to start the app against an empty sandbox profile until the copy is done.
+
 ## Maintain the VPN
 
 ```bash
@@ -55,5 +60,19 @@ Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interact
 `nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
 
 In GNOME, open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. A disconnect keeps the apps open and blocks their traffic rather than switching them to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
+
+### WireGuard exits
+
+```bash
+sudo nsmaint wg work status
+sudo nsmaint wg work exits nl
+sudo nsmaint wg work select-exit nl HOSTNAME_FROM_LIST
+sudo nsmaint wg work select-peer PUBLIC_KEY IP:PORT  # generic WireGuard
+sudo nsmaint wg work apply-exit                     # restore a declared endpoint
+```
+
+WireGuard profiles use slots `1`–`63`, with IPv4 inside the tunnel. There is no direct uplink in the app namespace; the kernel's encrypted WireGuard transport runs in the host namespace. DNS goes through the tunnel. When `nordvpn = true`, discovery queries NordVPN's public catalogue by country from the host, without an access token or the private key. Use NordVPN's two-letter country codes (e.g. `nl`, `gb`).
+
+Selection changes the live peer without restarting apps or replacing their network namespace. A successful command means that the kernel accepted the new peer, not that the exit works. Use `status` for the latest handshake timestamp and verify traffic through the selected exit. Existing connections may break when the public IP changes. A runtime selection survives service and host restarts; `apply-exit` clears it and selects one of the declared endpoints. If the provider API is unavailable, the running peer and the configured defaults remain usable. Avoid using the same client key against the same server from multiple active machines: one connection can displace the other. WireGuard exit selection is CLI-only; the current GNOME controls remain Tailscale-only.
 
 On the NetBird management side, distribute only the intended exit network and routing peer to each dedicated identity. The local reconciler excludes these exit networks from ordinary clients; it cannot pin a routing peer against management changes.

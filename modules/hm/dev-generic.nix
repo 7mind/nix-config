@@ -56,7 +56,9 @@
     home.packages =
       with pkgs;
       lib.optional (
-        config.smind.hm.roles.desktop && !config.smind.hm.electron-wrappers.slack.enable
+        config.smind.hm.roles.desktop
+        && !config.smind.hm.electron-wrappers.slack.enable
+        && !config.smind.hm.electron-wrappers.slack.providedByHost
       ) slack
       ++ [
         websocat

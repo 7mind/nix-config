@@ -141,6 +141,9 @@ class NordVPNConfigExtractor:
     DEFAULT_DNS = "194.242.2.4, 94.140.14.14"
     WG_PORT = 51820
     SERVER_PAGE_SIZE = 1000
+    MAX_SERVER_PAGES = 16
+    REQUEST_TIMEOUT = 10
+    MAX_RESPONSE_BYTES = 16 << 20
 
     def __init__(self, access_token: str = ""):
         """Initialize with access token (required only for full config extraction)."""
@@ -166,8 +169,10 @@ class NordVPNConfigExtractor:
                 ).decode()
                 request.add_header("Authorization", f"Basic {credentials}")
 
-            with urlopen(request) as response:
-                data = response.read().decode('utf-8')
+            with urlopen(request, timeout=self.REQUEST_TIMEOUT) as response:
+                data = response.read(self.MAX_RESPONSE_BYTES + 1)
+                if len(data) > self.MAX_RESPONSE_BYTES:
+                    raise ValueError("NordVPN API response exceeds size limit")
                 return json.loads(data)
         except HTTPError as e:
             print(f"HTTP Error {e.code}: {e.reason}", file=sys.stderr)
@@ -246,12 +251,32 @@ class NordVPNConfigExtractor:
                 raise ValueError(f"Country code '{country}' not found")
             params["filters[country_id]"] = str(country_id)
         servers = []
-        while True:
+        for _ in range(self.MAX_SERVER_PAGES):
             params["offset"] = str(len(servers))
             page = self._make_request(f"{self.SERVER_CATALOGUE_URL}?{urlencode(params)}", auth=False)
+            if not isinstance(page, list) or len(page) > self.SERVER_PAGE_SIZE:
+                raise ValueError("Invalid NordVPN server catalogue page")
             servers.extend(page)
             if len(page) < self.SERVER_PAGE_SIZE:
                 return sorted(servers, key=lambda server: server["load"])
+        raise ValueError("NordVPN server catalogue exceeds page limit")
+
+    def discover_peers(self, country: str) -> list[EndpointCandidate]:
+        """Return country-verified peers without retrieving credentials."""
+        country = country.lower()
+        if len(country) != 2 or not country.isascii() or not country.isalpha():
+            raise ValueError("Expected a two-letter NordVPN country code")
+        result = []
+        for server in self.get_servers(country):
+            countries = {location["country"]["code"].lower() for location in server["locations"]}
+            if countries != {country}:
+                raise ValueError("NordVPN returned a server outside the requested country")
+            result.append(EndpointCandidate(server["hostname"], WireGuardPeer(
+                self.peer_endpoint(server), self.peer_public_key(server),
+            )))
+        if not result:
+            raise ValueError(f"No WireGuard servers found for country '{country}'")
+        return result
 
     def create_config(
         self,

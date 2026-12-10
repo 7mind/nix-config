@@ -17,23 +17,12 @@ in
     linkConfig.Unmanaged = true;
   };
 
-  environment.etc."netns/${namespace}/resolv.conf".text = ''
-    nameserver ${resolver}
-    options timeout:2 attempts:2
-  '';
-  environment.etc."${bootstrapName}/bootstrap-resolv.conf".text = ''
-    nameserver ${bootstrapResolver}
-    options use-vc timeout:2 attempts:2
-  '';
-  environment.etc."netns/${namespace}/nsswitch.conf".text = ''
-    passwd: files
-    group: files
-    shadow: files
-    hosts: files dns
-    networks: files
-    services: files
-    protocols: files
-  '';
+  environment.etc = (import ./nslaunch-resolver.nix { inherit namespace resolver; }) // {
+    "${bootstrapName}/bootstrap-resolv.conf".text = ''
+      nameserver ${bootstrapResolver}
+      options use-vc timeout:2 attempts:2
+    '';
+  };
 
   systemd.services.${namespaceService} = {
     description = "Fail-closed network namespace ${namespace}";

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy an offline Brave user-data directory without replacing a destination."""
+"""Copy an offline Chromium-based app profile without replacing a destination."""
 
 import argparse
 from contextlib import contextmanager, ExitStack
@@ -108,9 +108,9 @@ def migrate(source, destination):
             except BlockingIOError as error:
                 raise ValueError(f"Source {LAUNCHER_LOCK} is held; quit the old instance first") from error
         if entry_exists(CHROMIUM_LOCK, dir_fd=source_fd):
-            raise ValueError(f"Source {CHROMIUM_LOCK} exists; verify Brave is stopped and resolve it manually")
+            raise ValueError(f"Source {CHROMIUM_LOCK} exists; verify the source app is stopped and resolve it manually")
 
-        staging = Path(tempfile.mkdtemp(prefix=".brave-profile-migrate-", dir=parent))
+        staging = Path(tempfile.mkdtemp(prefix=".chromium-profile-migrate-", dir=parent))
         try:
             copy_directory(source_fd, staging, top=True)
             publish(staging, destination)
@@ -122,16 +122,16 @@ def migrate(source, destination):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Copy an offline Brave user-data directory as the desktop user.",
+        description="Copy an offline Chromium-based app profile as the desktop user.",
         epilog=("Use desktop-owned source data, create a private destination parent, and prevent launches "
                 "against both profiles throughout. "
                 "The old launcher can forward same-backend launches despite the advisory lock. "
                 "This is not a live database snapshot or host migration: it does not copy the host keyring, "
                 "and saved credentials may not work."),
     )
-    parser.add_argument("source", metavar="ABSOLUTE_SOURCE", type=Path, help="old Brave user-data directory")
+    parser.add_argument("source", metavar="ABSOLUTE_SOURCE", type=Path, help="old app profile directory")
     parser.add_argument("destination", metavar="ABSOLUTE_DESTINATION", type=Path,
-                        help="new, nonexistent Brave user-data directory under the new fake home")
+                        help="new, nonexistent app profile directory under the isolated home")
     args = parser.parse_args()
     os.umask(0o077)
     try:

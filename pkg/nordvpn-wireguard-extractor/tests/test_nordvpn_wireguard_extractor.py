@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from nordvpn_wireguard_extractor import (
     ConnectivityChecker,
     ConnectivityResult,
+    EndpointCandidate,
     NordVPNConfigExtractor,
     WireGuardConnectivityChecker,
     WireGuardPeer,
@@ -159,6 +160,31 @@ class CatalogueContract:
         extractor = self.extractor([self.server(1, 104, "wireguard_udp")])
         with self.assertRaisesRegex(ValueError, "Country code 'zz' not found"):
             extractor.get_servers("zz")
+
+    def discovery_server(self, identifier, code, station, public_key):
+        server = self.server(identifier, 104, "wireguard_udp")
+        server.update({"hostname": f"ie{identifier}.nordvpn.com", "station": station})
+        server["locations"][0]["country"]["code"] = code
+        server["technologies"][0]["metadata"] = [{"name": "public_key", "value": public_key}]
+        return server
+
+    def test_discovery_preserves_peer_keys_with_endpoints(self):
+        keys = ["JdJP+08JrHAxKKwzzS6OjITmX1OfiWt4jsd6JUfmnls=", "IB78CifYS1Q1KQOjV1BfvPObTZvJNSW/RbRU5bforg8="]
+        servers = [self.discovery_server(index, "IE", f"192.0.2.{index}", key)
+                   for index, key in enumerate(keys, 1)]
+        self.assertEqual(self.extractor(servers).discover_peers("ie"), [
+            EndpointCandidate(f"ie{index}.nordvpn.com", WireGuardPeer(f"192.0.2.{index}:51820", key))
+            for index, key in enumerate(keys, 1)
+        ])
+
+    def test_discovery_rejects_mismatched_country_and_empty_results(self):
+        server = self.discovery_server(1, "US", "192.0.2.1", "unused")
+        with self.assertRaisesRegex(ValueError, "outside the requested country"):
+            self.extractor([server]).discover_peers("ie")
+        with self.assertRaisesRegex(ValueError, "No WireGuard servers"):
+            self.extractor([]).discover_peers("ie")
+        with self.assertRaisesRegex(ValueError, "Country code 'zz' not found"):
+            self.extractor([server]).discover_peers("zz")
 
 
 class DummyCatalogueTests(CatalogueContract, unittest.TestCase):

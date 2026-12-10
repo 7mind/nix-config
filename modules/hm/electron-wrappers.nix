@@ -27,6 +27,8 @@ in
 
     slack.enable = lib.mkEnableOption "wrapped Slack";
 
+    slack.providedByHost = lib.mkEnableOption "Slack installed by the host rather than Home Manager";
+
     slack.netns = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -79,6 +81,10 @@ in
   config = lib.mkMerge [
     {
       lib.electron-wrappers.wrapAppWithNetnsSlice = wrapAppWithNetnsSlice;
+      assertions = [ {
+        assertion = !(cfg.enable && cfg.slack.enable && cfg.slack.providedByHost);
+        message = "Do not install a Home Manager Slack wrapper when Slack is provided by the host.";
+      } ];
     }
     (lib.mkIf cfg.enable (
     let
