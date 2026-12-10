@@ -33,6 +33,8 @@ nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH config
 
 Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus, host keyring and audio sockets are not shared. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
 
+When GNOME prefers dark, each new Brave instance gets Adwaita's dark GTK variant. The launcher does not share the settings database or track live changes.
+
 An unregistered command uses only the VPN namespace and retains the caller's working directory, PATH and home; use this for trusted tools only. An SSH shim prevents reuse of a host-network ControlMaster. An unavailable VPN daemon prevents launch. A disconnected VPN does not fall back to the physical uplink.
 
 ### Move an existing Brave profile

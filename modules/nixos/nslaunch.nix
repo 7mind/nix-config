@@ -59,6 +59,8 @@ let
     backend = import ./nslaunch-netbird.nix { inherit config lib pkgs layout ordinaryClients policyLock; profile = profiles.${name}; };
   }) nbLayouts;
 
+  gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
+    "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
   guestArchive = "/run/nslaunch/brave-ca-archive";
@@ -136,6 +138,16 @@ let
             echo 'nslaunch: close the old Brave instance and run nsmaint migrate-brave ${profileName} first' >&2
             exit 1
           fi
+          gtk_environment=()
+          if [[ :''${XDG_CURRENT_DESKTOP:-}: == *:GNOME:* ]]; then
+            if scheme=$(timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get org.gnome.desktop.interface color-scheme); then
+              if [[ $scheme == "'prefer-dark'" ]]; then
+                gtk_environment=(${lib.getExe' pkgs.coreutils "env"} GTK_THEME=Adwaita:dark)
+              fi
+            else
+              echo 'nslaunch: could not read the GNOME color preference; using Brave defaults' >&2
+            fi
+          fi
           prepare=()
           ${lib.optionalString (archive != null) ''
             prepare=(${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-ca-import.py} --managed
@@ -143,7 +155,7 @@ let
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
           run_app ${profileName} ${kind} ${namespace} Brave ${lib.escapeShellArg (if archive == null then "" else archive.path)} \
-            "''${prepare[@]}" ${lib.getExe profile.brave.package} \
+            "''${prepare[@]}" "''${gtk_environment[@]}" ${lib.getExe profile.brave.package} \
             --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
           exit 0
         fi

@@ -28,6 +28,7 @@ let
                   blocked.append(path)
       print(json.dumps({
           "args": sys.argv[1:],
+          "gtkTheme": os.environ.get("GTK_THEME"),
           "uid": os.getuid(),
           "netns": os.readlink("/proc/self/ns/net"),
           "resolv": open("/etc/resolv.conf").read(),
@@ -241,6 +242,15 @@ pkgs.testers.runNixOSTest {
     assert "nameserver 100.100.100.100" in record["resolv"]
     assert "hosts: files dns" in record["nsswitch"]
     assert len(record["blocked"]) == 4
+    assert record["gtkTheme"] is None
+    gnome = "runuser -u browser -- env XDG_RUNTIME_DIR=/run/probe-runtime XDG_CONFIG_HOME=/run/probe-runtime/settings XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=keyfile GTK_THEME=HostOnly "
+    theme = "${pkgs.glib.bin}/bin/gsettings --schemadir ${pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}"} set org.gnome.desktop.interface color-scheme "
+    for preference, expected in [("prefer-dark", "Adwaita:dark"), ("prefer-light", None), ("default", None)]:
+        machine.succeed(gnome + theme + preference)
+        brave_theme = json.loads(machine.succeed(gnome + "nslaunch ts legacy brave"))["gtkTheme"]
+        app_theme = json.loads(machine.succeed(gnome + "nslaunch ts legacy probe"))["gtkTheme"]
+        assert brave_theme == expected, (preference, brave_theme)
+        assert app_theme is None, (preference, app_theme)
     machine.fail("nslaunch ts legacy brave")
 
     # Unenrolled, the namespace has no tunnel: the browser has no route at all.
