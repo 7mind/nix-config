@@ -193,11 +193,12 @@ in
       example = [ "10.4.0.0/15" ];
       description = ''
         Subnet routes (CIDR, not a default route) offered to the tailnet and
-        relayed (TCP and UDP) through the host network. An exit node does not
-        carry private ranges (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 and
-        the like): Tailscale strips them from its default route, so those must
-        be offered here. The tailnet admin approves the routes, and clients
-        use them only with --accept-routes.
+        relayed (TCP and UDP) through the host network. By default Tailscale
+        strips the IPv4 private ranges (RFC 1918) from its default exit routes.
+        `exitNodePrivateRanges` keeps those and the Tailscale ranges in the
+        exit routes, subject to the exclusions documented on that option.
+        The tailnet admin approves the routes, and clients use them only
+        with --accept-routes.
       '';
     };
     exposeShell = lib.mkEnableOption ''
