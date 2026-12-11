@@ -58,13 +58,13 @@ smind.nslaunch.profiles.work.mounts = {
 };
 ```
 
-Sources must be existing regular files or directories, not symlinks. Destinations must be distinct, non-overlapping paths below `/mnt`. Read-write grants respect the desktop user's host permissions. Grant only the files you intend to share, and avoid directories containing host service sockets. Restart the apps to apply mount changes.
+Sources must be existing regular files or directories, not symlinks. Destinations must be distinct, non-overlapping paths below `/mnt`. For a read-only mount that only one declared app needs, set `apps.<app>.mounts.readOnly` on the profile instead. Read-write grants respect the desktop user's host permissions. Grant only the files you intend to share, and avoid directories containing host service sockets. Restart the apps to apply mount changes.
 
 ### Use the host filesystem with a profile’s VPN
 
 Run `nslaunch --unsandboxed ts work brave` to keep the profile's network namespace and DNS but use the host filesystem for this launch. Set `smind.nslaunch.profiles.work.unconfined = true` to make this the profile default. Both use the same network-only launcher as ordinary commands, including its protections against reuse of the host resolver and SSH ControlMaster. Use this mode only for trusted apps: they can read and write host files as the desktop user, and host services or existing host instances can act outside the namespace on their behalf.
 
-Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts, per-app device and Downloads grants, isolated GNOME settings, and the sandbox's Slack sign-in broker are not applied. Profiles configured with `unconfined = true` cannot declare profile mounts or enable the sandboxed Slack sign-in broker.
+Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts, per-app device and Downloads grants, isolated GNOME settings, and the sandbox's Slack sign-in broker are not applied. Profiles configured with `unconfined = true` cannot declare profile or app mounts or enable the sandboxed Slack sign-in broker.
 
 ### Allow a device or share Downloads
 

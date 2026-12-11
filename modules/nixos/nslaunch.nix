@@ -194,7 +194,9 @@ let
           ''}
           run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
             ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
-            ${permissionArgs app.permissions} ${mountArgs profile.mounts} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "$@"
+            ${permissionArgs app.permissions} ${mountArgs (profile.mounts // {
+              readOnly = profile.mounts.readOnly ++ app.mounts.readOnly;
+            })} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -601,6 +603,11 @@ in
                 description = "Desktop icon name or absolute icon path.";
               };
               permissions = desktopPermissions;
+              mounts.readOnly = mkOption {
+                type = mountList;
+                default = [ ];
+                description = "Read-only mounts granted only to this application in the profile.";
+              };
               slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = mkOption {
@@ -667,8 +674,9 @@ in
       message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = !profile.unconfined || (profile.mounts.readOnly == [ ] && profile.mounts.readWrite == [ ]
+        && lib.all (app: app.mounts.readOnly == [ ]) (lib.attrValues profile.apps)
         && !(profile.apps.slack.slackSignIn or false));
-      message = "nslaunch profile ${name}: unconfined cannot be combined with profile mounts or the sandboxed Slack sign-in broker.";
+      message = "nslaunch profile ${name}: unconfined cannot be combined with profile or app mounts or the sandboxed Slack sign-in broker.";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);

@@ -8,6 +8,7 @@ let
   hostDir = "/home/${owner}/host-files";
   readOnly = "${hostDir}/read only";
   readWrite = "${hostDir}/read write";
+  appConfig = "${hostDir}/app-config";
   invocationInput = "${hostDir}/per-run input";
   invocationOutput = "${hostDir}/per-run output";
   project = "${hostDir}/working directory";
@@ -65,6 +66,8 @@ let
     if (printf '%s\n' changed > '/mnt/read only/country'); then exit 1; fi
     printf '%s\n' 'written in sandbox' > '/mnt/read write/marker'
     if [[ $1 == granted ]]; then
+      ${grep} -Fx 'only for this app' /mnt/app-config
+      if (printf '%s\n' unexpected > /mnt/app-config); then exit 1; fi
       test -S "$XDG_RUNTIME_DIR/pulse/native"
       test "$PULSE_SERVER" = "unix:$XDG_RUNTIME_DIR/pulse/native"
       ${audio} list short sources | ${grep} -F nslaunch_probe.monitor
@@ -77,6 +80,7 @@ let
       echo 'app download' > "$HOME/Downloads/from-app"
     else
       ! command -v xdg-open
+      test ! -e /mnt/app-config
       test ! -e "$XDG_RUNTIME_DIR/pulse/native"
       test -z "''${PULSE_SERVER:-}"
       test ! -e /dev/video8
@@ -186,6 +190,7 @@ pkgs.testers.runNixOSTest {
           name = "Granted";
           icon = "utilities-terminal";
           permissions = { audio = true; camera = true; downloads = shared; };
+          mounts.readOnly = [ { source = appConfig; target = "/mnt/app-config"; } ];
         };
         denied = { package = probe; name = "Denied"; icon = "utilities-terminal"; };
         invocation = { package = cliProbe; name = "Invocation probe"; icon = "utilities-terminal"; };
@@ -210,7 +215,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed(user + "${audio} load-module module-null-sink sink_name=nslaunch_probe")
     machine.succeed(user + "sh -c 'mkdir -p ${shared} \"${readOnly}\" \"${readWrite}\" \"$HOME/.config/Existing\"; "
         "echo shared content >${shared}/shared-file; echo private >$(dirname ${shared})/private-file; "
-        "echo fixture readonly >\"${readOnly}/country\"; echo host data >${hostDir}/host-only'")
+        "echo fixture readonly >\"${readOnly}/country\"; echo host data >${hostDir}/host-only; "
+        "echo only for this app >${appConfig}'")
     machine.succeed(user + "nslaunch wg work granted granted")
     machine.succeed("grep -Fx 'app download' ${shared}/from-app")
     machine.succeed("grep -Fx 'written in sandbox' '${readWrite}/marker'")
