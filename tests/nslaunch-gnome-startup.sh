@@ -15,7 +15,7 @@ export XDG_DATA_HOME="$work/data" XDG_DATA_DIRS="$work/system" XDG_RUNTIME_DIR="
 export XDG_CONFIG_DIRS="$work/config" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GSETTINGS_BACKEND=keyfile
 export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 NSLAUNCH_TEST_LOG="$work/commands.log"
-export NSLAUNCH_TEST_RESTORE_PID="$work/restore-pid" NSLAUNCH_TEST_RESTORED="$work/restored"
+export NSLAUNCH_TEST_RESTORE_PID="$XDG_RUNTIME_DIR/nslaunch/running/fixture.json" NSLAUNCH_TEST_RESTORED="$work/restored"
 export NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
 unset DISPLAY WAYLAND_DISPLAY
 staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
@@ -50,6 +50,7 @@ done
 if [[ -z ${WAYLAND_DISPLAY:-} ]]; then tail -80 "$work/shell.log" >&2; exit 1; fi
 "$window_tools/foot" --server="$NSLAUNCH_TEST_RESTORE_SOCKET" >"$work/matched.log" 2>&1 &
 clients+=("$!")
+mkdir -p "${NSLAUNCH_TEST_RESTORE_PID%/*}"
 printf '%s\n' "$!" > "$NSLAUNCH_TEST_RESTORE_PID"
 for ((try=0; try<40; try++)); do
     if [[ -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then break; fi
@@ -79,6 +80,7 @@ for ((try=0; try<60; try++)); do
                     diff -u <(printf '%s\n' 'wg travel desktop select-working-exit fr'{,}) \
                         <(grep 'desktop select-working-exit' "$NSLAUNCH_TEST_LOG")
                     test "$(grep -Fxc 'ts work desktop reconnect' "$NSLAUNCH_TEST_LOG")" -eq 1
+                    test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then

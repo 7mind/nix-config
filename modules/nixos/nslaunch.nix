@@ -96,6 +96,7 @@ let
     lib.mapAttrs (_: app: {
       inherit (app) icon;
       inherit (profile) trayColor;
+      showWhileVisible = app.gnomeShowIconWhileVisible;
       reopenHidden = app.gnomeReopenHidden;
     }) (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
   ) profiles));
@@ -497,6 +498,7 @@ in
               slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
+              gnomeShowIconWhileVisible = lib.mkEnableOption "keeping the GNOME restore icon visible when this application has an unminimized window";
               gnomeReopenHidden = lib.mkEnableOption "a GNOME restore icon when this application is running without a window and reopens its running instance when launched again";
               mimeTypes = mkOption {
                 type = types.listOf types.nonEmptyStr;
@@ -547,8 +549,8 @@ in
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
       message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
-      assertion = lib.all (app: !app.gnomeReopenHidden || app.gnomeRestoreIcon) (lib.attrValues profile.apps);
-      message = "nslaunch profile ${name}: gnomeReopenHidden requires gnomeRestoreIcon.";
+      assertion = lib.all (app: !(app.gnomeReopenHidden || app.gnomeShowIconWhileVisible) || app.gnomeRestoreIcon) (lib.attrValues profile.apps);
+      message = "nslaunch profile ${name}: gnomeReopenHidden and gnomeShowIconWhileVisible each require gnomeRestoreIcon.";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: !profile.apps.${app}.slackSignIn || app == "slack") (lib.attrNames profile.apps);
       message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";

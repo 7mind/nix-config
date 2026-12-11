@@ -30,7 +30,7 @@ let
           echo '{"running":[],"windows":[]}'
           exit 0
         fi
-        target=$(printf '{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s,"instance":"fixture:%s","reopenHidden":true,"trayColor":"#3584E4"}' "$pid" "$pid")
+        target=$(printf '{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s,"instance":"fixture:%s","reopenHidden":true,"showWhileVisible":%s,"trayColor":"#3584E4"}' "$pid" "$pid" "$NSLAUNCH_TEST_KEEP_ICON")
         for candidate in "$@"; do
           if [[ $candidate == "$pid" ]]; then
             printf '{"running":[%s],"windows":[%s]}\n' "$target" "$target"
@@ -57,6 +57,7 @@ let
   '';
   nslaunch = pkgs.writeShellScriptBin "nslaunch" ''
     [[ "$*" == 'ts work slack' ]] || exit 2
+    echo 'launch: ts work slack' >> "$NSLAUNCH_TEST_LOG"
     exec ${pkgs.foot}/bin/footclient --server-socket="$NSLAUNCH_TEST_RESTORE_SOCKET" \
       --no-wait --title='Sandboxed fixture' sleep infinity
   '';
@@ -67,10 +68,12 @@ pkgs.runCommand "nslaunch-gnome-runtime" {
   FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
 } ''
   export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
-  timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
-    bash ${./nslaunch-gnome-startup.sh} ${pkgs.gnome-shell} \
-    ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
-    ${extension}/share/gnome-shell/extensions/${extension.extensionUuid} \
-    ${pkgs.foot}/bin ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
+  for keep_icon in false true; do
+    NSLAUNCH_TEST_KEEP_ICON="$keep_icon" timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
+      bash ${./nslaunch-gnome-startup.sh} ${pkgs.gnome-shell} \
+      ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
+      ${extension}/share/gnome-shell/extensions/${extension.extensionUuid} \
+      ${pkgs.foot}/bin ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
+  done
   touch "$out"
 ''

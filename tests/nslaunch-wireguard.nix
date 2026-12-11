@@ -223,6 +223,7 @@ pkgs.testers.runNixOSTest {
         icon = "utilities-terminal";
         gnomeAppearance = true;
         gnomeRestoreIcon = true;
+        gnomeShowIconWhileVisible = true;
         gnomeReopenHidden = true;
         mimeTypes = [ "x-scheme-handler/slack" ];
         legacyConfigDir = "Slack";
@@ -325,6 +326,7 @@ pkgs.testers.runNixOSTest {
     assert hidden["windows"] == [] and hidden["running"] == observed["running"], hidden
     app_state, = hidden["running"]
     assert app_state["reopenHidden"] and app_state["instance"] == observed["windows"][0]["instance"], observed
+    assert app_state["showWhileVisible"] and observed["windows"][0]["showWhileVisible"], observed
     assert app_state["trayColor"] == observed["windows"][0]["trayColor"] == "#3584E4", observed
     confinement = " -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true"
     confinement += " -p ${escapeShellArg "CapabilityBoundingSet=${concatStringsSep " " serviceConfig.CapabilityBoundingSet}"}"

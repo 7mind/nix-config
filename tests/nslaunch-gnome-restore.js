@@ -20,8 +20,11 @@ function checkColor(panel) {
 
 export default class RestoreFixture extends Extension {
     enable() {
+        const persistent = GLib.getenv('NSLAUNCH_TEST_KEEP_ICON') === 'true';
+        const marker = GLib.getenv('NSLAUNCH_TEST_RESTORE_PID');
         let phase = 'waiting';
         let originalPid = null;
+        let focusDeadline = 0;
         let reloadDeadline = 0;
         this.source = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const windows = global.get_window_actors().map(actor => actor.meta_window).filter(Boolean);
@@ -29,19 +32,41 @@ export default class RestoreFixture extends Extension {
             const ordinary = windows.find(window => window.get_title() === 'Ordinary fixture');
             const icon = Main.panel.statusArea[BUTTON];
             if (phase === 'waiting' && matched && ordinary) {
-                if (icon)
-                    throw new Error('nslaunch showed an icon before the window was minimized');
-                originalPid = matched.get_pid();
+                if (persistent) {
+                    if (!icon)
+                        return GLib.SOURCE_CONTINUE;
+                    originalPid = matched.get_pid();
+                    Main.activateWindow(ordinary, global.get_current_time());
+                    phase = 'raise';
+                } else {
+                    if (icon)
+                        throw new Error('nslaunch showed an icon before the window was minimized');
+                    originalPid = matched.get_pid();
+                    matched.minimize();
+                    ordinary.minimize();
+                    phase = 'minimized';
+                }
+            } else if (phase === 'raise' && global.display.focus_window === ordinary && icon) {
+                if (matched.minimized)
+                    throw new Error('the window must already be visible before testing focus');
+                icon.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+                focusDeadline = GLib.get_monotonic_time() + 2 * GLib.USEC_PER_SEC;
+                phase = 'raising';
+            } else if (phase === 'raising' && global.display.focus_window === matched) {
+                if (!icon || matched.minimized)
+                    throw new Error('nslaunch lost its persistent icon while raising a visible window');
                 matched.minimize();
                 ordinary.minimize();
                 phase = 'minimized';
+            } else if (phase === 'raising' && GLib.get_monotonic_time() > focusDeadline) {
+                throw new Error('clicking the persistent icon did not focus the visible window');
             } else if (phase === 'minimized' && icon) {
                 if (!matched.minimized || !ordinary.minimized)
                     throw new Error('test windows both need to be minimized before the restore click');
                 checkColor(icon);
                 icon.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
                 phase = 'restoring';
-            } else if (phase === 'restoring' && matched && !matched.minimized && !icon) {
+            } else if (phase === 'restoring' && matched && !matched.minimized && Boolean(icon) === persistent) {
                 if (!ordinary.minimized)
                     throw new Error('nslaunch restored the unmatched window');
                 matched.delete(global.get_current_time());
@@ -49,7 +74,7 @@ export default class RestoreFixture extends Extension {
             } else if (phase === 'closed' && !matched && icon) {
                 icon.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
                 phase = 'reopening';
-            } else if (phase === 'reopening' && matched && !matched.minimized && !icon) {
+            } else if (phase === 'reopening' && matched && !matched.minimized && Boolean(icon) === persistent) {
                 if (!ordinary.minimized || matched.get_pid() !== originalPid)
                     throw new Error('nslaunch did not restore the window in the original app process');
                 matched.delete(global.get_current_time());
@@ -68,11 +93,25 @@ export default class RestoreFixture extends Extension {
             } else if (phase === 'reloaded') {
                 if (!matched && !ordinary && icon) {
                     checkColor(icon);
-                    Gio.Subprocess.new(['kill', '-TERM', String(originalPid)], Gio.SubprocessFlags.NONE);
-                    phase = 'quitting';
+                    if (persistent) {
+                        if (GLib.unlink(marker) !== 0)
+                            throw new Error('could not remove the fixture’s running marker');
+                        phase = 'unlisted';
+                    } else {
+                        Gio.Subprocess.new(['kill', '-TERM', String(originalPid)], Gio.SubprocessFlags.NONE);
+                        phase = 'quitting';
+                    }
                 } else if (GLib.get_monotonic_time() > reloadDeadline) {
                     throw new Error('hidden app icon missing after re-enabling nslaunch');
                 }
+            } else if (phase === 'unlisted' && !icon) {
+                GLib.file_set_contents(marker, `${originalPid}\n`);
+                phase = 'hidden-start';
+            } else if (phase === 'hidden-start' && icon) {
+                if (matched)
+                    throw new Error('the hidden launch check unexpectedly has a window');
+                Gio.Subprocess.new(['kill', '-TERM', String(originalPid)], Gio.SubprocessFlags.NONE);
+                phase = 'quitting';
             } else if (phase === 'quitting' && !icon) {
                 GLib.file_set_contents(GLib.getenv('NSLAUNCH_TEST_RESTORED'), 'restored the original process and removed its icon on quit\n');
                 this.source = 0;

@@ -27,7 +27,28 @@ export class TrayRestore {
             if (actor.meta_window)
                 this._watch(actor.meta_window);
         }
+        this._runningMonitor = this._watchRunning();
         this._schedule();
+    }
+
+    _watchRunning() {
+        try {
+            const runtime = GLib.getenv('XDG_RUNTIME_DIR');
+            if (!runtime?.startsWith('/'))
+                throw new Error('nslaunch requires an absolute XDG_RUNTIME_DIR');
+            const path = GLib.build_filenamev([runtime, 'nslaunch', 'running']);
+            if (GLib.mkdir_with_parents(path, 0o700) !== 0)
+                throw new Error('Could not create the nslaunch activity directory');
+            const monitor = Gio.File.new_for_path(path).monitor_directory(Gio.FileMonitorFlags.NONE, null);
+            monitor.connect('changed', (_monitor, file) => {
+                if (file.get_basename().endsWith('.json'))
+                    this._schedule();
+            });
+            return monitor;
+        } catch (error) {
+            logError(error, 'Could not watch nslaunch activity; polling instead');
+            return null;
+        }
     }
 
     _watch(window) {
@@ -94,7 +115,7 @@ export class TrayRestore {
                 continue;
             withWindow.add(target.instance);
             const key = targetKey(target);
-            if (window.minimized && !selected.has(key))
+            if ((target.showWhileVisible || window.minimized) && !selected.has(key))
                 selected.set(key, {window, target});
         }
         for (const target of state.running) {
@@ -102,7 +123,7 @@ export class TrayRestore {
             if (target.reopenHidden && !withWindow.has(target.instance) && !selected.has(key))
                 selected.set(key, {window: null, target});
         }
-        this._refreshHidden([...selected.values()].some(entry => entry.window === null));
+        this._refreshHidden(this._runningMonitor === null || [...selected.values()].some(entry => entry.window === null));
         for (const [key, icon] of this._icons) {
             if (!selected.has(key)) {
                 icon.panel.destroy();
@@ -150,11 +171,12 @@ export class TrayRestore {
             if (this._lifetime.is_cancelled() || !current || current.window !== window || current.target.instance !== target.instance)
                 return;
             if (window) {
-                if (!this._windows.has(window) || !window.minimized ||
-                    !state.windows.some(match => match.pid === window.get_pid() && match.instance === target.instance))
+                if (!this._windows.has(window) || !state.windows.some(match => match.pid === window.get_pid() &&
+                    match.instance === target.instance && (match.showWhileVisible || window.minimized)))
                     return;
-                window.unminimize();
-                window.activate(timestamp);
+                if (window.minimized)
+                    window.unminimize();
+                Main.activateWindow(window, timestamp);
             } else if (state.running.some(match => match.instance === target.instance && match.reopenHidden) &&
                        !state.windows.some(match => match.instance === target.instance)) {
                 await this._reopen(target);
@@ -170,6 +192,7 @@ export class TrayRestore {
     }
 
     destroy() {
+        this._runningMonitor?.cancel();
         if (this._idle)
             GLib.Source.remove(this._idle);
         this._refreshHidden(false);

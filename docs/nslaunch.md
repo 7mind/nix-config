@@ -21,6 +21,7 @@ smind.nslaunch.profiles.work = {
     icon = "${pkgs.slack}/share/icons/hicolor/512x512/apps/slack.png";
     gnomeAppearance = true;
     gnomeRestoreIcon = true;
+    gnomeShowIconWhileVisible = true;
     gnomeReopenHidden = true;
   };
 };
@@ -77,7 +78,7 @@ Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interact
 
 `nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
 
-In GNOME, `gnomeRestoreIcon = true` adds a panel icon while a matching sandboxed window is minimized. Clicking it restores the existing window. `gnomeReopenHidden = true` also shows the icon when the app is running without a window, including after unlocking GNOME. Use this only for apps like Slack that reopen the running instance on repeat launch. Set `trayColor = "#RRGGBB"` on the profile to draw its restore icons on coloured circles; omit it for the default appearance. Neither restore option keeps an app running after it quits or exposes its tray menu, unread count, or session bus.
+In GNOME, `gnomeRestoreIcon = true` adds a panel icon for minimized windows. `gnomeShowIconWhileVisible = true` also keeps it visible when the app has an unminimized window; clicking it brings that window forward. `gnomeReopenHidden = true` keeps the icon when the app is running without a window. Use it only for apps like Slack that reopen the running instance on repeat launch. Set `trayColor = "#RRGGBB"` on the profile to draw its restore icons on coloured circles; omit it for the default appearance. The icon is removed after the app quits and does not expose its tray menu, unread count, or session bus.
 
 Open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. **Reconnect** brings the sandbox’s Tailscale connection down and back up without changing its enrollment or exit selection. **Connect** is available if it is stopped. Apps stay open, with no fallback to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
 
