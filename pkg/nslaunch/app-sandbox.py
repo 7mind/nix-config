@@ -8,11 +8,16 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+import re
+import tempfile
 
 from nslaunch_status import running_app
 
 
 GUEST_HOME = Path("/home/sandbox")
+GNOME_DCONF_PROFILE = "/etc/dconf/profile/nslaunch-gnome"
+GNOME_DCONF_DATABASE = "/etc/dconf/db/nslaunch-gnome"
+BUTTON_LAYOUT = re.compile(r"'[a-zA-Z0-9_, -]*(?::[a-zA-Z0-9_, -]*)?'")
 
 
 def wayland_mount(runtime: Path, stack: ExitStack, pass_fds: list[int]) -> list[str]:
@@ -32,11 +37,34 @@ def wayland_mount(runtime: Path, stack: ExitStack, pass_fds: list[int]) -> list[
             "--setenv", "XDG_SESSION_TYPE", "wayland", "--setenv", "NIXOS_OZONE_WL", "1"]
 
 
-def data_file(name: str, data: str) -> int:
+def data_file(name: str, data: bytes) -> int:
     fd = os.memfd_create(name)
-    os.write(fd, data.encode())
+    os.write(fd, data)
     os.lseek(fd, 0, os.SEEK_SET)
     return fd
+
+
+def gnome_title_bar(layout: str, schemas: str, modules: str, *, dconf: Path,
+                    stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    if len(layout) > 256 or not BUTTON_LAYOUT.fullmatch(layout):
+        print("nslaunch: invalid GNOME title-bar layout; using app defaults", file=sys.stderr)
+        return []
+    with tempfile.TemporaryDirectory(prefix="nslaunch-dconf-") as temporary:
+        workspace = Path(temporary)
+        keys = workspace / "keys"
+        keys.mkdir()
+        (keys / "layout").write_text(f"[org/gnome/desktop/wm/preferences]\nbutton-layout={layout}\n")
+        database = workspace / "settings"
+        subprocess.run([dconf, "compile", database, keys], check=True, timeout=5)
+        database_fd = data_file("sandbox-gnome-dconf-db", database.read_bytes())
+    stack.callback(os.close, database_fd)
+    profile_fd = data_file("sandbox-gnome-dconf-profile", b"user-db:user\nsystem-db:nslaunch-gnome\n")
+    stack.callback(os.close, profile_fd)
+    pass_fds.extend((database_fd, profile_fd))
+    return ["--setenv", "DCONF_PROFILE", GNOME_DCONF_PROFILE,
+            "--setenv", "GSETTINGS_SCHEMA_DIR", schemas, "--setenv", "GIO_EXTRA_MODULES", modules,
+            "--ro-bind-data", str(profile_fd), GNOME_DCONF_PROFILE,
+            "--ro-bind-data", str(database_fd), GNOME_DCONF_DATABASE]
 
 
 def private_directory(path: Path, uid: int, stack: ExitStack, *, dir_fd: int | None = None) -> int:
@@ -83,7 +111,8 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
 
 
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
-           bin_path: Path, certificate_archive: Path | None, app_tag: list[str] | None, command: list[str]) -> int:
+           bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
+           app_tag: list[str] | None, command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -98,9 +127,9 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
         home_fd = private_directory(Path(home.name), uid, stack, dir_fd=profile_fd)
         tmp_fd = private_directory(temporary, uid, stack)
         lease_fd = lease(profile_fd, expected_netns, tmp_fd, uid, stack)
-        passwd = data_file("sandbox-passwd", f"{user}:x:{uid}:{gid}::{GUEST_HOME}:/bin/sh\n")
+        passwd = data_file("sandbox-passwd", f"{user}:x:{uid}:{gid}::{GUEST_HOME}:/bin/sh\n".encode())
         stack.callback(os.close, passwd)
-        group = data_file("sandbox-group", f"{user}:x:{gid}:\n")
+        group = data_file("sandbox-group", f"{user}:x:{gid}:\n".encode())
         stack.callback(os.close, group)
         pass_fds = [home_fd, tmp_fd, lease_fd, passwd, group]
         desktop = wayland_mount(runtime, stack, pass_fds)
@@ -126,6 +155,10 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 raise ValueError("configured certificate archive must be a regular file")
             args += ["--ro-bind-fd", str(archive_fd), "/run/nslaunch/brave-ca-archive"]
             pass_fds.append(archive_fd)
+        if title_bar is not None:
+            args += gnome_title_bar(*title_bar, dconf=bin_path / "dconf", stack=stack, pass_fds=pass_fds)
+        if gnome_dark:
+            args += ["--setenv", "GTK_THEME", "Adwaita:dark"]
         child = subprocess.Popen([*args, *desktop, "--", *command], pass_fds=pass_fds)
         try:
             record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
@@ -147,13 +180,16 @@ def main() -> int:
     parser.add_argument("--namespace-config", type=Path, required=True)
     parser.add_argument("--bin-path", type=Path, required=True)
     parser.add_argument("--certificate-archive", type=Path)
-    parser.add_argument("--app-tag", nargs=3, metavar=("PROFILE", "BACKEND", "APP"))
+    parser.add_argument("--gnome-title-bar", nargs=3, metavar=("LAYOUT", "SCHEMAS", "GIO_MODULES"))
+    parser.add_argument("--gnome-dark", action="store_true")
+    parser.add_argument("--app-tag", nargs=4, metavar=("PROFILE", "BACKEND", "APP_ID", "APP_NAME"))
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     try:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
-                      args.bin_path, args.certificate_archive, args.app_tag, args.command)
-    except (OSError, ValueError) as error:
+                      args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
+                      args.app_tag, args.command)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1
 

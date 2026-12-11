@@ -8,7 +8,7 @@ let
   });
   sandboxTools = pkgs.buildEnv {
     name = "nslaunch-sandbox-tools";
-    paths = [ pkgs.bash pkgs.coreutils pkgs.openssl ];
+    paths = [ pkgs.bash pkgs.coreutils pkgs.dconf pkgs.openssl ];
     pathsToLink = [ "/bin" ];
   };
   sandboxSources = lib.fileset.toSource {
@@ -75,6 +75,9 @@ let
 
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
+  restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON (lib.mapAttrs (_: profile:
+    lib.mapAttrs (_: app: app.icon) (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
+  ) profiles));
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
   guestArchive = "/run/nslaunch/brave-ca-archive";
@@ -133,7 +136,8 @@ let
               exit 1
             fi
           ''}
-          run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg app.name} "" ${lib.getExe app.package} "$@"
+          run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
+            ${lib.boolToString app.gnomeAppearance} -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -166,24 +170,16 @@ let
             echo 'nslaunch: close the old Brave instance and run nsmaint migrate-brave ${profileName} first' >&2
             exit 1
           fi
-          gtk_environment=()
-          if [[ :''${XDG_CURRENT_DESKTOP:-}: == *:GNOME:* ]]; then
-            if scheme=$(timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get org.gnome.desktop.interface color-scheme); then
-              if [[ $scheme == "'prefer-dark'" ]]; then
-                gtk_environment=(${lib.getExe' pkgs.coreutils "env"} GTK_THEME=Adwaita:dark)
-              fi
-            else
-              echo 'nslaunch: could not read the GNOME color preference; using Brave defaults' >&2
-            fi
-          fi
+          sandbox_options=()
           prepare=()
           ${lib.optionalString (archive != null) ''
+            sandbox_options+=(--certificate-archive ${lib.escapeShellArg archive.path})
             prepare=(${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-ca-import.py} --managed
               --user-data-dir ${guestBraveDir} --archive ${guestArchive}
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
-          run_app ${profileName} ${kind} ${namespace} Brave ${lib.escapeShellArg (if archive == null then "" else archive.path)} \
-            "''${prepare[@]}" "''${gtk_environment[@]}" ${lib.getExe profile.brave.package} \
+          run_app ${profileName} ${kind} ${namespace} brave Brave true "''${sandbox_options[@]}" -- \
+            "''${prepare[@]}" ${lib.getExe profile.brave.package} \
             --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
           exit 0
         fi
@@ -196,12 +192,27 @@ let
     runtimeInputs = [ pkgs.coreutils pkgs.systemd pkgs.util-linux pkgs.openssl ];
     text = ''
       ${storageFunctions}
+        gnome_setting() {
+          timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get "$@"
+        }
         run_app() (
-          local profile=$1 backend=$2 namespace=$3 app=$4 archive=$5 profile_home app_tmp expected_netns
-          local -a archive_args=()
-          shift 5
+          local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6
+          local profile_home app_tmp expected_netns scheme button_layout
+          local -a desktop_args=()
+          shift 6
           umask 077
-          if [[ -n $archive ]]; then archive_args=(--certificate-archive "$archive"); fi
+          if [[ $gnome_appearance == true && :''${XDG_CURRENT_DESKTOP:-}: == *:GNOME:* ]]; then
+            if scheme=$(gnome_setting org.gnome.desktop.interface color-scheme); then
+              if [[ $scheme == "'prefer-dark'" ]]; then desktop_args+=(--gnome-dark); fi
+            else
+              echo 'nslaunch: could not read the GNOME color preference; using app defaults' >&2
+            fi
+            if button_layout=$(gnome_setting org.gnome.desktop.wm.preferences button-layout); then
+              desktop_args+=(--gnome-title-bar "$button_layout" ${gnomeSchemas} ${pkgs.dconf.lib}/lib/gio/modules)
+            else
+              echo 'nslaunch: could not read the GNOME title-bar layout; using app defaults' >&2
+            fi
+          fi
           if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
             echo 'nslaunch: an absolute XDG_RUNTIME_DIR is required for sandboxed apps' >&2
             return 1
@@ -214,7 +225,7 @@ let
             ${lib.getExe pkgs.python3} ${sandboxSources}/app-sandbox.py \
             --bwrap ${lib.getExe pkgs.bubblewrap} --home "$profile_home" --tmp "$app_tmp" \
             --netns-inode "$expected_netns" --namespace-config "/etc/netns/$namespace" \
-            --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app" "''${archive_args[@]}" -- "$@"
+            --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app_id" "$app" "''${desktop_args[@]}" "$@"
         )
       if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
         echo 'Usage: nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]'
@@ -255,12 +266,20 @@ let
         esac
         exit 0
       fi
-      if [[ $# == 1 && $1 == desktop-apps ]]; then
+      if [[ $# -ge 1 && ( $1 == desktop-apps || $1 == desktop-restorable ) ]]; then
         if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
           echo 'nsmaint: an absolute XDG_RUNTIME_DIR is required for sandbox activity' >&2
           exit 1
         fi
-        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py "$XDG_RUNTIME_DIR/nslaunch"
+        if [[ $1 == desktop-apps && $# == 1 ]]; then
+          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py running "$XDG_RUNTIME_DIR/nslaunch"
+        fi
+        if [[ $1 == desktop-restorable && $# -ge 2 ]]; then
+          shift
+          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restorable "$XDG_RUNTIME_DIR/nslaunch" ${restoreApps} -- "$@"
+        fi
+        echo 'Usage: nsmaint desktop-apps | desktop-restorable PID [PID...]' >&2
+        exit 2
       fi
       if [[ $# == 2 && $1 == migrate-brave ]]; then
         case "$2" in
@@ -430,6 +449,8 @@ in
                 type = types.nonEmptyStr;
                 description = "Desktop icon name or absolute icon path.";
               };
+              gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
+              gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
               mimeTypes = mkOption {
                 type = types.listOf types.nonEmptyStr;
                 default = [ ];

@@ -5,6 +5,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import {TrayRestore} from './trayRestore.js';
 
 const MAINT = '@nsmaint@';
 const ICON = 'application-x-executable-symbolic';
@@ -56,6 +57,9 @@ function confirmed(status, target) {
 export default class SandboxExtension extends Extension {
     enable() {
         this._lifetime = new Gio.Cancellable();
+        const lifetime = this._lifetime;
+        this._trayRestore = new TrayRestore(lifetime,
+            pids => command(lifetime, 'desktop-restorable', ...pids.map(String)));
         this._fetching = false;
         this._busy = null;
         this._revision = 0;
@@ -90,6 +94,8 @@ export default class SandboxExtension extends Extension {
         GLib.Source.remove(this._timer);
         this._lifetime.cancel();
         this._lifetime = null;
+        this._trayRestore.destroy();
+        this._trayRestore = null;
         this._tile.destroy();
         this._indicator.destroy();
         this._tile = this._indicator = this._section = null;

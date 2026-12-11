@@ -16,4 +16,5 @@ runCommand "gnome-shell-extension-nslaunch" {
   install -d "$destination"
   printf '%s\n' "$metadata" > "$destination/metadata.json"
   substitute ${./extension.js} "$destination/extension.js" --replace-fail '@nsmaint@' ${lib.getExe nsmaint}
+  install -m 0644 ${./trayRestore.js} "$destination/trayRestore.js"
 ''

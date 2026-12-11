@@ -20,6 +20,12 @@ let
   probe = pkgs.writeShellScriptBin "slack" ''
     set -eu
     ${pkgs.gnugrep}/bin/grep -Fx workspace-marker "$XDG_CONFIG_HOME/Slack/Preferences"
+    if [[ ''${1:-} == appearance ]]; then
+      printf 'theme=%s\n' "$GTK_THEME"
+      test -d "$GIO_EXTRA_MODULES"
+      test -f "$GSETTINGS_SCHEMA_DIR/gschemas.compiled"
+      dconf read /org/gnome/desktop/wm/preferences/button-layout
+    fi
     if [[ ''${1:-} == watch ]]; then
       echo "$$" >"$HOME/watcher"
       while :; do
@@ -84,6 +90,8 @@ pkgs.testers.runNixOSTest {
         package = probe;
         name = "Slack Probe";
         icon = "utilities-terminal";
+        gnomeAppearance = true;
+        gnomeRestoreIcon = true;
         mimeTypes = [ "x-scheme-handler/slack" ];
         legacyConfigDir = "Slack";
       };
@@ -148,11 +156,25 @@ pkgs.testers.runNixOSTest {
     machine.succeed(f"cmp {old}/Preferences {path}/.config/Slack/Preferences")
     machine.succeed(launch + "slack check | grep -Fx workspace-marker")
 
+    gnome = prepared + "XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=keyfile GTK_THEME=HostOnly "
+    gsettings = "${pkgs.glib.bin}/bin/gsettings --schemadir ${pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}"} set "
+    layout = "close,minimize,maximize:"
+    machine.succeed(gnome + gsettings + "org.gnome.desktop.interface color-scheme prefer-dark")
+    machine.succeed(gnome + gsettings + "org.gnome.desktop.wm.preferences button-layout " + layout)
+    observed = machine.succeed(gnome + "nslaunch wg work slack appearance").splitlines()
+    assert observed == ["workspace-marker", "theme=Adwaita:dark", f"'{layout}'"], observed
+
     machine.succeed("systemd-run --unit=running-app --setenv=PATH=/run/current-system/sw/bin " + launch + "slack watch")
     machine.wait_until_succeeds(f"grep -Fx first {path}/exits")
     watcher = machine.succeed(f"head -1 {path}/watcher")
     app_main_pid = machine.succeed("systemctl show -p MainPID --value running-app.service")
     assert int(app_main_pid) > 0
+    cgroup = machine.succeed("systemctl show -p ControlGroup --value running-app.service").strip()
+    pids = machine.succeed(f"cat /sys/fs/cgroup{cgroup}/cgroup.procs").split()
+    slack_pid = next(pid for pid in pids if machine.succeed(f"cat /proc/{pid}/comm").strip() == "slack")
+    restore = json.loads(machine.succeed(prepared + f"nsmaint desktop-restorable 1 {slack_pid}"))
+    assert restore == [{"pid": int(slack_pid), "profile": "work", "backend": "wg", "appId": "slack",
+                        "app": "Slack Probe", "icon": "utilities-terminal"}], restore
     machine.succeed("nsmaint wg work select-peer '${second.public}' ${second.transport}.2:51820")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")
     assert machine.succeed(f"head -1 {path}/watcher") == watcher

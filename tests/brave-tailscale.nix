@@ -26,9 +26,19 @@ let
                   connection.connect(path)
               except OSError:
                   blocked.append(path)
+      dconf_profile = os.environ.get("DCONF_PROFILE")
+      button_layout = unrelated_setting = None
+      if dconf_profile:
+          def setting(key):
+              return subprocess.check_output(["dconf", "read", key], text=True).strip()
+
+          button_layout = setting("/org/gnome/desktop/wm/preferences/button-layout")
+          unrelated_setting = setting("/org/gnome/desktop/interface/gtk-theme")
       print(json.dumps({
           "args": sys.argv[1:],
           "gtkTheme": os.environ.get("GTK_THEME"),
+          "buttonLayout": button_layout,
+          "unrelatedSetting": unrelated_setting,
           "uid": os.getuid(),
           "netns": os.readlink("/proc/self/ns/net"),
           "resolv": open("/etc/resolv.conf").read(),
@@ -242,15 +252,24 @@ pkgs.testers.runNixOSTest {
     assert "nameserver 100.100.100.100" in record["resolv"]
     assert "hosts: files dns" in record["nsswitch"]
     assert len(record["blocked"]) == 4
-    assert record["gtkTheme"] is None
+    assert record["gtkTheme"] is None and record["buttonLayout"] is None
     gnome = "runuser -u browser -- env XDG_RUNTIME_DIR=/run/probe-runtime XDG_CONFIG_HOME=/run/probe-runtime/settings XDG_CURRENT_DESKTOP=GNOME GSETTINGS_BACKEND=keyfile GTK_THEME=HostOnly "
-    theme = "${pkgs.glib.bin}/bin/gsettings --schemadir ${pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}"} set org.gnome.desktop.interface color-scheme "
-    for preference, expected in [("prefer-dark", "Adwaita:dark"), ("prefer-light", None), ("default", None)]:
-        machine.succeed(gnome + theme + preference)
-        brave_theme = json.loads(machine.succeed(gnome + "nslaunch ts legacy brave"))["gtkTheme"]
-        app_theme = json.loads(machine.succeed(gnome + "nslaunch ts legacy probe"))["gtkTheme"]
-        assert brave_theme == expected, (preference, brave_theme)
-        assert app_theme is None, (preference, app_theme)
+    gsettings = "${pkgs.glib.bin}/bin/gsettings --schemadir ${pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}"} set "
+    machine.succeed(gnome + gsettings + "org.gnome.desktop.interface gtk-theme HostOnly")
+    for preference, expected, layout in [("prefer-dark", "Adwaita:dark", ":minimize,maximize,close"),
+                                         ("prefer-light", None, "close,minimize,maximize:"),
+                                         ("default", None, ":close")]:
+        machine.succeed(gnome + gsettings + "org.gnome.desktop.interface color-scheme " + preference)
+        machine.succeed(gnome + gsettings + "org.gnome.desktop.wm.preferences button-layout " + layout)
+        brave_settings = json.loads(machine.succeed(gnome + "nslaunch ts legacy brave"))
+        probe_settings = json.loads(machine.succeed(gnome + "nslaunch ts legacy probe"))
+        assert brave_settings["gtkTheme"] == expected and brave_settings["buttonLayout"] == f"'{layout}'", brave_settings
+        assert brave_settings["unrelatedSetting"] == "", brave_settings
+        assert probe_settings["gtkTheme"] is None and probe_settings["buttonLayout"] is None, probe_settings
+    machine.succeed(gnome + gsettings + "org.gnome.desktop.wm.preferences button-layout 'invalid;layout'")
+    brave_settings = json.loads(machine.succeed(gnome + "nslaunch ts legacy brave 2>/run/invalid-layout.log"))
+    assert brave_settings["buttonLayout"] is None, brave_settings
+    machine.succeed("grep -F 'invalid GNOME title-bar layout' /run/invalid-layout.log")
     machine.fail("nslaunch ts legacy brave")
 
     # Unenrolled, the namespace has no tunnel: the browser has no route at all.
@@ -293,9 +312,12 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(free, timeout=60)
     assert json.loads(machine.succeed(inventory)) == []
 
+    # The exit-node timer can start the daemon while the test tries to stop it.
+    machine.succeed("systemctl stop tailscale-brave-exit-node.timer tailscale-brave-exit-node.service")
     machine.succeed("systemctl stop tailscaled-brave.service")
+    machine.fail("systemctl is-active --quiet tailscaled-brave.service")
     machine.fail(launch)
-    machine.succeed("systemctl start tailscaled-brave.service")
+    machine.succeed("systemctl start tailscaled-brave.service tailscale-brave-exit-node.timer")
     machine.wait_for_unit("tailscaled-brave.service")
     machine.wait_until_succeeds("test -S /run/tailscale-brave/tailscaled.sock")
 

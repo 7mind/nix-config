@@ -18,6 +18,8 @@ smind.nslaunch.profiles.work = {
     package = pkgs.slack;
     name = "Slack";
     icon = "${pkgs.slack}/share/icons/hicolor/512x512/apps/slack.png";
+    gnomeAppearance = true;
+    gnomeRestoreIcon = true;
   };
 };
 ```
@@ -36,7 +38,7 @@ nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH config
 
 Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus, host keyring and audio sockets are not shared. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
 
-When GNOME prefers dark, each new Brave instance gets Adwaita's dark GTK variant. The launcher does not share the settings database or track live changes.
+Brave and apps with `gnomeAppearance = true` read GNOME's title-bar layout at startup, including button order and side. They use Adwaita's dark GTK variant when GNOME prefers dark. The launcher does not share the host settings database or track live changes.
 
 An unregistered command uses only the VPN namespace and retains the caller's working directory, PATH and home; use this for trusted tools only. An SSH shim prevents reuse of a host-network ControlMaster. An unavailable VPN daemon prevents launch. A disconnected VPN does not fall back to the physical uplink.
 
@@ -59,7 +61,9 @@ Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interact
 
 `nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
 
-In GNOME, open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. A disconnect keeps the apps open and blocks their traffic rather than switching them to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
+In GNOME, `gnomeRestoreIcon = true` adds a panel icon only while a matching sandboxed window is minimized. Clicking it restores the existing window. It does not keep an app running after Close or expose the app's tray menu, unread count, or session bus.
+
+Open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. A disconnect keeps the apps open and blocks their traffic rather than switching them to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
 
 ### WireGuard exits
 
