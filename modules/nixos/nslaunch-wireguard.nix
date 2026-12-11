@@ -3,6 +3,12 @@
 let
   inherit (layout) namespace namespaceService tunnelInterface;
   stateDirectory = "nslaunch-${namespace}";
+  desktop = "nslaunch-control-${namespace}";
+  desktopSocket = "/run/nslaunch-control/${namespace}.sock";
+  sources = lib.fileset.toSource {
+    root = ../../pkg/nslaunch;
+    fileset = lib.fileset.unions [ ../../pkg/nslaunch/wireguard-control.py ../../pkg/nslaunch/wireguard_desktop.py ];
+  };
   settings = pkgs.writeText "${stateDirectory}.json" (builtins.toJSON (profile.wg // {
     inherit namespace;
     interface = tunnelInterface;
@@ -11,11 +17,11 @@ let
   }));
   control = pkgs.writeShellApplication {
     name = "nslaunch-wireguard-control";
-    runtimeInputs = [ pkgs.iproute2 pkgs.nftables pkgs.wireguard-tools ];
+    runtimeInputs = [ pkgs.iproute2 pkgs.nftables pkgs.wireguard-tools pkgs.curl pkgs.dnsutils ];
     text = ''
       export PYTHONPATH=${../../pkg/nordvpn-wireguard-extractor}
       export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-      exec ${lib.getExe pkgs.python3} -s ${../../pkg/nslaunch/wireguard-control.py} ${settings} "$@"
+      exec ${lib.getExe pkgs.python3} -s ${sources}/wireguard-control.py ${settings} "$@"
     '';
   };
 in
@@ -41,11 +47,45 @@ in
       };
     };
   };
-  config.systemd = { services = { }; timers = { }; };
+  config.systemd = {
+    timers = { };
+    sockets = lib.optionalAttrs profile.wg.nordvpn {
+      ${desktop} = {
+        wantedBy = [ "sockets.target" ];
+        socketConfig = {
+          ListenStream = desktopSocket;
+          Accept = true;
+          DirectoryMode = "0755";
+          SocketMode = "0600";
+          SocketUser = profile.user;
+          MaxConnections = 4;
+          RemoveOnStop = true;
+        };
+      };
+    };
+    services = lib.optionalAttrs profile.wg.nordvpn {
+      "${desktop}@".serviceConfig = {
+        Type = "exec";
+        StandardInput = "socket";
+        StandardOutput = "journal";
+        ExecStart = lib.escapeShellArgs [ (lib.getExe control) "serve" profile.user ];
+        RuntimeMaxSec = "80s";
+        CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_NET_ADMIN" ];
+        NoNewPrivileges = true;
+        ProtectHome = true;
+        ProtectSystem = "strict";
+        PrivateTmp = true;
+        ReadWritePaths = [ "-/var/lib/${stateDirectory}" ];
+      };
+    };
+  };
+  desktopControl = lib.optionalString profile.wg.nordvpn ''
+    exec ${lib.getExe pkgs.python3} ${sources}/wireguard_desktop.py ${desktopSocket} "$@"
+  '';
   maintenance = ''
     case "$1" in
-      status|exits|select-exit|select-peer|apply-exit) exec ${lib.getExe control} "$@" ;;
-      *) echo 'Usage: sudo nsmaint wg ${layout.profileName} status|exits COUNTRY|select-exit COUNTRY HOSTNAME|select-peer PUBLIC_KEY IP:PORT|apply-exit' >&2; exit 2 ;;
+      status|exits|select-exit|select-working-exit|select-peer|apply-exit) exec ${lib.getExe control} "$@" ;;
+      *) echo 'Usage: sudo nsmaint wg ${layout.profileName} status|exits COUNTRY|select-exit COUNTRY HOSTNAME|select-working-exit COUNTRY|select-peer PUBLIC_KEY IP:PORT|apply-exit' >&2; exit 2 ;;
     esac
   '';
 }

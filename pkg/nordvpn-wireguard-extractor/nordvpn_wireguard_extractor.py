@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Callable, Optional, Protocol
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from urllib.error import URLError, HTTPError
@@ -54,11 +54,14 @@ class WireGuardConnectivityChecker:
     COMMAND_TIMEOUT_SECONDS = 10
 
     def __init__(self, private_key_file: Path, timeout_seconds: int,
-                 fwmark: int, probe_url: str):
+                 fwmark: int, probe_url: str, *, client_address: str = CLIENT_ADDRESS,
+                 extra_check: Callable[[str], None] | None = None):
         self.private_key_file = private_key_file
         self.timeout_seconds = timeout_seconds
         self.fwmark = fwmark
         self.probe_url = probe_url
+        self.client_address = client_address
+        self.extra_check = extra_check
 
     def _run(self, command: list[str]) -> str:
         return subprocess.run(
@@ -87,7 +90,7 @@ class WireGuardConnectivityChecker:
             interface_moved = True
             self._run(["ip", "-n", namespace, "link", "set", "lo", "up"])
             self._run([
-                "ip", "-n", namespace, "address", "add", self.CLIENT_ADDRESS,
+                "ip", "-n", namespace, "address", "add", self.client_address,
                 "dev", interface,
             ])
             self._run(["ip", "-n", namespace, "link", "set", interface, "up"])
@@ -121,6 +124,11 @@ class WireGuardConnectivityChecker:
             if len(addresses) != 1:
                 return ConnectivityResult(False, "tunnel response has no unique exit IP")
             exit_ip = IPv4Address(addresses[0])
+            if self.extra_check is not None:
+                try:
+                    self.extra_check(namespace)
+                except ValueError as error:
+                    return ConnectivityResult(False, str(error))
             return ConnectivityResult(True, f"handshake and tunnel request passed; exit IP {exit_ip}")
         finally:
             try:
@@ -209,6 +217,8 @@ class NordVPNConfigExtractor:
                 self._country_map = {
                     country["code"].lower(): country["id"] for country in countries
                 }
+            except TimeoutError:
+                raise
             except Exception as e:
                 print(f"Error fetching country list: {e}", file=sys.stderr)
                 return None
@@ -326,15 +336,25 @@ Endpoint = {endpoint}
                         return metadata["value"]
         raise ValueError(f"No WireGuard public key found for {server['hostname']}")
 
+    def countries(self) -> list[dict[str, str]]:
+        """Return the provider's country names and two-letter codes."""
+        result = []
+        for country in self._make_request(self.COUNTRIES_URL, auth=False):
+            code, name = country["code"], country["name"]
+            if (not isinstance(code, str) or len(code) != 2 or not code.isascii() or not code.isalpha()
+                    or not isinstance(name, str) or not name or len(name) > 100 or not name.isprintable()):
+                raise ValueError("Invalid country in NordVPN catalogue")
+            result.append({"code": code.lower(), "name": name})
+        return sorted(result, key=lambda country: country["name"].casefold())
+
     def list_countries(self):
         """List all available countries with their codes."""
         try:
-            countries = self._make_request(self.COUNTRIES_URL, auth=False)
+            countries = self.countries()
             print("Available countries:")
             print("-" * 40)
-            sorted_countries = sorted(countries, key=lambda x: x["name"])
-            for country in sorted_countries:
-                print(f"{country['code']:3s} - {country['name']}")
+            for country in countries:
+                print(f"{country['code'].upper():3s} - {country['name']}")
         except Exception as e:
             print(f"Error fetching country list: {e}", file=sys.stderr)
             sys.exit(1)

@@ -98,7 +98,8 @@ class CatalogueFixture:
     def response(self, url: str) -> list:
         parsed = urlsplit(url)
         if parsed.path.endswith("/countries"):
-            return [{"id": 104, "code": "IE"}, {"id": 228, "code": "US"}]
+            return [{"id": 228, "code": "US", "name": "United States"},
+                    {"id": 104, "code": "IE", "name": "Ireland"}]
         params = parse_qs(parsed.query)
         technology = params["filters[servers_technologies][identifier]"][0]
         servers = [
@@ -136,6 +137,11 @@ class CatalogueContract:
             "locations": [{"country": {"id": country_id}}],
             "technologies": [{"identifier": technology}],
         }
+
+    def test_countries_are_sorted_and_have_normalized_codes(self):
+        self.assertEqual(self.extractor([]).countries(), [
+            {"code": "ie", "name": "Ireland"}, {"code": "us", "name": "United States"},
+        ])
 
     def test_reads_all_pages(self):
         servers = [

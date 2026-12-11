@@ -261,7 +261,14 @@ let
           ${lib.concatMapStrings ({ user, ownedProfiles }: ''
             ${lib.escapeShellArg user}) printf '%s\n' ${lib.escapeShellArg (builtins.toJSON ownedProfiles)} ;;
           '') (lib.mapAttrsToList (user: ownedProfiles: { inherit user ownedProfiles; }) (lib.groupBy (profile: profile.user)
-            (lib.mapAttrsToList (name: profile: { inherit name; inherit (profile) user; tailscale = profile.ts != null; netbird = profile.nb != null; wireguard = profile.wg != null; }) profiles)))}
+            (lib.mapAttrsToList (name: profile: {
+              inherit name;
+              inherit (profile) user;
+              tailscale = profile.ts != null;
+              netbird = profile.nb != null;
+              wireguard = profile.wg != null;
+              nordvpn = profile.wg != null && profile.wg.nordvpn;
+            }) profiles)))}
           *) echo '[]' ;;
         esac
         exit 0
@@ -307,22 +314,23 @@ let
           *) echo 'nsmaint: unknown app migration' >&2; exit 2 ;;
         esac
       fi
-      if [[ $# -ge 3 && $1 == ts && $3 == desktop ]]; then
-        case "$2" in
+      if [[ $# -ge 3 && ( $1 == ts || $1 == wg ) && $3 == desktop ]]; then
+        case "$1/$2" in
           ${lib.concatMapStrings ({ layout, backend, ... }: ''
-            ${lib.escapeShellArg layout.profileName})
+            ${lib.escapeShellArg "${layout.backend}/${layout.profileName}"})
               shift 3
               ${backend.desktopControl}
               ;;
-          '') (lib.filter ({ layout, ... }: layout.backend == "ts") entries)}
-          *) echo 'nsmaint: unknown Tailscale profile' >&2; exit 2 ;;
+          '') (lib.filter ({ backend, ... }: (backend.desktopControl or "") != "") entries)}
+          *) echo '{"error":"Desktop VPN controls are not enabled for this profile"}'; exit 2 ;;
         esac
       fi
       if [[ $# -lt 3 || -z $3 ]]; then
         printf '%s\n' 'Usage: sudo nsmaint ts|wg|nb PROFILE OPERATION [ARGS...]' \
           '       nsmaint migrate-brave PROFILE (without sudo)' \
           '       nsmaint migrate-app PROFILE APP (without sudo)' \
-          '       nsmaint ts PROFILE desktop status|connect|disconnect|select-exit [ID]' >&2
+          '       nsmaint ts PROFILE desktop status|connect|disconnect|select-exit [ID]' \
+          '       nsmaint wg PROFILE desktop status|countries|exits COUNTRY|select-exit COUNTRY HOSTNAME' >&2
         exit 2
       fi
       if [[ $EUID -ne 0 ]]; then echo 'Run nsmaint with sudo' >&2; exit 1; fi

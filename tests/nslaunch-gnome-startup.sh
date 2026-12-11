@@ -6,6 +6,7 @@ schemas=$2
 extension=$3
 window_client=$4
 restore_fixture=$5
+picker_fixture=$6
 uuid=${extension##*/}
 observer_uuid=nslaunch-restore-test@local
 work=$(mktemp -d)
@@ -16,8 +17,11 @@ export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GSETTINGS_BACKEND=key
 export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 NSLAUNCH_TEST_LOG="$work/commands.log"
 export NSLAUNCH_TEST_RESTORE_PID="$work/restore-pid" NSLAUNCH_TEST_RESTORED="$work/restored"
 unset DISPLAY WAYLAND_DISPLAY
-mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$XDG_DATA_DIRS/gnome-shell/extensions"
-ln -s "$extension" "$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
+staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
+mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$staged_extension"
+ln -s "$extension/metadata.json" "$extension/trayRestore.js" "$staged_extension/"
+ln -s "$extension/extension.js" "$staged_extension/implementation.js"
+cp "$picker_fixture" "$staged_extension/extension.js"
 observer="$XDG_DATA_DIRS/gnome-shell/extensions/$observer_uuid"
 mkdir -p "$observer"
 printf '{"uuid":"%s","name":"Restore fixture","description":"Exercise the restore button","shell-version":["%s"]}\n' \
@@ -55,14 +59,24 @@ for ((try=0; try<60; try++)); do
         --method org.gnome.Shell.Extensions.GetExtensionInfo "$uuid" 2>/dev/null); then
         case "$info" in
             *"'state': <1.0>"*)
-                if [[ -e $NSLAUNCH_TEST_RESTORED ]] && grep -Fqx 'ts work desktop status' "$NSLAUNCH_TEST_LOG" 2>/dev/null; then
+                if [[ -f "$NSLAUNCH_TEST_LOG.result" ]]; then
+                    tail -n 40 "$NSLAUNCH_TEST_LOG.result"
+                    grep -Fqx 'ok' "$NSLAUNCH_TEST_LOG.result" || break
+                    test -e "$NSLAUNCH_TEST_RESTORED"
+                    grep -Fqx 'ts work desktop status' "$NSLAUNCH_TEST_LOG"
                     grep -Fqx 'desktop-apps' "$NSLAUNCH_TEST_LOG"
+                    if grep -Fq 'wg manual desktop' "$NSLAUNCH_TEST_LOG"; then
+                        echo 'Unexpected desktop backend call for plain WireGuard' >&2
+                        break
+                    fi
+                    diff -u <(printf '%s\n' 'wg travel desktop select-exit fr fr7.nordvpn.test'{,}) \
+                        <(grep 'desktop select-exit' "$NSLAUNCH_TEST_LOG")
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then
                         break
                     fi
-                    echo 'Sandbox Quick Settings queried the backend; the panel icon restored only the matched window'
+                    echo 'The panel icon restored only the matched window; the NordVPN picker passed'
                     exit 0
                 fi ;;
             *"'state': <3.0>"*"'error': <''>"*) ;;

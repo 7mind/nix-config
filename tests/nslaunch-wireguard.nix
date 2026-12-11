@@ -17,6 +17,101 @@ let
     transport = "198.51.100";
   };
   curl = "${pkgs.curl}/bin/curl --noproxy '*' -fsS --max-time 2";
+  controller = pkgs.lib.fileset.toSource {
+    root = ../pkg/nslaunch;
+    fileset = pkgs.lib.fileset.unions [ ../pkg/nslaunch/wireguard-control.py ../pkg/nslaunch/wireguard_desktop.py ];
+  };
+  checkedSwitch = pkgs.writeText "checked-wireguard-switch.py" ''
+    import importlib.util
+    import json
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    sys.path[:0] = ["${controller}", "${../pkg/nordvpn-wireguard-extractor}"]
+    spec = importlib.util.spec_from_file_location("control", "${controller}/wireguard-control.py")
+    control = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = control
+    spec.loader.exec_module(control)
+    from nordvpn_wireguard_extractor import ConnectivityResult, WireGuardConnectivityChecker
+
+    class Unreachable:
+        def __init__(self):
+            self.endpoints = []
+
+        def check(self, peer):
+            self.endpoints.append(peer.endpoint)
+            return ConnectivityResult(False, "no WireGuard handshake")
+
+    with tempfile.TemporaryDirectory() as work:
+        settings = Path(work) / "profile.json"
+        settings.write_text(json.dumps({
+            "namespace": "wg-work", "interface": "wg-1", "privateKeyFile": "/etc/wg-fixture/client",
+            "stateDirectory": "/var/lib/nslaunch-wg-work", "runtimeDirectory": "/run/nslaunch-wg-work",
+            "address": "10.77.0.2/32", "dns": "10.77.0.1", "peerPublicKey": "${first.public}",
+            "peerEndpoints": ["${first.transport}.2:51820"], "nordvpn": True,
+        }))
+        tunnel = control.Tunnel(settings)
+        selection = control.Selection(control.Peer("${second.transport}.2:51820", "${second.public}"),
+                                      "nl102.nordvpn.com")
+        with tunnel.locked(wait=False):
+            before = tunnel.current()
+            try:
+                tunnel.switch(selection, verify=lambda peer: tunnel.verify_exit(peer, "http://10.77.0.1:8081/"))
+            except ValueError as failure:
+                assert "handshook, but the tunnel HTTPS check failed. Previous peer restored." in str(failure), failure
+            else:
+                raise AssertionError("Unchecked peer was accepted")
+            assert tunnel.current() == before and tunnel.selected() is None
+            tunnel.resolver = "10.77.0.3"
+            try:
+                tunnel.switch(selection, verify=lambda peer: tunnel.verify_quality(peer, "http://10.77.0.1:8080/"))
+            except control.ExitVerificationFailed as failure:
+                assert "DNS check failed through resolver 10.77.0.3. Previous peer restored." in str(failure), failure
+            else:
+                raise AssertionError("Peer with failed DNS was accepted")
+            assert tunnel.current() == before and tunnel.selected() is None
+            tunnel.resolver = "10.77.0.1"
+
+            def verify(peer):
+                tunnel.verify_quality(peer, "http://10.77.0.1:8080/")
+
+            dummy = Unreachable()
+            tunnel.key_file = Path("/etc/wg-fixture/second")
+            try:
+                tunnel.select_working({selection.hostname: selection.peer}, dummy, verify, print)
+            except ValueError as failure:
+                assert "key does not match the running interface" in str(failure), failure
+            else:
+                raise AssertionError("Search ran with a different client key")
+            assert not dummy.endpoints and tunnel.current() == before
+            tunnel.key_file = Path("/etc/wg-fixture/client")
+            candidates = {"nl99.nordvpn.com": control.Peer("192.0.2.10:51820", "${second.public}")}
+            candidates.update({f"nl{number}.nordvpn.com": control.Peer(f"192.0.2.{number}:51820", "${second.public}")
+                               for number in range(10, 20)})
+            try:
+                tunnel.select_working(candidates, dummy, verify, print)
+            except ValueError as failure:
+                assert "checking 6 alternate endpoints; selection unchanged" in str(failure), failure
+            else:
+                raise AssertionError("Unreachable catalogue succeeded")
+            assert len(dummy.endpoints) == len(set(dummy.endpoints)) == control.SEARCH_LIMIT
+            assert tunnel.current() == before and tunnel.selected() is None
+
+            checker = WireGuardConnectivityChecker(tunnel.key_file, 2, int(control.TRANSPORT_MARK),
+                                                   "http://10.77.0.1:8080/probe", client_address=tunnel.address,
+                                                   extra_check=tunnel.verify_dns)
+            dead = control.Peer("${second.transport}.2:51821", "${second.public}")
+            report = []
+            result = tunnel.select_working({"nl101.nordvpn.com": dead, selection.hostname: selection.peer},
+                                           checker, verify, report.append)
+            assert report[0].endswith("no WireGuard handshake"), report
+            assert "selected after WireGuard, HTTPS and DNS checks" in result, result
+            assert tunnel.selected() == selection and tunnel.current() == selection.peer
+            assert tunnel.status()["lastHandshakeUnix"] > 0
+            assert "already active" in tunnel.select_working({selection.hostname: selection.peer}, dummy, verify, print)
+            assert len(dummy.endpoints) == control.SEARCH_LIMIT
+  '';
   probe = pkgs.writeShellScriptBin "slack" ''
     set -eu
     ${pkgs.gnugrep}/bin/grep -Fx workspace-marker "$XDG_CONFIG_HOME/Slack/Preferences"
@@ -44,7 +139,7 @@ let
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write(sys.argv[1].encode())
+            self.wfile.write(b"ip=192.0.2.10\n" if self.path == "/probe" else sys.argv[1].encode())
 
     HTTPServer((sys.argv[2], 8080), Handler).serve_forever()
   '';
@@ -64,7 +159,8 @@ let
     ip -n ${name} addr add 10.77.0.1/24 dev exit
     ip -n ${name} link set exit up
     ip netns exec ${name} ${pkgs.dnsmasq}/bin/dnsmasq --no-resolv --bind-interfaces \
-      --listen-address=10.77.0.1 --address=/exit.test/10.77.0.1 --pid-file=/run/${name}-dns.pid
+      --listen-address=10.77.0.1 --address=/exit.test/10.77.0.1 \
+      --address=/one.one.one.one/1.1.1.1 --pid-file=/run/${name}-dns.pid
     ip netns exec ${name} ${pkgs.python3}/bin/python3 ${serve} ${name} 10.77.0.1
   '';
 in
@@ -85,6 +181,7 @@ pkgs.testers.runNixOSTest {
         dns = "10.77.0.1";
         peerPublicKey = first.public;
         peerEndpoints = [ "${first.transport}.2:51820" ];
+        nordvpn = true;
       };
       apps.slack = {
         package = probe;
@@ -100,7 +197,7 @@ pkgs.testers.runNixOSTest {
     environment.etc."wg-fixture/client" = { text = client.private; mode = "0400"; };
     environment.etc."wg-fixture/first" = { text = first.private; mode = "0400"; };
     environment.etc."wg-fixture/second" = { text = second.private; mode = "0400"; };
-    environment.systemPackages = [ pkgs.curl pkgs.iproute2 pkgs.wireguard-tools ];
+    environment.systemPackages = [ pkgs.curl pkgs.dnsutils pkgs.iproute2 pkgs.wireguard-tools ];
   };
 
   # Behavioral-Active Effectual Good-Communication: kernel WireGuard and controlled peers.
@@ -142,7 +239,14 @@ pkgs.testers.runNixOSTest {
     machine.fail("ip link show wg-1")
     machine.fail("runuser -u nobody -- nslaunch wg work true")
     machine.fail("runuser -u browser -- nsmaint wg work apply-exit")
-    machine.fail("nsmaint wg work exits nl")
+    read = "runuser -u browser -- nsmaint wg work desktop "
+    assert json.loads(machine.succeed(read + "status"))["status"]["lastHandshakeUnix"] > 0
+    machine.fail("runuser -u nobody -- nsmaint wg work desktop status")
+    machine.fail("nsmaint wg work desktop status")
+    machine.fail(read + "select-peer public-key 192.0.2.1:51820")
+    machine.fail(read + "exits 'invalid code'")
+    code, output = machine.execute("nsmaint wg work select-working-exit 'invalid code' 2>&1")
+    assert code != 0 and "Expected a two-letter NordVPN country code" in output, output
     machine.succeed("grep -Eq '^Exec=.* wg work slack %U$' /run/current-system/sw/share/applications/nslaunch-wg-work-slack.desktop")
     machine.succeed("grep -Eq '^MimeType=x-scheme-handler/slack;?$' /run/current-system/sw/share/applications/nslaunch-wg-work-slack.desktop")
 
@@ -175,12 +279,14 @@ pkgs.testers.runNixOSTest {
     restore = json.loads(machine.succeed(prepared + f"nsmaint desktop-restorable 1 {slack_pid}"))
     assert restore == [{"pid": int(slack_pid), "profile": "work", "backend": "wg", "appId": "slack",
                         "app": "Slack Probe", "icon": "utilities-terminal"}], restore
-    machine.succeed("nsmaint wg work select-peer '${second.public}' ${second.transport}.2:51820")
+    machine.succeed("${pkgs.python3}/bin/python3 ${checkedSwitch}")
+    machine.fail("ip netns list | grep -q '^nordcheck-'")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")
     assert machine.succeed(f"head -1 {path}/watcher") == watcher
     assert machine.succeed("systemctl show -p MainPID --value running-app.service") == app_main_pid
     assert machine.succeed("stat -Lc %i /run/netns/wg-work").strip() == namespace
-    status = json.loads(machine.succeed("nsmaint wg work status"))
+    status = json.loads(machine.succeed(read + "status"))["status"]
+    assert status["selection"]["hostname"] == "nl102.nordvpn.com", status
     assert status["kernelPeer"]["public_key"] == "${second.public}" and status["lastHandshakeUnix"] > 0, status
     machine.fail("nsmaint wg work select-peer not-a-key ${first.transport}.2:51820")
     machine.fail("nsmaint wg work select-peer '${client.public}' ${first.transport}.2:51820")
