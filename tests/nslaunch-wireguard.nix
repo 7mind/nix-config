@@ -35,7 +35,8 @@ let
     control = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = control
     spec.loader.exec_module(control)
-    from nordvpn_wireguard_extractor import ConnectivityResult, WireGuardConnectivityChecker
+    from nordvpn_wireguard_extractor import ConnectivityResult, EndpointCandidate, WireGuardConnectivityChecker, WireGuardPeer
+    from wireguard_desktop import arguments
 
     def test_key(number):
         return base64.b64encode(bytes([number]) * 32).decode()
@@ -121,19 +122,19 @@ let
             ], attempts
             assert tunnel.current() == before and tunnel.selected() is None
 
-            checker = WireGuardConnectivityChecker(tunnel.key_file, 2, int(control.TRANSPORT_MARK),
-                                                   "http://10.77.0.1:8080/probe", client_address=tunnel.address,
-                                                   extra_check=tunnel.verify_dns)
-            dead = control.Peer("${second.transport}.2:51821", test_key(143))
-            report = []
-            result = tunnel.select_working({"nl101.nordvpn.com": dead, selection.hostname: selection.peer},
-                                           checker, verify, report.append)
-            assert report[0].endswith("no WireGuard handshake"), report
-            assert "selected after WireGuard, HTTPS and DNS checks" in result, result
-            assert tunnel.selected() == selection and tunnel.current() == selection.peer
-            assert tunnel.status()["lastHandshakeUnix"] > 0
-            assert "already active" in tunnel.select_working({selection.hostname: selection.peer}, dummy, verify, print)
-            assert len(dummy.endpoints) == control.SEARCH_LIMIT
+        class Catalogue:
+            def discover_peers(self, country):
+                assert country == "nl", country
+                return [EndpointCandidate("nl101.nordvpn.com", WireGuardPeer("${second.transport}.2:51821", test_key(143))),
+                        EndpointCandidate(selection.hostname, WireGuardPeer(selection.peer.endpoint, selection.peer.public_key))]
+
+        WireGuardConnectivityChecker.PROBE_URL = "http://10.77.0.1:8080/probe"
+        request = arguments({"operation": "select-working-exit", "country": "nl"})
+        reply = control.desktop_operation(tunnel, Catalogue(), *request)
+        assert "selected after WireGuard, HTTPS and DNS checks" in reply["message"], reply
+        assert reply["status"]["selection"] == selection.to_record() and reply["status"]["lastHandshakeUnix"] > 0, reply
+        assert tunnel.selected() == selection and tunnel.current() == selection.peer
+        assert "already active" in control.desktop_operation(tunnel, Catalogue(), *request)["message"]
   '';
   probe = pkgs.writeShellScriptBin "slack" ''
     set -eu
@@ -310,7 +311,12 @@ pkgs.testers.runNixOSTest {
     app_state, = hidden["running"]
     assert app_state["reopenHidden"] and app_state["instance"] == observed["windows"][0]["instance"], observed
     assert app_state["trayColor"] == observed["windows"][0]["trayColor"] == "#3584E4", observed
-    machine.succeed("${pkgs.python3}/bin/python3 ${checkedSwitch}")
+    machine.succeed("systemctl cat nslaunch-control-wg-work@.service | grep -E '^ReadWritePaths=.*[/]run/netns( |$)'")
+    confinement = " -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true"
+    confinement += " -p 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN'"
+    confinement += " -p 'ReadWritePaths=/run/netns /var/lib/nslaunch-wg-work'"
+    tools = " --setenv=PATH=${pkgs.lib.makeBinPath [ pkgs.iproute2 pkgs.wireguard-tools pkgs.curl pkgs.dnsutils ]}"
+    machine.succeed("systemd-run --wait --pipe --collect" + confinement + tools + " ${pkgs.python3}/bin/python3 ${checkedSwitch}")
     machine.fail("ip netns list | grep -q '^nordcheck-'")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")
     assert machine.succeed(f"head -1 {path}/watcher") == watcher

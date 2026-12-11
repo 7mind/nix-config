@@ -12,8 +12,10 @@ REQUEST_LIMIT = 1024
 REPLY_LIMIT = 1024 * 1024
 REQUEST_TIMEOUT = 4
 REPLY_TIMEOUT = 75
+# The bounded batch search can run several probes and live verifications per request.
+SEARCH_REPLY_TIMEOUT = 25 * 60
 COMMAND_ARGS = {"status": (), "countries": (), "exits": ("country",),
-                "select-exit": ("country", "hostname")}
+                "select-exit": ("country", "hostname"), "select-working-exit": ("country",)}
 
 
 def read_message(connection, limit):
@@ -73,6 +75,8 @@ def main():
             connection.settimeout(REPLY_TIMEOUT)
             connection.connect(str(args.socket))
             send_message(connection, message)
+            if args.operation == "select-working-exit":
+                connection.settimeout(SEARCH_REPLY_TIMEOUT)
             reply = read_message(connection, REPLY_LIMIT)
     except (OSError, ValueError):
         reply = {"error": "Sandbox WireGuard controls are unavailable or timed out"}

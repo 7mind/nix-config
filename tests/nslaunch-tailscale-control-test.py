@@ -29,6 +29,8 @@ class FakeClient:
     def __init__(self):
         self.observed = fixture()
         self.commands = []
+        self.saved_exit = None
+        self.fail_up = False
 
     def status(self):
         return copy.deepcopy(self.observed)
@@ -36,10 +38,14 @@ class FakeClient:
     def run(self, *args):
         self.commands.append(args)
         if args == ("up", "--timeout=5s"):
+            if self.fail_up:
+                raise control.ControlError("test up failed")
             self.observed["BackendState"] = "Running"
+            if self.saved_exit is not None:
+                self.observed["ExitNodeStatus"] = self.saved_exit
         elif args == ("down",):
             self.observed["BackendState"] = "Stopped"
-            self.observed.pop("ExitNodeStatus", None)
+            self.saved_exit = self.observed.pop("ExitNodeStatus", None)
         elif args != ("set", "--exit-node=100.64.1.1"):
             raise AssertionError(args)
 
@@ -66,6 +72,26 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(self.invoke("connect")["state"], "Running")
         self.assertEqual(self.invoke("disconnect")["state"], "Stopped")
         self.assertEqual(self.client.commands, [("up", "--timeout=5s"), ("down",)])
+
+    def test_reconnect_cycles_only_the_connected_sandbox_and_preserves_exit(self):
+        self.client.observed.update(BackendState="Running", ExitNodeStatus={"ID": "one", "Online": True})
+        result = self.invoke("reconnect")
+        self.assertEqual(self.client.commands, [("down",), ("up", "--timeout=5s")])
+        self.assertEqual(result["state"], "Running")
+        self.assertEqual(result["exit"], {"id": "one", "online": True})
+
+    def test_failed_reconnect_is_not_reported_as_connected(self):
+        self.client.observed["BackendState"] = "Running"
+        self.client.fail_up = True
+        with self.assertRaisesRegex(control.ControlError, "test up failed"):
+            self.invoke("reconnect")
+        self.assertEqual(self.invoke("status")["state"], "Stopped")
+
+    def test_reconnect_does_not_run_on_an_unenrolled_client(self):
+        self.client.observed["BackendState"] = "NeedsLogin"
+        with self.assertRaisesRegex(control.ControlError, "not connected"):
+            self.invoke("reconnect")
+        self.assertEqual(self.client.commands, [])
 
     def test_exit_choice_is_not_reported_until_observed(self):
         self.client.observed["BackendState"] = "Running"

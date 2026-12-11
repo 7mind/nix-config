@@ -118,7 +118,7 @@ in
         StandardOutput = "journal";
         ExecStart = lib.escapeShellArgs [ (lib.getExe pkgs.python3) "${controlScript}" "serve"
           (lib.getExe pkgs.tailscale) socketPath profile.user cfg.exitNode controlLock ];
-        RuntimeMaxSec = "30s";
+        RuntimeMaxSec = "40s";
         CapabilityBoundingSet = "";
         NoNewPrivileges = true;
         ProtectHome = true;

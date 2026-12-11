@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import SandboxExtension from './implementation.js';
 
@@ -71,38 +72,21 @@ export default class SandboxExtensionFixture extends SandboxExtension {
             'Plain WireGuard profile must display configuration, not query unsupported status');
         check(view.peer.label.text === 'Active peer · 192.0.2.1:51820', 'Configured peer endpoint missing');
         check(view.handshake.label.text === 'No handshake observed', 'Missing handshake not distinguished');
-        check(!commands().some(line => / desktop (countries|exits|select-exit)( |$)/.test(line)),
-            'Catalogue or switch queried before opening the picker');
+        check(!commands().some(line => / desktop (countries|select-working-exit)( |$)/.test(line)),
+            'Catalogue or search queried before opening the picker');
 
         Main.panel.statusArea.quickSettings.menu.open();
         this._tile.menu.open();
         picker.item.menu.open(false);
         await waitFor(() => results(picker).length === 2, 'NordVPN countries did not load');
+        check(picker._switch.label === 'Find working exit' && !picker._switch.reactive,
+            'Picker requires a selected country before finding a working exit');
         choose(picker, 'NL', 'Netherlands (NL)');
-        await waitFor(() => commands().includes('wg travel desktop exits nl'), 'Country code did not reach backend');
-        click(picker._changeCountry);
-        choose(picker, 'France', 'France (FR)');
-        await waitFor(() => results(picker).length === 5, 'Server results did not load and paginate');
-        check(!picker._switch.reactive, 'Switch enabled before server selection');
-        click(results(picker)[0]);
-        check(results(picker)[0].label === 'fr1.nordvpn.test · Current' && !picker._switch.reactive,
-            'Kernel endpoint did not mark and block the installed server');
-        click(results(picker)[1]);
-        picker._switch.grab_key_focus();
-        await pause(250);
-        const [, switchY] = picker._switch.get_transformed_position();
-        const [, switchHeight] = picker._switch.get_transformed_size();
-        const [, viewportY] = this._scroller.get_transformed_position();
-        const [, viewportHeight] = this._scroller.get_transformed_size();
-        check(switchY >= viewportY && switchY + switchHeight <= Math.min(global.stage.height, viewportY + viewportHeight),
-            `Focusing Switch exit did not scroll it into view: ${switchY}+${switchHeight}; viewport ${viewportY}+${viewportHeight}`);
-        click(picker._next);
-        check(results(picker).length === 2 && results(picker)[1].label === 'fr7.nordvpn.test', 'Wrong server page');
-        await pause(700);
-        check(results(picker).length === 2 && results(picker)[1].label === 'fr7.nordvpn.test', 'Obsolete country response rendered');
-        picker._entry.set_text('FR7');
-        check(results(picker).length === 1 && results(picker)[0].label === 'fr7.nordvpn.test', 'Hostname filter failed');
-        check(!commands().some(line => line.includes(' desktop select-exit')), 'Picker wrote before explicit switch');
+        choose(picker, 'fr', 'France (FR)');
+        check(picker._selectionLabel.label.text === 'Selected · France' && picker._switch.reactive,
+            'Country selection did not enable the search');
+        check(!commands().some(line => / desktop (exits|select-exit|select-working-exit)( |$)/.test(line)),
+            'Selecting a country queried servers or changed an exit before confirmation');
 
         await waitFor(() => !this._fetching, 'Initial refresh did not finish');
         picker._entry.grab_key_focus();
@@ -111,26 +95,35 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         GLib.file_set_contents(`${LOG}.state.apps`, 'new');
         await waitFor(() => view.apps.label.text === 'Running: New app', 'Polling did not update running apps');
         check(this._views.get('travel').nordvpn === picker && picker.item.menu.isOpen &&
-            picker._entry.get_text() === 'FR7' && global.stage.get_key_focus() === focus,
+            picker._entry.get_text() === 'fr' && global.stage.get_key_focus() === focus,
             'Polling recreated the picker or lost its search/focus');
 
-        click(results(picker)[0]);
-        check(picker._switch.reactive, 'Switch unavailable after server selection');
-        check(!commands().some(line => line.includes(' desktop select-exit')), 'Selecting a row wrote to the backend');
         click(picker._switch);
-        check(picker._message.label.text.startsWith('Switching exit') && !picker._switch.reactive, 'No exclusive switch progress');
-        await waitFor(() => picker._message.label.text.includes('prior peer restored'), 'Backend switch error not shown');
+        check(picker._message.label.text.includes('in France') && !picker._switch.reactive && !results(picker)[0].reactive,
+            'Search did not report progress or prevent a concurrent country selection');
+        await waitFor(() => picker._message.label.text.includes('selection unchanged'), 'Backend exhaustion was not shown');
         check(view.peer.label.text === 'Active peer · 192.0.2.1:51820' &&
-            view.handshake.label.text === 'No handshake observed', 'Failed switch replaced previous observations');
-        await waitFor(() => !this._fetching, 'Refresh after switch failure did not finish');
-        check(commands().filter(line => line.includes(' desktop select-exit')).length === 1, 'Failed switch retried automatically');
+            view.handshake.label.text === 'No handshake observed', 'Failed search replaced previous observations');
+        await waitFor(() => !this._fetching, 'Refresh after failure did not finish');
+        check(commands().filter(line => line.includes(' desktop select-working-exit')).length === 1,
+            'Failed search retried automatically');
 
         GLib.file_set_contents(`${LOG}.state.retry`, 'yes');
         click(picker._switch);
-        await waitFor(() => picker._message.label.text.includes('reachability verified'), 'Verified switch not reported');
+        await waitFor(() => picker._message.label.text.includes('selected after WireGuard, HTTPS and DNS checks'),
+            'Search result was not shown');
         check(view.peer.label.text === 'Active peer · fr7.nordvpn.test' &&
             view.handshake.label.text.startsWith('Last handshake'), 'Verified peer hostname/handshake missing');
-        check(results(picker)[0].label === 'fr7.nordvpn.test · Current' && !picker._switch.reactive,
-            'Verified server was not marked current or can be switched to again');
+
+        const work = this._views.get('work');
+        const buttons = () => work.tailscale.box.get_children().flatMap(row => row.get_children())
+            .filter(actor => actor instanceof St.Button);
+        const reconnect = () => buttons().find(button => button.label === 'Reconnect');
+        check(!buttons().some(button => button.label === 'Disconnect'), 'Deprecated Disconnect button is still visible');
+        click(reconnect());
+        check(!reconnect().reactive, 'Reconnect enabled while cycling the connection');
+        await waitFor(() => commands().includes('ts work desktop reconnect') && reconnect()?.reactive,
+            'Reconnect did not finish');
+        check(work.tailscalePicker.label.text.includes('office.test'), 'Reconnect lost the observed Tailscale exit');
     }
 }

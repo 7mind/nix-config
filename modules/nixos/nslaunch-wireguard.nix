@@ -69,13 +69,13 @@ in
         StandardInput = "socket";
         StandardOutput = "journal";
         ExecStart = lib.escapeShellArgs [ (lib.getExe control) "serve" profile.user ];
-        RuntimeMaxSec = "80s";
+        RuntimeMaxSec = "26min";
         CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_NET_ADMIN" ];
         NoNewPrivileges = true;
         ProtectHome = true;
         ProtectSystem = "strict";
         PrivateTmp = true;
-        ReadWritePaths = [ "-/var/lib/${stateDirectory}" ];
+        ReadWritePaths = [ "/run/netns" "-/var/lib/${stateDirectory}" ];
       };
     };
   };

@@ -89,22 +89,19 @@ function confirmed(status, target) {
     if (!status || !target)
         return false;
     switch (target.operation) {
-    case 'connect': return status.state === 'Running';
-    case 'disconnect': return status.state === 'Stopped';
+    case 'connect':
+    case 'reconnect': return status.state === 'Running';
     case 'select-exit': return status.exit?.id === target.id;
     }
     return false;
 }
 
 class NordVpnPicker {
-    constructor(menu, catalogue, switchExit) {
-        this._catalogue = catalogue;
-        this._switchExit = switchExit;
+    constructor(menu, loadCountries, findExit) {
+        this._loadCountries = loadCountries;
+        this._findExit = findExit;
         this._countries = null;
         this._country = null;
-        this._exits = null;
-        this._selected = null;
-        this._current = null;
         this._page = 0;
         this._load = null;
         this._loadError = null;
@@ -118,9 +115,8 @@ class NordVpnPicker {
         // The Sandboxes viewport owns scrolling.
         submenu.actor.set_mouse_scrolling(false);
         submenu.actor.set_touch_scrolling(false);
-        this._countryLabel = text(submenu, 'Choose a country');
-        this._changeCountry = action(submenu, 'Change country', () => this._setCountry(null), true);
-        this._entry = new St.Entry({can_focus: true, x_expand: true});
+        const prompt = 'Find a country by name or code';
+        this._entry = new St.Entry({can_focus: true, x_expand: true, hint_text: prompt, accessible_name: prompt});
         row(submenu).add_child(this._entry);
         this._entry.clutter_text.connect('text-changed', () => {
             this._page = 0;
@@ -135,9 +131,7 @@ class NordVpnPicker {
         this._next = buttonIn(this._pager, 'Next', () => this._turnPage(1));
         this._selectionLabel = text(submenu, '', true);
         this._message = text(submenu, '', true);
-        this._switch = action(submenu, 'Switch exit', () => this._selectExit(), false);
-
-        this._updatePrompt();
+        this._switch = action(submenu, 'Find working exit', () => this._selectExit(), false);
         this._renderResults();
         this._updateControls();
         this.item.menu.connect('open-state-changed', (_submenu, open) => {
@@ -150,83 +144,36 @@ class NordVpnPicker {
         });
     }
 
-    updateStatus(current, canSwitch) {
-        this._current = current;
+    updateAvailability(canSwitch) {
         this._canSwitch = canSwitch;
         this._updateControls();
     }
 
-    _isCurrent(result) {
-        if (!this._current || !result)
-            return false;
-        if (this._current.hostname)
-            return result.hostname === this._current.hostname;
-        return result.endpoint === this._current.endpoint;
-    }
-
-    _updateResult(result, button) {
-        if (this._country) {
-            button.label = result.hostname + (this._isCurrent(result) ? ' · Current' : '');
-            button.checked = result === this._selected;
-        }
+    _updateResult(country, button) {
+        button.checked = country === this._country;
         setEnabled(button, !this._busy);
     }
 
-    _updatePrompt() {
-        const prompt = this._country ? 'Filter by hostname' : 'Find a country by name or code';
-        this._countryLabel.label.text = this._country ? `Country · ${this._country.name}` : 'Choose a country';
-        this._changeCountry.get_parent().visible = this._country !== null;
-        this._entry.hint_text = prompt;
-        this._entry.accessible_name = prompt;
-        this._switch.get_parent().visible = this._country !== null;
-    }
-
     _updateControls() {
-        setEnabled(this._switch, this._canSwitch && !this._busy && this._selected !== null && !this._isCurrent(this._selected));
-        setEnabled(this._changeCountry, !this._busy);
-        this._selectionLabel.visible = this._country !== null;
-        this._selectionLabel.label.text = this._selected ? `Selected · ${this._selected.hostname}` : 'Select a server';
+        setEnabled(this._switch, this._canSwitch && !this._busy && this._country !== null);
+        this._selectionLabel.label.text = this._country ? `Selected · ${this._country.name}` : 'Choose a country';
         this._message.visible = this._message.label.text.length > 0;
-        for (const [result, button] of this._resultButtons)
-            this._updateResult(result, button);
-    }
-
-    _setCountry(country) {
-        this._load?.cancel();
-        this._load = null;
-        this._loadError = null;
-        this._country = country;
-        this._exits = null;
-        this._selected = null;
-        this._page = 0;
-        this._message.label.text = '';
-        this._updatePrompt();
-        this._entry.set_text('');
-        this._entry.grab_key_focus();
-        this._updateControls();
-        if (country)
-            this._loadCatalogue();
-        else
-            this._renderResults();
+        for (const [country, button] of this._resultButtons)
+            this._updateResult(country, button);
     }
 
     async _loadCatalogue() {
         const load = new Gio.Cancellable();
-        const country = this._country;
         this._load = load;
         this._loadError = null;
         this._renderResults();
         try {
-            const reply = await (country ? this._catalogue(load, 'exits', country.code) : this._catalogue(load, 'countries'));
+            const reply = await this._loadCountries(load);
             if (this._load !== load || load.is_cancelled())
                 return;
-            const list = country ? reply?.exits : reply?.countries;
-            if (!Array.isArray(list))
+            if (!Array.isArray(reply?.countries))
                 throw new Error('NordVPN catalogue is unavailable');
-            if (country)
-                this._exits = list;
-            else
-                this._countries = list;
+            this._countries = reply.countries;
         } catch (error) {
             if (this._load === load && !load.is_cancelled())
                 this._loadError = error.message;
@@ -247,39 +194,31 @@ class NordVpnPicker {
             this._resultsLabel.label.text = this._loadError;
             return;
         }
-        const list = this._country ? this._exits : this._countries;
-        if (list === null) {
-            this._resultsLabel.label.text = this._country ? 'Loading NordVPN servers…' : 'Loading NordVPN countries…';
+        if (this._countries === null) {
+            this._resultsLabel.label.text = 'Loading NordVPN countries…';
             return;
         }
         const query = this._entry.get_text().trim().toLowerCase();
-        const matches = this._country
-            ? list.filter(({hostname}) => hostname.toLowerCase().includes(query))
-            : list.filter(({name, code}) => name.toLowerCase().includes(query) || code.toLowerCase().startsWith(query));
+        const matches = this._countries.filter(({name, code}) => name.toLowerCase().includes(query) || code.toLowerCase().startsWith(query));
         if (!matches.length) {
-            this._resultsLabel.label.text = this._country ? 'No matching servers' : 'No matching countries';
+            this._resultsLabel.label.text = 'No matching countries';
             return;
         }
         const offset = this._page * PAGE_SIZE;
         const page = matches.slice(offset, offset + PAGE_SIZE);
-        const kind = this._country ? 'Servers' : 'Countries';
-        this._resultsLabel.label.text = `${kind} · ${offset + 1}–${offset + page.length} of ${matches.length}`;
+        this._resultsLabel.label.text = `Countries · ${offset + 1}–${offset + page.length} of ${matches.length}`;
         this._pager.visible = matches.length > PAGE_SIZE;
         setEnabled(this._prev, offset > 0);
         setEnabled(this._next, offset + PAGE_SIZE < matches.length);
-        for (const result of page) {
-            const label = this._country ? result.hostname : `${result.name} (${result.code.toUpperCase()})`;
+        for (const country of page) {
+            const label = `${country.name} (${country.code.toUpperCase()})`;
             const button = action(this._results, label, () => {
-                if (this._country) {
-                    this._selected = result;
-                    this._message.label.text = '';
-                    this._updateControls();
-                } else {
-                    this._setCountry(result);
-                }
+                this._country = country;
+                this._message.label.text = '';
+                this._updateControls();
             }, !this._busy);
-            this._updateResult(result, button);
-            this._resultButtons.push([result, button]);
+            this._updateResult(country, button);
+            this._resultButtons.push([country, button]);
         }
     }
 
@@ -295,16 +234,15 @@ class NordVpnPicker {
 
     async _selectExit() {
         const country = this._country;
-        const selected = this._selected;
-        if (!country || !selected || this._isCurrent(selected) || !this._canSwitch || this._busy)
+        if (!country || !this._canSwitch || this._busy)
             return;
         this._busy = true;
-        this._message.label.text = 'Switching exit and checking reachability…';
+        this._message.label.text = `Looking for a working exit in ${country.name}…`;
         this._updateControls();
         try {
-            await this._switchExit(country.code, selected.hostname);
+            const message = await this._findExit(country.code);
             if (!this._destroyed)
-                this._message.label.text = 'Exit switched and reachability verified';
+                this._message.label.text = message;
         } catch (error) {
             if (!this._destroyed)
                 this._message.label.text = error.message;
@@ -465,7 +403,7 @@ export default class SandboxExtension extends Extension {
         }
     }
 
-    async _switchNordExit(profile, country, hostname) {
+    async _findNordExit(profile, country) {
         if (this._busy !== null || this._profilesUnavailable)
             throw new Error('Sandbox controls are not available');
         const lifetime = this._lifetime;
@@ -473,9 +411,10 @@ export default class SandboxExtension extends Extension {
         ++this._revision;
         this._render();
         try {
-            const {status} = await command(lifetime, 'wg', profile, 'desktop', 'select-exit', country, hostname);
+            const {status, message} = await command(lifetime, 'wg', profile, 'desktop', 'select-working-exit', country);
             if (!lifetime.is_cancelled())
                 this._wireguard.set(profile, status);
+            return message;
         } finally {
             if (!lifetime.is_cancelled()) {
                 this._busy = null;
@@ -521,8 +460,8 @@ export default class SandboxExtension extends Extension {
                 view.peer = text(this._section, '', true);
                 view.handshake = text(this._section, '');
                 view.nordvpn = new NordVpnPicker(this._section,
-                    (cancellable, ...args) => command(cancellable, 'wg', name, 'desktop', ...args),
-                    (country, hostname) => this._switchNordExit(name, country, hostname));
+                    cancellable => command(cancellable, 'wg', name, 'desktop', 'countries'),
+                    country => this._findNordExit(name, country));
             } else if (profile.wireguard) {
                 text(this._section, 'WireGuard configured');
             }
@@ -563,8 +502,7 @@ export default class SandboxExtension extends Extension {
         const time = status?.lastHandshakeUnix > 0 ? GLib.DateTime.new_from_unix_local(status.lastHandshakeUnix) : null;
         view.handshake.visible = Boolean(status);
         view.handshake.label.text = time ? `Last handshake · ${time.format('%c')}` : 'No handshake observed';
-        view.nordvpn.updateStatus(kernelPeer ? {endpoint: kernelPeer.endpoint, hostname} : null,
-            this._busy === null && !this._profilesUnavailable);
+        view.nordvpn.updateAvailability(this._busy === null && !this._profilesUnavailable);
     }
 
     _renderTailscale(profile, view) {
@@ -599,7 +537,7 @@ export default class SandboxExtension extends Extension {
             action(section, 'Connect', () => this._change(profile, 'connect', null), actionable);
         if (state !== 'Running')
             return;
-        action(section, 'Disconnect', () => this._change(profile, 'disconnect', null), actionable);
+        action(section, 'Reconnect', () => this._change(profile, 'reconnect', null), actionable);
         const current = status.choices.find(peer => peer.id === status.exit?.id);
         const exit = status.exit ? (current?.label ?? 'Unknown exit') + (status.exit.online ? '' : ' (offline)') : 'Not confirmed';
         const picker = new PopupMenu.PopupSubMenuMenuItem(`Exit node · ${exit}`);

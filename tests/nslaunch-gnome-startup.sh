@@ -76,8 +76,9 @@ for ((try=0; try<60; try++)); do
                         echo 'Unexpected desktop backend call for plain WireGuard' >&2
                         break
                     fi
-                    diff -u <(printf '%s\n' 'wg travel desktop select-exit fr fr7.nordvpn.test'{,}) \
-                        <(grep 'desktop select-exit' "$NSLAUNCH_TEST_LOG")
+                    diff -u <(printf '%s\n' 'wg travel desktop select-working-exit fr'{,}) \
+                        <(grep 'desktop select-working-exit' "$NSLAUNCH_TEST_LOG")
+                    test "$(grep -Fxc 'ts work desktop reconnect' "$NSLAUNCH_TEST_LOG")" -eq 1
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then

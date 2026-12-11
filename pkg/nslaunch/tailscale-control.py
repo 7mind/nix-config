@@ -15,6 +15,8 @@ REQUEST_LIMIT = 4096
 REPLY_LIMIT = 1024 * 1024
 IO_TIMEOUT = 4
 COMMAND_TIMEOUT = 8
+REPLY_TIMEOUT = 4 * COMMAND_TIMEOUT + IO_TIMEOUT
+OPERATIONS = ("status", "connect", "reconnect", "disconnect", "select-exit")
 
 
 class ControlError(Exception):
@@ -62,7 +64,7 @@ def operation(request: dict, client: Tailscale, default_exit: str, lock_path: Pa
     op = request.get("operation")
     if op == "status" and set(request) == {"operation"}:
         return view(client.status(), default_exit)
-    if op in ("connect", "disconnect") and set(request) == {"operation"}:
+    if op in ("connect", "reconnect", "disconnect") and set(request) == {"operation"}:
         target = None
     elif op == "select-exit" and set(request) == {"operation", "id"} and isinstance(request["id"], str):
         target = request["id"]
@@ -70,7 +72,10 @@ def operation(request: dict, client: Tailscale, default_exit: str, lock_path: Pa
         raise ControlError("Unsupported sandbox VPN request")
 
     with lock_path.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ControlError("A Tailscale operation is already in progress") from error
         status = client.status()
         state = status["BackendState"]
         if op == "connect":
@@ -78,6 +83,11 @@ def operation(request: dict, client: Tailscale, default_exit: str, lock_path: Pa
                 client.run("up", "--timeout=5s")
             elif state != "Running":
                 raise ControlError("Tailscale is not ready to connect; check enrollment")
+        elif op == "reconnect":
+            if state != "Running":
+                raise ControlError("Tailscale is not connected")
+            client.run("down")
+            client.run("up", "--timeout=5s")
         elif op == "disconnect" and state != "Stopped":
             if state not in ("Running", "Starting"):
                 raise ControlError("Tailscale is not connected")
@@ -124,7 +134,7 @@ def serve(client: Tailscale, user: str, default_exit: str, lock_path: Path) -> N
 
 def exchange(socket_path: str, request: dict) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(COMMAND_TIMEOUT + IO_TIMEOUT)
+        connection.settimeout(REPLY_TIMEOUT)
         connection.connect(socket_path)
         send_message(connection, request)
         return read_message(connection, REPLY_LIMIT)
@@ -141,7 +151,7 @@ def main() -> int:
     server.add_argument("lock_path", type=Path)
     request = commands.add_parser("request")
     request.add_argument("socket")
-    request.add_argument("operation", choices=("status", "connect", "disconnect", "select-exit"))
+    request.add_argument("operation", choices=OPERATIONS)
     request.add_argument("id", nargs="?")
     args = parser.parse_args()
     if args.mode == "serve":

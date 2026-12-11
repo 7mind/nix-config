@@ -39,22 +39,19 @@ let
         done
         printf '{"running":[%s],"windows":[]}\n' "$target"
         ;;
-      'ts work desktop status') echo '{"status":{"state":"Running","exit":{"id":"a","online":true},"choices":[{"id":"a","label":"office.test","address":"100.64.1.1","online":true}],"defaultExit":"office"}}' ;;
+      'ts work desktop status'|'ts work desktop reconnect')
+        if [[ $* == *reconnect ]]; then sleep .25; fi
+        echo '{"status":{"state":"Running","exit":{"id":"a","online":true},"choices":[{"id":"a","label":"office.test","address":"100.64.1.1","online":true}],"defaultExit":"office"}}' ;;
       'wg travel desktop status') nord_status ;;
       'wg travel desktop countries') echo '{"countries":[{"code":"nl","name":"Netherlands"},{"code":"fr","name":"France"}]}' ;;
-      'wg travel desktop exits nl')
-        sleep 0.6
-        echo '{"exits":[{"hostname":"nl1.nordvpn.test","endpoint":"192.0.2.10:51820"}]}' ;;
-      'wg travel desktop exits fr')
-        echo '{"exits":[{"hostname":"fr1.nordvpn.test","endpoint":"192.0.2.1:51820"},{"hostname":"fr2.nordvpn.test","endpoint":"192.0.2.12:51820"},{"hostname":"fr3.nordvpn.test","endpoint":"192.0.2.13:51820"},{"hostname":"fr4.nordvpn.test","endpoint":"192.0.2.14:51820"},{"hostname":"fr5.nordvpn.test","endpoint":"192.0.2.15:51820"},{"hostname":"fr6.nordvpn.test","endpoint":"192.0.2.16:51820"},{"hostname":"fr7.nordvpn.test","endpoint":"192.0.2.7:51820"}]}' ;;
-      'wg travel desktop select-exit fr fr7.nordvpn.test')
+      'wg travel desktop select-working-exit fr')
         sleep 0.25
         if [ ! -f "$state.retry" ]; then
-          echo '{"error":"Reachability check failed; prior peer restored"}'
+          echo '{"error":"No usable exit found; selection unchanged"}'
           exit 1
         fi
         touch "$state.switched"
-        nord_status ;;
+        nord_status | ${pkgs.jq}/bin/jq '.message = "fr7.nordvpn.test selected after WireGuard, HTTPS and DNS checks"' ;;
       *) exit 2 ;;
     esac
   '';

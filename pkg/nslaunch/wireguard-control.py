@@ -357,27 +357,38 @@ def catalogue_deadline():
         signal.signal(signal.SIGALRM, previous)
 
 
+def search_working_exit(tunnel, peers):
+    url = WireGuardConnectivityChecker.PROBE_URL
+    checker = WireGuardConnectivityChecker(tunnel.key_file, PROBE_TIMEOUT, int(TRANSPORT_MARK), url,
+                                           client_address=tunnel.address, extra_check=tunnel.verify_dns)
+    return tunnel.select_working(peers, checker, lambda peer: tunnel.verify_quality(peer, url),
+                                 lambda message: print(message, file=sys.stderr, flush=True))
+
+
 def desktop_operation(tunnel, catalogue, operation, *args):
     if not tunnel.nordvpn:
         raise ValueError("NordVPN discovery is not enabled for this profile")
     if operation == "countries":
         with catalogue_deadline():
             return {"countries": catalogue.countries()}
-    if operation in ("exits", "select-exit"):
+    if operation in ("exits", "select-exit", "select-working-exit"):
         with catalogue_deadline():
             peers = nord_exits(catalogue, args[0])
         if operation == "exits":
             return {"exits": [{"hostname": name, "endpoint": peer.endpoint} for name, peer in peers.items()]}
-        selected = select_nord(peers, args[1])
     try:
         with tunnel.locked(wait=False):
+            if operation == "select-working-exit":
+                message = search_working_exit(tunnel, peers)
+                return {"message": message, "status": tunnel.status()}
             if operation == "select-exit":
-                tunnel.switch(selected, verify=lambda peer: tunnel.verify_quality(peer, WireGuardConnectivityChecker.PROBE_URL))
+                tunnel.switch(select_nord(peers, args[1]),
+                              verify=lambda peer: tunnel.verify_quality(peer, WireGuardConnectivityChecker.PROBE_URL))
             return {"status": tunnel.status()}
     except BlockingIOError as error:
         raise ValueError("A WireGuard operation is already in progress") from error
     except subprocess.SubprocessError as error:
-        raise ValueError("Could not read the active sandbox WireGuard interface") from error
+        raise ValueError("The sandbox WireGuard operation failed or timed out") from error
 
 
 def main():
@@ -409,12 +420,8 @@ def main():
             with catalogue_deadline():
                 peers = nord_exits(NordVPNConfigExtractor(), args.country)
             if args.operation == "select-working-exit":
-                probe_url = WireGuardConnectivityChecker.PROBE_URL
-                checker = WireGuardConnectivityChecker(tunnel.key_file, PROBE_TIMEOUT, int(TRANSPORT_MARK), probe_url,
-                                                       client_address=tunnel.address, extra_check=tunnel.verify_dns)
                 with tunnel.locked(wait=True):
-                    result = tunnel.select_working(peers, checker, lambda peer: tunnel.verify_quality(peer, probe_url),
-                                                   lambda message: print(message, file=sys.stderr, flush=True))
+                    result = search_working_exit(tunnel, peers)
                 print(result)
                 return
             if args.operation == "exits":
