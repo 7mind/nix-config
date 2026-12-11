@@ -47,6 +47,10 @@ Set `apps.<app>.permissions` (or `brave.permissions`) on the profile. Each grant
 - `camera = true` exposes the accessible V4L2 capture devices found at launch. This works with direct capture devices such as USB webcams; it does not expose a PipeWire camera portal or promise support for cameras that require one. Restart the app after plugging in a camera.
 - `downloads = "/home/desktop/Downloads/nslaunch"` mounts an existing desktop-owned directory read-write at `~/Downloads` inside the app. It must not be a symlink or writable by other users. Existing files in the sandbox's own Downloads directory remain on disk but are hidden behind the mount. Prefer a dedicated subdirectory. Any files in the shared directory can be read or changed by the opted-in app.
 
+### Slack sign-in
+
+With `apps.slack.slackSignIn = true`, Slack’s sign-in button opens an HTTPS Slack link in Brave in the same profile and VPN. Choose **Open Slack** in Brave to send the `slack://` callback to that profile’s Slack. The link handler rejects unrelated URLs, local files, and other schemes. It does not expose the host desktop bus or pass the login to the host browser. Fully quit both sandboxed apps after enabling the option so an older instance does not receive the link without the handler.
+
 ### Desktop settings
 
 Brave and apps with `gnomeAppearance = true` read GNOME's title-bar layout at startup, including button order and side. They use Adwaita's dark GTK variant when GNOME prefers dark. The launcher does not share the host settings database or track live changes.

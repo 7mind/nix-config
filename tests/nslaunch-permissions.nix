@@ -14,6 +14,36 @@ let
     assert capability[16:48].split(b"\0", 1)[0] == b"nslaunch-test-camera", capability
   '';
   grep = pkgs.lib.getExe' pkgs.gnugrep "grep";
+  linkScript = pkgs.writeShellScriptBin "slack-link-fixture" ''
+    set -eu
+    destination=""
+    for arg; do destination=$arg; done
+    test -z "''${DBUS_SESSION_BUS_ADDRESS:-}"
+    case "$destination" in
+      sign-in)
+        if xdg-open 'https://slack.com.invalid/signin'; then exit 1; fi
+        if xdg-open 'file:///etc/passwd'; then exit 1; fi
+        if xdg-open 'slack://open'; then exit 1; fi
+        xdg-open 'https://app.slack.com/signin?code=fixture'
+        for attempt in 1 2 3 4 5; do
+          if test -s "$HOME/callback"; then exit 0; fi
+          sleep 1
+        done
+        exit 1
+        ;;
+      'https://app.slack.com/signin?code=fixture')
+        test ! -e /run/dbus/system_bus_socket
+        test -z "''${NSLAUNCH_LINK_URI:-}"
+        if xdg-open 'https://slack.com/signin'; then exit 1; fi
+        xdg-open 'slack://open?code=fixture'
+        ;;
+      'slack://open?code=fixture')
+        test -z "''${NSLAUNCH_LINK_URI:-}"
+        echo 'same sandbox callback' > "$HOME/callback"
+        ;;
+      *) exit 2 ;;
+    esac
+  '';
   probe = pkgs.writeShellScriptBin "permission-probe" ''
     set -eu
     test ! -e "$XDG_RUNTIME_DIR/bus"
@@ -31,6 +61,7 @@ let
       test ! -e "$HOME/Downloads/private-file"
       echo 'app download' > "$HOME/Downloads/from-app"
     else
+      ! command -v xdg-open
       test ! -e "$XDG_RUNTIME_DIR/pulse/native"
       test -z "''${PULSE_SERVER:-}"
       test ! -e /dev/video8
@@ -70,7 +101,7 @@ pkgs.testers.runNixOSTest {
         peerPublicKey = "IB78CifYS1Q1KQOjV1BfvPObTZvJNSW/RbRU5bforg8=";
         peerEndpoints = [ "127.0.0.1:51820" ];
       };
-      brave.package = probe;
+      brave.package = linkScript;
       apps = {
         granted = {
           package = probe;
@@ -79,11 +110,12 @@ pkgs.testers.runNixOSTest {
           permissions = { audio = true; camera = true; downloads = shared; };
         };
         denied = { package = probe; name = "Denied"; icon = "utilities-terminal"; };
+        slack = { package = linkScript; name = "Slack"; icon = "utilities-terminal"; slackSignIn = true; };
       };
     };
   };
 
-  # Behavioral-Active Effectual Good-Communication: kernel camera, PulseAudio protocol and mount isolation.
+  # Exercise the actual launcher, device grants and same-profile link round trip.
   testScript = ''
     machine.start()
     machine.wait_for_unit("nslaunch-wg-work.service")
@@ -98,5 +130,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("grep -Fx 'app download' ${shared}/from-app")
     machine.fail("test -e ${home}/Downloads/from-app")
     machine.succeed(user + "nslaunch wg work denied denied")
+    machine.succeed(user + "nslaunch wg work slack sign-in")
+    machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
+    machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -print)\"")
   '';
 }

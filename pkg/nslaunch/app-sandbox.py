@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from desktop_links import DIRECTORY_PREFIX, HOST_SOCKET, LINK_URI, SOCKET_NAME
 from nslaunch_status import running_app
 
 
@@ -103,6 +104,23 @@ def downloads_mount(source: Path, home_fd: int, uid: int, stack: ExitStack, pass
     return ["--bind-fd", str(source_fd), str(GUEST_HOME / "Downloads")]
 
 
+def link_mount(opener: Path, runtime: Path, uid: int, stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    host_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    address = Path(os.environ.get(HOST_SOCKET, ""))
+    if (not opener.is_absolute() or not host_runtime.is_absolute() or address.name != SOCKET_NAME
+            or address.parent.parent != host_runtime or not address.parent.name.startswith(DIRECTORY_PREFIX)):
+        raise ValueError("invalid Slack sign-in broker path")
+    directory = private_directory(address.parent, uid, stack)
+    source_fd = os.open(address.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+    stack.callback(os.close, source_fd)
+    info = os.fstat(source_fd)
+    if info.st_uid != uid or not stat.S_ISSOCK(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("invalid Slack sign-in broker socket")
+    pass_fds.append(source_fd)
+    return ["--ro-bind-fd", str(source_fd), str(runtime / SOCKET_NAME),
+            "--symlink", str(opener), "/usr/local/bin/xdg-open"]
+
+
 def data_file(name: str, data: bytes) -> int:
     fd = os.memfd_create(name)
     os.write(fd, data)
@@ -178,7 +196,8 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
 
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
-           audio: bool, camera: bool, downloads: Path | None, app_tag: list[str] | None, command: list[str]) -> int:
+           audio: bool, camera: bool, downloads: Path | None, link_opener: Path | None,
+           app_tag: list[str] | None, command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -231,6 +250,16 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
             desktop += camera_mounts()
         if downloads is not None:
             desktop += downloads_mount(downloads, home_fd, uid, stack, pass_fds)
+        if link_opener is not None:
+            desktop += link_mount(link_opener, runtime, uid, stack, pass_fds)
+            desktop += ["--setenv", "PATH", f"/usr/local/bin:{bin_path}"]
+            if (uri := os.environ.get(LINK_URI)) is not None:
+                # Avoid leaving an OAuth URL in the long-lived wrapper and bwrap command lines.
+                uri_fd = data_file("nslaunch-link-options", b"\0".join(map(os.fsencode, ("--setenv", LINK_URI, uri, ""))))
+                stack.callback(os.close, uri_fd)
+                pass_fds.append(uri_fd)
+                desktop += ["--args", str(uri_fd)]
+                command = [sys.executable, str(Path(__file__).with_name("desktop_links.py")), "exec", "--", *command]
         child = subprocess.Popen([*args, *desktop, "--", *command], pass_fds=pass_fds)
         try:
             record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
@@ -257,13 +286,14 @@ def main() -> int:
     parser.add_argument("--audio", action="store_true")
     parser.add_argument("--camera", action="store_true")
     parser.add_argument("--downloads", type=Path)
+    parser.add_argument("--link-opener", type=Path)
     parser.add_argument("--app-tag", nargs=4, metavar=("PROFILE", "BACKEND", "APP_ID", "APP_NAME"))
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     try:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
                       args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
-                      args.audio, args.camera, args.downloads, args.app_tag, args.command)
+                      args.audio, args.camera, args.downloads, args.link_opener, args.app_tag, args.command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1

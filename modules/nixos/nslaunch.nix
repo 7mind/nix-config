@@ -26,8 +26,12 @@ let
   };
   sandboxSources = lib.fileset.toSource {
     root = ../../pkg/nslaunch;
-    fileset = lib.fileset.unions [ ../../pkg/nslaunch/app-sandbox.py ../../pkg/nslaunch/nslaunch_status.py ];
+    fileset = lib.fileset.unions [ ../../pkg/nslaunch/app-sandbox.py ../../pkg/nslaunch/nslaunch_status.py ../../pkg/nslaunch/desktop_links.py ];
   };
+  desktopLinks = "${lib.getExe pkgs.python3} ${sandboxSources}/desktop_links.py";
+  linkOpener = pkgs.writeShellScript "nslaunch-link-opener" ''
+    exec ${desktopLinks} open -- "$@"
+  '';
 
   mkLayout = backend: profileName: { slot, ... }:
     let
@@ -151,7 +155,8 @@ let
             fi
           ''}
           run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-            ${lib.boolToString app.gnomeAppearance} ${permissionArgs app.permissions} -- ${lib.getExe app.package} "$@"
+            ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
+            ${permissionArgs app.permissions} -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -192,7 +197,8 @@ let
               --user-data-dir ${guestBraveDir} --archive ${guestArchive}
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
-          run_app ${profileName} ${kind} ${namespace} brave Brave true ${permissionArgs profile.brave.permissions} "''${sandbox_options[@]}" -- \
+          run_app ${profileName} ${kind} ${namespace} brave Brave true \
+            ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} ${permissionArgs profile.brave.permissions} "''${sandbox_options[@]}" -- \
             "''${prepare[@]}" ${lib.getExe profile.brave.package} \
             --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
           exit 0
@@ -210,10 +216,10 @@ let
           timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get "$@"
         }
         run_app() (
-          local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6
+          local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_target=$7
           local profile_home app_tmp expected_netns scheme button_layout
-          local -a desktop_args=()
-          shift 6
+          local -a desktop_args=() broker=()
+          shift 7
           umask 077
           if [[ $gnome_appearance == true && :''${XDG_CURRENT_DESKTOP:-}: == *:GNOME:* ]]; then
             if scheme=$(gnome_setting org.gnome.desktop.interface color-scheme); then
@@ -235,7 +241,11 @@ let
           profile_home=$(sandbox_home "$profile")
           mkdir -p -- "$app_tmp" "$profile_home"
           expected_netns=$(stat -Lc %i "/run/netns/$namespace")
-          exec ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
+          if [[ $link_target != none ]]; then
+            broker=(${desktopLinks} run "$0" "$backend" "$profile" "$link_target" --)
+            desktop_args+=(--link-opener ${linkOpener})
+          fi
+          exec "''${broker[@]}" ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
             ${lib.getExe pkgs.python3} ${sandboxSources}/app-sandbox.py \
             --bwrap ${lib.getExe pkgs.bubblewrap} --home "$profile_home" --tmp "$app_tmp" \
             --netns-inode "$expected_netns" --namespace-config "/etc/netns/$namespace" \
@@ -476,6 +486,7 @@ in
                 description = "Desktop icon name or absolute icon path.";
               };
               permissions = desktopPermissions;
+              slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
               gnomeReopenHidden = lib.mkEnableOption "keeping the GNOME restore icon for known windows hidden on close, for applications that reopen their running instance when launched again";
@@ -530,6 +541,9 @@ in
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: !app.gnomeReopenHidden || app.gnomeRestoreIcon) (lib.attrValues profile.apps);
       message = "nslaunch profile ${name}: gnomeReopenHidden requires gnomeRestoreIcon.";
+    }) profiles ++ lib.mapAttrsToList (name: profile: {
+      assertion = lib.all (app: !profile.apps.${app}.slackSignIn || app == "slack") (lib.attrNames profile.apps);
+      message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);
