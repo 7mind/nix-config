@@ -180,22 +180,21 @@ let
       appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app: ''
         ${lib.escapeShellArg name})
           shift
-          ${if profile.unconfined then ''
+          if [[ $network_only == true ]]; then
             run_network_app ${profileName} ${kind} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
               ${lib.getExe app.package} "$@"
-          '' else ''
-            ${lib.optionalString (app.legacyConfigDir != null) ''
-              target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
-              source=$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})
-              if [[ ! -d $target && ( -e $source || -L $source ) ]]; then
-                echo 'nslaunch: close the old application and run nsmaint migrate-app ${profileName} ${name} first' >&2
-                exit 1
-              fi
-            ''}
-            run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-              ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
-              ${permissionArgs app.permissions} ${mountArgs profile.mounts} -- ${lib.getExe app.package} "$@"
+          fi
+          ${lib.optionalString (app.legacyConfigDir != null) ''
+            target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
+            source=$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})
+            if [[ ! -d $target && ( -e $source || -L $source ) ]]; then
+              echo 'nslaunch: close the old application and run nsmaint migrate-app ${profileName} ${name} first' >&2
+              exit 1
+            fi
           ''}
+          run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
+            ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
+            ${permissionArgs app.permissions} ${mountArgs profile.mounts} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -205,6 +204,11 @@ let
         if [[ $(id -un) != ${lib.escapeShellArg profile.user} ]]; then
           echo ${lib.escapeShellArg "nslaunch ${kind} ${profileName} must run as ${profile.user}, not root or another user"} >&2
           exit 1
+        fi
+        ${lib.optionalString profile.unconfined "network_only=true"}
+        if [[ $network_only == true && ''${#invocation_mounts[@]} -ne 0 ]]; then
+          echo 'nslaunch: mount flags require filesystem isolation' >&2
+          exit 2
         fi
         if ! systemctl is-active --quiet ${layout.namespaceService}.service${
           lib.optionalString (daemon != layout.namespaceService) " || ! systemctl is-active --quiet ${daemon}.service"
@@ -222,10 +226,11 @@ let
         ''}
         if [[ $1 == brave ]]; then
           shift
-          ${if profile.unconfined then ''
+          if [[ $network_only == true ]]; then
             browser_profile="$(nslaunch_data_dir)/network-only/${kind}/${profileName}/brave"
             install -d -m 0700 -- "$browser_profile"
-          '' else ''
+            ${lib.optionalString (archive != null) "browser_archive=${lib.escapeShellArg archive.path}"}
+          else
             browser_profile="$(sandbox_home ${profileName})/${braveRelativeDir}"
             legacy_profile=$(legacy_brave_dir ${profileDir})
             if [[ ! -d $browser_profile && ( -e $legacy_profile || -L $legacy_profile ) ]]; then
@@ -233,24 +238,28 @@ let
               exit 1
             fi
             browser_profile=${guestBraveDir}
-          ''}
+            ${lib.optionalString (archive != null) "browser_archive=${guestArchive}"}
+          fi
           prepare=()
           ${lib.optionalString (archive != null) ''
             prepare=(${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-ca-import.py} --managed
-              --user-data-dir "$browser_profile" --archive ${if profile.unconfined then lib.escapeShellArg archive.path else guestArchive}
+              --user-data-dir "$browser_profile" --archive "$browser_archive"
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
           browser=("''${prepare[@]}" ${lib.getExe profile.brave.package}
             --user-data-dir="$browser_profile" --profile-directory=Default --class=${desktop} --name=${desktop} "$@")
-          ${if profile.unconfined then ''
+          if [[ $network_only == true ]]; then
             run_network_app ${profileName} ${kind} brave Brave "''${browser[@]}"
-          '' else ''
-            run_app ${profileName} ${kind} ${namespace} brave Brave true \
-              ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} \
-              ${permissionArgs profile.brave.permissions} ${mountArgs profile.mounts} \
-              ${lib.optionalString (archive != null) "--certificate-archive ${lib.escapeShellArg archive.path}"} -- "''${browser[@]}"
-          ''}
+          fi
+          run_app ${profileName} ${kind} ${namespace} brave Brave true \
+            ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} \
+            ${permissionArgs profile.brave.permissions} ${mountArgs profile.mounts} "''${invocation_mounts[@]}" \
+            ${lib.optionalString (archive != null) "--certificate-archive ${lib.escapeShellArg archive.path}"} -- "''${browser[@]}"
           exit 0
+        fi
+        if (( ''${#invocation_mounts[@]} )); then
+          echo 'nslaunch: mount flags require Brave or a declared application' >&2
+          exit 2
         fi
         run_network "''${jail[@]}" "$@"
         ;;
@@ -267,17 +276,15 @@ let
           export PATH="${isolatedSsh}/bin:$PATH"
           exec "$@"
         }
-        ${lib.optionalString (lib.any (profile: profile.unconfined) (lib.attrValues profiles)) ''
-          run_network_app() {
-            local profile=$1 backend=$2 app_id=$3 app=$4
-            shift 4
-            if [[ ''${XDG_RUNTIME_DIR:-} == /* ]]; then
-              run_network ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py track "$XDG_RUNTIME_DIR/nslaunch" \
-                "$profile" "$backend" "$app_id" "$app" -- "''${jail[@]}" "$@"
-            fi
-            run_network "''${jail[@]}" "$@"
-          }
-        ''}
+        run_network_app() {
+          local profile=$1 backend=$2 app_id=$3 app=$4
+          shift 4
+          if [[ ''${XDG_RUNTIME_DIR:-} == /* ]]; then
+            run_network ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py track "$XDG_RUNTIME_DIR/nslaunch" \
+              "$profile" "$backend" "$app_id" "$app" -- "''${jail[@]}" "$@"
+          fi
+          run_network "''${jail[@]}" "$@"
+        }
         run_app() (
           local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_target=$7
           local profile_home app_tmp expected_netns scheme button_layout
@@ -314,12 +321,35 @@ let
             --netns-inode "$expected_netns" --namespace-config "/etc/netns/$namespace" \
             --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app_id" "$app" "''${desktop_args[@]}" "$@"
         )
-      if [[ $# == 1 && ( $1 == --help || $1 == -h ) ]]; then
-        echo 'Usage: nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]'
-        exit 0
-      fi
+      usage() {
+        printf '%s\n' 'Usage: nslaunch [OPTIONS] ts|wg|nb PROFILE COMMAND [ARGS...]' \
+          '  --unsandboxed               Use the VPN namespace and host filesystem' \
+          '  --ro-mount SOURCE TARGET    Share a host path read-only under /mnt' \
+          '  --rw-mount SOURCE TARGET    Share a host path read-write under /mnt' \
+          '  --mount-cwd                 Share the working directory at /mnt/cwd and start there'
+      }
+      network_only=false
+      invocation_mounts=()
+      while (( $# )); do
+        case "$1" in
+          --help|-h) usage; exit 0 ;;
+          --unsandboxed) network_only=true; shift ;;
+          --mount-cwd) invocation_mounts+=("$1"); shift ;;
+          --ro-mount|--rw-mount)
+            if (( $# < 3 )) || [[ $2 != /* || $3 != /* ]]; then
+              printf 'nslaunch: %s requires absolute SOURCE and TARGET paths\n' "$1" >&2
+              exit 2
+            fi
+            invocation_mounts+=("$1" "$2" "$3")
+            shift 3
+            ;;
+          --) shift; break ;;
+          -*) printf 'nslaunch: unknown option %q\n' "$1" >&2; exit 2 ;;
+          *) break ;;
+        esac
+      done
       if [[ $# -lt 3 || -z $3 ]]; then
-        echo 'Usage: nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]' >&2
+        usage >&2
         exit 2
       fi
       case "$1/$2" in

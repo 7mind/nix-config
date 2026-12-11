@@ -8,6 +8,9 @@ let
   hostDir = "/home/${owner}/host-files";
   readOnly = "${hostDir}/read only";
   readWrite = "${hostDir}/read write";
+  invocationInput = "${hostDir}/per-run input";
+  invocationOutput = "${hostDir}/per-run output";
+  project = "${hostDir}/working directory";
   audio = pkgs.lib.getExe' pkgs.pulseaudio "pactl";
   camera = pkgs.writeText "check-camera.py" ''
     import fcntl
@@ -21,6 +24,9 @@ let
     set -eu
     destination=""
     for arg; do destination=$arg; done
+    if [[ $destination == network-check ]]; then
+      exec ${pkgs.lib.getExe networkProbe} "$@"
+    fi
     test -z "''${DBUS_SESSION_BUS_ADDRESS:-}"
     read -r zone < '/mnt/read only/country'
     test "$zone" = 'fixture readonly'
@@ -94,6 +100,35 @@ let
       esac
     done
   '';
+  cliProbe = pkgs.writeShellScriptBin "invocation-probe" ''
+    set -eu
+    if [[ $1 == host ]]; then
+      exec ${pkgs.lib.getExe networkProbe} "$@"
+    fi
+    test "$HOME" = /home/sandbox
+    test ! -e '${hostDir}/host-only'
+    case "$1" in
+      mounts)
+        ${grep} -Fx 'fixture readonly' '/mnt/read only/country'
+        ${grep} -Fx 'per-run input' '/mnt/once input'
+        if (printf '%s\n' unexpected > '/mnt/once input'); then exit 1; fi
+        printf '%s\n' 'per-run output' > '/mnt/once output/result'
+        ;;
+      cwd)
+        test "$(pwd -P)" = /mnt/cwd
+        test "$2" = --unsandboxed
+        ${grep} -Fx 'project input' ./input
+        printf '%s\n' 'project output' > ./output
+        ;;
+      default)
+        test "$(pwd -P)" = "$HOME"
+        test ! -e /mnt/cwd
+        test ! -e '/mnt/once input'
+        test ! -e '/mnt/once output'
+        ;;
+      *) exit 2 ;;
+    esac
+  '';
 in
 pkgs.testers.runNixOSTest {
   name = "nslaunch-permissions";
@@ -153,6 +188,7 @@ pkgs.testers.runNixOSTest {
           permissions = { audio = true; camera = true; downloads = shared; };
         };
         denied = { package = probe; name = "Denied"; icon = "utilities-terminal"; };
+        invocation = { package = cliProbe; name = "Invocation probe"; icon = "utilities-terminal"; };
         slack = { package = linkScript; name = "Slack"; icon = "utilities-terminal"; slackSignIn = true; };
       };
     };
@@ -181,16 +217,41 @@ pkgs.testers.runNixOSTest {
     machine.succeed("grep -Fx 'fixture readonly' '${readOnly}/country'")
     machine.fail("test -e ${home}/Downloads/from-app")
     machine.succeed(user + "nslaunch wg work denied denied")
+    machine.succeed(user + "sh -c " + shlex.quote(
+        'mkdir -p "${invocationOutput}" "${project}"; '
+        'echo per-run input > "${invocationInput}"; echo project input > "${project}/input"'))
+    mounts = "--ro-mount '${invocationInput}' '/mnt/once input' --rw-mount '${invocationOutput}' '/mnt/once output' "
+    machine.succeed(user + "nslaunch " + mounts + "wg work invocation mounts")
+    machine.succeed("grep -Fx 'per-run output' '${invocationOutput}/result'")
+    machine.succeed("grep -Fx 'per-run input' '${invocationInput}'")
+    machine.succeed("cd '${project}' && " + user + "nslaunch --mount-cwd wg work invocation cwd --unsandboxed")
+    machine.succeed("grep -Fx 'project output' '${project}/output'")
+    machine.succeed(user + "nslaunch wg work invocation default")
+    machine.fail(user + "nslaunch " + mounts + "wg work true")
+    machine.fail(user + "nslaunch --ro-mount '${invocationInput}' '/mnt/read only/nested' wg work invocation default")
+    machine.fail(user + "nslaunch --mount-cwd --rw-mount '${invocationOutput}' /mnt/cwd wg work invocation default")
+
+    work_env = user + "NSLAUNCH_EXPECTED_NETNS=" + machine.succeed("stat -Lc %i /run/netns/wg-work").strip()
+    override = work_env + " nslaunch --unsandboxed wg work "
+    machine.fail(work_env + " nslaunch --unsandboxed --mount-cwd wg work invocation host")
+    machine.succeed(override + "invocation host")
+    machine.succeed("grep -Fx namespaced ${hostDir}/network-only-written")
+    work_browser = machine.succeed(override + "brave network-check").splitlines()[-1]
+    assert work_browser != "/home/${owner}/.config/BraveSoftware/Brave-Browser", work_browser
+    machine.succeed("test -d " + shlex.quote(work_browser))
+    machine.succeed(user + "nslaunch wg work invocation default")
     machine.succeed(user + "nslaunch wg work slack sign-in")
     machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
     machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -print)\"")
     inode = machine.succeed("stat -Lc %i /run/netns/wg-hostfs").strip()
-    host = user + "NSLAUNCH_EXPECTED_NETNS=" + inode + " nslaunch wg hostfs "
+    host_env = user + "NSLAUNCH_EXPECTED_NETNS=" + inode
+    host = host_env + " nslaunch wg hostfs "
+    machine.fail(host_env + " nslaunch --mount-cwd wg hostfs probe check")
     machine.succeed(host + "probe check")
     machine.succeed("grep -Fx namespaced ${hostDir}/network-only-written")
     browser_profile = machine.succeed(host + "brave").splitlines()[-1]
     assert os.path.isabs(browser_profile), browser_profile
-    assert browser_profile != "/home/${owner}/.config/BraveSoftware/Brave-Browser", browser_profile
+    assert browser_profile not in (work_browser, "/home/${owner}/.config/BraveSoftware/Brave-Browser"), browser_profile
     machine.succeed("test -d " + shlex.quote(browser_profile))
     machine.fail("test -e /home/${owner}/.local/share/nslaunch/profiles/hostfs/home")
     machine.succeed("systemd-run --unit=network-only-probe --setenv=PATH=/run/current-system/sw/bin " + host + "probe watch")
@@ -198,6 +259,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed("systemctl stop network-only-probe.service nslaunch-wg-hostfs.service")
     machine.succeed("mv ${hostDir}/network-only-written ${hostDir}/first-write")
     machine.fail(host + "probe check")
+    machine.succeed("systemctl stop nslaunch-wg-work.service")
+    machine.fail(override + "invocation host")
     machine.fail("test -e ${hostDir}/network-only-written")
   '';
 }

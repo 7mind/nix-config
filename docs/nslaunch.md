@@ -29,7 +29,7 @@ Use a unique slot `1`–`63` for each new profile. Slot `0` preserves the old VP
 
 ## Launch applications
 
-Run `nslaunch ts|wg|nb PROFILE COMMAND [ARGS...]` as the profile's desktop user:
+Run `nslaunch [OPTIONS] ts|wg|nb PROFILE COMMAND [ARGS...]` as the profile's desktop user. Put `nslaunch` options before the backend; arguments after the command go to the app.
 
 ```bash
 nslaunch ts work brave https://example.com/
@@ -38,6 +38,16 @@ nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH config
 ```
 
 Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus and host keyring are not shared. Devices and files outside the isolated home are opt-in. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
+
+### Share files for one isolated launch
+
+```bash
+nslaunch --ro-mount "$HOME/reference" /mnt/reference \
+         --rw-mount "$HOME/project/output" /mnt/output ts work brave
+nslaunch --mount-cwd ts work brave
+```
+
+Repeat `--ro-mount SOURCE TARGET` or `--rw-mount SOURCE TARGET` to share multiple paths. Sources must be absolute. `--mount-cwd` mounts the current directory read-write at `/mnt/cwd` and starts the app there instead of in its sandbox home. These grants apply only to that launch of Brave or a declared app. They add to any profile mounts and cannot overlap them or each other. An app that reuses a running instance keeps that instance's existing mounts; quit it first to change them. Mount flags are rejected in network-only mode.
 
 ### Share files with every app in an isolated profile
 
@@ -52,9 +62,9 @@ Sources must be existing regular files or directories, not symlinks. Destination
 
 ### Use the host filesystem with a profile’s VPN
 
-Set `smind.nslaunch.profiles.work.unconfined = true` to run Brave and declared apps through the same network-only launcher used for ordinary commands. They can read and write host files as the desktop user and use host desktop services. The launcher retains namespace DNS and its protections against reuse of the host resolver and SSH ControlMaster. Use this mode only for trusted apps: host services or existing host instances can still act outside the namespace on an app's behalf.
+Run `nslaunch --unsandboxed ts work brave` to keep the profile's network namespace and DNS but use the host filesystem for this launch. Set `smind.nslaunch.profiles.work.unconfined = true` to make this the profile default. Both use the same network-only launcher as ordinary commands, including its protections against reuse of the host resolver and SSH ControlMaster. Use this mode only for trusted apps: they can read and write host files as the desktop user, and host services or existing host instances can act outside the namespace on their behalf.
 
-Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts and the sandboxed Slack sign-in broker cannot be enabled in this mode. Per-app device and Downloads grants and isolated GNOME appearance settings are not applied, since these apps already see the host.
+Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts, per-app device and Downloads grants, isolated GNOME settings, and the sandbox's Slack sign-in broker are not applied. Profiles configured with `unconfined = true` cannot declare profile mounts or enable the sandboxed Slack sign-in broker.
 
 ### Allow a device or share Downloads
 
