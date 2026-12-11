@@ -5,6 +5,7 @@ let
   stateDirectory = "nslaunch-${namespace}";
   desktop = "nslaunch-control-${namespace}";
   desktopSocket = "/run/nslaunch-control/${namespace}.sock";
+  probeKeyCredential = "wireguard-private-key";
   sources = lib.fileset.toSource {
     root = ../../pkg/nslaunch;
     fileset = lib.fileset.unions [ ../../pkg/nslaunch/wireguard-control.py ../../pkg/nslaunch/wireguard_desktop.py ];
@@ -68,7 +69,8 @@ in
         Type = "exec";
         StandardInput = "socket";
         StandardOutput = "journal";
-        ExecStart = lib.escapeShellArgs [ (lib.getExe control) "serve" profile.user ];
+        LoadCredential = [ "${probeKeyCredential}:${profile.wg.privateKeyFile}" ];
+        ExecStart = lib.escapeShellArgs [ (lib.getExe control) "serve" profile.user probeKeyCredential ];
         RuntimeMaxSec = "26min";
         CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_NET_ADMIN" ];
         NoNewPrivileges = true;

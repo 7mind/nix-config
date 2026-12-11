@@ -95,7 +95,7 @@ def run(*command, input_text=None):
 
 
 class Tunnel:
-    def __init__(self, path):
+    def __init__(self, path, *, key_file: Path | None):
         config = json.loads(path.read_text())
         self.namespace = config["namespace"]
         self.namespace_path = Path("/run/netns", self.namespace)
@@ -103,9 +103,10 @@ class Tunnel:
         self.interface = config["interface"]
         self.state_directory = Path(config["stateDirectory"])
         self.selection_file = self.state_directory / "selected-peer.json"
-        self.key_file = Path(config["privateKeyFile"])
-        if not self.key_file.is_absolute() or self.key_file.is_relative_to("/nix/store"):
+        configured_key = Path(config["privateKeyFile"])
+        if not configured_key.is_absolute() or configured_key.is_relative_to("/nix/store"):
             raise ValueError("WireGuard private key must be an absolute runtime file, not a Nix store path")
+        self.key_file = configured_key if key_file is None else key_file
         self.address = str(IPv4Interface(config["address"]))
         self.resolver = str(IPv4Address(config["dns"]))
         self.defaults = [Peer(endpoint, config["peerPublicKey"]) for endpoint in config["peerEndpoints"]]
@@ -273,7 +274,11 @@ class Tunnel:
             raise
 
     def require_probe_key(self):
-        with self.key_file.open("rb") as key:
+        try:
+            key_file = self.key_file.open("rb")
+        except OSError as error:
+            raise ValueError("Could not read the WireGuard private key for exit probes") from error
+        with key_file as key:
             result = subprocess.run(["wg", "pubkey"], stdin=key, timeout=KERNEL_TIMEOUT,
                                     capture_output=True, text=True, check=False)
         if result.returncode != 0:
@@ -397,7 +402,9 @@ def main():
     commands = parser.add_subparsers(dest="operation", required=True)
     for operation in ("up", "down", "status", "apply-exit"):
         commands.add_parser(operation)
-    commands.add_parser("serve").add_argument("owner")
+    server = commands.add_parser("serve")
+    server.add_argument("owner")
+    server.add_argument("key_credential")
     commands.add_parser("exits").add_argument("country")
     commands.add_parser("select-working-exit").add_argument("country")
     select = commands.add_parser("select-exit")
@@ -409,11 +416,13 @@ def main():
     args = parser.parse_args()
 
     try:
-        tunnel = Tunnel(args.config)
         if args.operation == "serve":
+            key_file = Path(os.environ["CREDENTIALS_DIRECTORY"], args.key_credential)
+            tunnel = Tunnel(args.config, key_file=key_file)
             catalogue = NordVPNConfigExtractor()
             serve(args.owner, lambda operation, *arguments: desktop_operation(tunnel, catalogue, operation, *arguments))
             return
+        tunnel = Tunnel(args.config, key_file=None)
         if args.operation in ("exits", "select-exit", "select-working-exit"):
             if not tunnel.nordvpn:
                 raise ValueError("NordVPN discovery is not enabled for this profile")

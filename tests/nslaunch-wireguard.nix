@@ -25,6 +25,7 @@ let
     import base64
     import importlib.util
     import json
+    import os
     import sys
     import tempfile
     import threading
@@ -63,7 +64,15 @@ let
             "address": "10.77.0.2/32", "dns": "10.77.0.1", "peerPublicKey": "${first.public}",
             "peerEndpoints": ["${first.transport}.2:51820"], "nordvpn": True,
         }))
-        tunnel = control.Tunnel(settings)
+        try:
+            with Path("/etc/wg-fixture/client").open("rb"):
+                pass
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("The confined service can read the original user-owned key")
+        credential = Path(os.environ["CREDENTIALS_DIRECTORY"], sys.argv[1])
+        tunnel = control.Tunnel(settings, key_file=credential)
         selection = control.Selection(control.Peer("${second.transport}.2:51820", "${second.public}"),
                                       "nl102.nordvpn.com")
         with tunnel.locked(wait=False):
@@ -97,7 +106,7 @@ let
             else:
                 raise AssertionError("Search ran with a different client key")
             assert not dummy.endpoints and tunnel.current() == before
-            tunnel.key_file = Path("/etc/wg-fixture/client")
+            tunnel.key_file = credential
             candidates = {
                 "nl99.nordvpn.com": control.Peer("192.0.2.10:51820", test_key(10)),
                 "nl98.nordvpn.com": control.Peer("198.51.100.240:51820", test_key(10)),
@@ -220,14 +229,20 @@ pkgs.testers.runNixOSTest {
       };
     };
     networking.dhcpcd.denyInterfaces = [ "peer-first" "peer-second" ];
-    environment.etc."wg-fixture/client" = { text = client.private; mode = "0400"; };
+    environment.etc."wg-fixture/client" = { text = client.private; user = "browser"; mode = "0400"; };
     environment.etc."wg-fixture/first" = { text = first.private; mode = "0400"; };
     environment.etc."wg-fixture/second" = { text = second.private; mode = "0400"; };
     environment.systemPackages = [ pkgs.curl pkgs.dnsutils pkgs.iproute2 pkgs.wireguard-tools ];
   };
 
   # Behavioral-Active Effectual Good-Communication: kernel WireGuard and controlled peers.
-  testScript = ''
+  testScript = { nodes, ... }:
+    let
+      inherit (pkgs.lib) concatStringsSep escapeShellArg;
+      serviceConfig = nodes.machine.systemd.services."nslaunch-control-wg-work@".serviceConfig;
+      credential = builtins.head serviceConfig.LoadCredential;
+      credentialName = builtins.head (pkgs.lib.splitString ":" credential);
+    in ''
     import json
 
     machine.start()
@@ -311,12 +326,12 @@ pkgs.testers.runNixOSTest {
     app_state, = hidden["running"]
     assert app_state["reopenHidden"] and app_state["instance"] == observed["windows"][0]["instance"], observed
     assert app_state["trayColor"] == observed["windows"][0]["trayColor"] == "#3584E4", observed
-    machine.succeed("systemctl cat nslaunch-control-wg-work@.service | grep -E '^ReadWritePaths=.*[/]run/netns( |$)'")
     confinement = " -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true"
-    confinement += " -p 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN'"
-    confinement += " -p 'ReadWritePaths=/run/netns /var/lib/nslaunch-wg-work'"
+    confinement += " -p ${escapeShellArg "CapabilityBoundingSet=${concatStringsSep " " serviceConfig.CapabilityBoundingSet}"}"
+    confinement += " -p ${escapeShellArg "ReadWritePaths=${concatStringsSep " " serviceConfig.ReadWritePaths}"}"
+    confinement += " -p ${escapeShellArg "LoadCredential=${credential}"}"
     tools = " --setenv=PATH=${pkgs.lib.makeBinPath [ pkgs.iproute2 pkgs.wireguard-tools pkgs.curl pkgs.dnsutils ]}"
-    machine.succeed("systemd-run --wait --pipe --collect" + confinement + tools + " ${pkgs.python3}/bin/python3 ${checkedSwitch}")
+    machine.succeed("systemd-run --wait --pipe --collect" + confinement + tools + " ${pkgs.python3}/bin/python3 ${checkedSwitch} ${escapeShellArg credentialName}")
     machine.fail("ip netns list | grep -q '^nordcheck-'")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")
     assert machine.succeed(f"head -1 {path}/watcher") == watcher
