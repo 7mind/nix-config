@@ -76,7 +76,8 @@ let
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
   restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON (lib.mapAttrs (_: profile:
-    lib.mapAttrs (_: app: app.icon) (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
+    lib.mapAttrs (_: app: { inherit (app) icon; reopenHidden = app.gnomeReopenHidden; })
+      (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
   ) profiles));
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
@@ -273,7 +274,7 @@ let
         esac
         exit 0
       fi
-      if [[ $# -ge 1 && ( $1 == desktop-apps || $1 == desktop-restorable ) ]]; then
+      if [[ $# -ge 1 && ( $1 == desktop-apps || $1 == desktop-restorable || $1 == desktop-restore-state ) ]]; then
         if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
           echo 'nsmaint: an absolute XDG_RUNTIME_DIR is required for sandbox activity' >&2
           exit 1
@@ -285,7 +286,11 @@ let
           shift
           exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restorable "$XDG_RUNTIME_DIR/nslaunch" ${restoreApps} -- "$@"
         fi
-        echo 'Usage: nsmaint desktop-apps | desktop-restorable PID [PID...]' >&2
+        if [[ $1 == desktop-restore-state ]]; then
+          shift
+          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restore-state "$XDG_RUNTIME_DIR/nslaunch" ${restoreApps} -- "$@"
+        fi
+        echo 'Usage: nsmaint desktop-apps | desktop-restorable PID [PID...] | desktop-restore-state [PID...]' >&2
         exit 2
       fi
       if [[ $# == 2 && $1 == migrate-brave ]]; then
@@ -459,6 +464,7 @@ in
               };
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
+              gnomeReopenHidden = lib.mkEnableOption "keeping the GNOME restore icon for known windows hidden on close, for applications that reopen their running instance when launched again";
               mimeTypes = mkOption {
                 type = types.listOf types.nonEmptyStr;
                 default = [ ];
@@ -506,6 +512,9 @@ in
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
       message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";
+    }) profiles ++ lib.mapAttrsToList (name: profile: {
+      assertion = lib.all (app: !app.gnomeReopenHidden || app.gnomeRestoreIcon) (lib.attrValues profile.apps);
+      message = "nslaunch profile ${name}: gnomeReopenHidden requires gnomeRestoreIcon.";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);

@@ -4,7 +4,7 @@ set -euo pipefail
 shell=$1
 schemas=$2
 extension=$3
-window_client=$4
+window_tools=$4
 restore_fixture=$5
 picker_fixture=$6
 uuid=${extension##*/}
@@ -16,6 +16,7 @@ export XDG_CONFIG_DIRS="$work/config" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKT
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GSETTINGS_BACKEND=keyfile
 export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 NSLAUNCH_TEST_LOG="$work/commands.log"
 export NSLAUNCH_TEST_RESTORE_PID="$work/restore-pid" NSLAUNCH_TEST_RESTORED="$work/restored"
+export NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
 unset DISPLAY WAYLAND_DISPLAY
 staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
 mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$staged_extension"
@@ -46,10 +47,16 @@ for ((try=0; try<60; try++)); do
     sleep .25
 done
 if [[ -z ${WAYLAND_DISPLAY:-} ]]; then tail -80 "$work/shell.log" >&2; exit 1; fi
-"$window_client" --title='Sandboxed fixture' sleep infinity >"$work/matched.log" 2>&1 &
+"$window_tools/foot" --server="$NSLAUNCH_TEST_RESTORE_SOCKET" >"$work/matched.log" 2>&1 &
 clients+=("$!")
 printf '%s\n' "$!" > "$NSLAUNCH_TEST_RESTORE_PID"
-"$window_client" --title='Ordinary fixture' sleep infinity >"$work/ordinary.log" 2>&1 &
+for ((try=0; try<40; try++)); do
+    if [[ -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then break; fi
+    sleep .1
+done
+if [[ ! -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then tail -n 40 "$work/matched.log" >&2; exit 1; fi
+"$window_tools/footclient" --server-socket="$NSLAUNCH_TEST_RESTORE_SOCKET" --no-wait --title='Sandboxed fixture' sleep infinity
+"$window_tools/foot" --title='Ordinary fixture' sleep infinity >"$work/ordinary.log" 2>&1 &
 clients+=("$!")
 for ((try=0; try<60; try++)); do
     if ! kill -0 "$shell_pid" 2>/dev/null; then
@@ -59,10 +66,9 @@ for ((try=0; try<60; try++)); do
         --method org.gnome.Shell.Extensions.GetExtensionInfo "$uuid" 2>/dev/null); then
         case "$info" in
             *"'state': <1.0>"*)
-                if [[ -f "$NSLAUNCH_TEST_LOG.result" ]]; then
+                if [[ -f "$NSLAUNCH_TEST_LOG.result" && -e $NSLAUNCH_TEST_RESTORED ]]; then
                     tail -n 40 "$NSLAUNCH_TEST_LOG.result"
                     grep -Fqx 'ok' "$NSLAUNCH_TEST_LOG.result" || break
-                    test -e "$NSLAUNCH_TEST_RESTORED"
                     grep -Fqx 'ts work desktop status' "$NSLAUNCH_TEST_LOG"
                     grep -Fqx 'desktop-apps' "$NSLAUNCH_TEST_LOG"
                     if grep -Fq 'wg manual desktop' "$NSLAUNCH_TEST_LOG"; then
@@ -76,7 +82,7 @@ for ((try=0; try<60; try++)); do
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then
                         break
                     fi
-                    echo 'The panel icon restored only the matched window; the NordVPN picker passed'
+                    echo 'The panel icon restored the matched minimized and closed windows; the NordVPN picker passed'
                     exit 0
                 fi ;;
             *"'state': <3.0>"*"'error': <''>"*) ;;

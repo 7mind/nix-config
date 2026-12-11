@@ -21,7 +21,7 @@ let
   ghosttyCfg = config.smind.desktop.gnome.ghostty-toggle;
   nslaunchEnabled = (config.smind.nslaunch.profiles or { }) != { };
   nslaunchExtension = pkgs.callPackage ../../pkg/nslaunch/gnome {
-    nsmaint = config.system.build.nsmaint;
+    inherit (config.system.build) nsmaint nslaunch;
   };
 
   extensions = extCfg.packages;

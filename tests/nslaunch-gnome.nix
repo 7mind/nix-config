@@ -19,16 +19,25 @@ let
         else
           echo '[{"profile":"work","backend":"ts","app":"Brave"}]'
         fi ;;
-      desktop-restorable\ *)
+      desktop-restore-state|desktop-restore-state\ *)
         shift
-        if ! read -r pid < "$NSLAUNCH_TEST_RESTORE_PID"; then exit 1; fi
+        if [[ ! -s $NSLAUNCH_TEST_RESTORE_PID ]]; then
+          echo '{"running":[],"windows":[]}'
+          exit 0
+        fi
+        read -r pid < "$NSLAUNCH_TEST_RESTORE_PID"
+        if ! kill -0 "$pid" 2>/dev/null; then
+          echo '{"running":[],"windows":[]}'
+          exit 0
+        fi
+        target=$(printf '{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s,"instance":"fixture:%s","reopenHidden":true}' "$pid" "$pid")
         for candidate in "$@"; do
           if [[ $candidate == "$pid" ]]; then
-            printf '[{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s}]\n' "$pid"
+            printf '{"running":[%s],"windows":[%s]}\n' "$target" "$target"
             exit 0
           fi
         done
-        echo '[]'
+        printf '{"running":[%s],"windows":[]}\n' "$target"
         ;;
       'ts work desktop status') echo '{"status":{"state":"Running","exit":{"id":"a","online":true},"choices":[{"id":"a","label":"office.test","address":"100.64.1.1","online":true}],"defaultExit":"office"}}' ;;
       'wg travel desktop status') nord_status ;;
@@ -49,7 +58,12 @@ let
       *) exit 2 ;;
     esac
   '';
-  extension = pkgs.callPackage ../pkg/nslaunch/gnome { inherit nsmaint; };
+  nslaunch = pkgs.writeShellScriptBin "nslaunch" ''
+    [[ "$*" == 'ts work slack' ]] || exit 2
+    exec ${pkgs.foot}/bin/footclient --server-socket="$NSLAUNCH_TEST_RESTORE_SOCKET" \
+      --no-wait --title='Sandboxed fixture' sleep infinity
+  '';
+  extension = pkgs.callPackage ../pkg/nslaunch/gnome { inherit nsmaint nslaunch; };
 in
 pkgs.runCommand "nslaunch-gnome-runtime" {
   nativeBuildInputs = [ pkgs.dbus pkgs.glib.bin pkgs.jq ];
@@ -60,6 +74,6 @@ pkgs.runCommand "nslaunch-gnome-runtime" {
     bash ${./nslaunch-gnome-startup.sh} ${pkgs.gnome-shell} \
     ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
     ${extension}/share/gnome-shell/extensions/${extension.extensionUuid} \
-    ${pkgs.lib.getExe pkgs.foot} ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
+    ${pkgs.foot}/bin ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
   touch "$out"
 ''

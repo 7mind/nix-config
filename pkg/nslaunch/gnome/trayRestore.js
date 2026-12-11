@@ -4,17 +4,23 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
+const HIDDEN_REFRESH_SECONDS = 2;
+
 function targetKey(target) {
     return `${target.profile}/${target.backend}/${target.appId}`;
 }
 
 export class TrayRestore {
-    constructor(lifetime, query) {
+    constructor(lifetime, query, reopen) {
         this._lifetime = lifetime;
         this._query = query;
+        this._reopen = reopen;
         this._windows = new Map();
         this._icons = new Map();
+        this._seen = new Set();
+        this._activating = new Set();
         this._idle = 0;
+        this._timer = 0;
         this._revision = 0;
         this._createSignal = global.display.connect('window-created', (_display, window) => this._watch(window));
         for (const actor of global.get_window_actors()) {
@@ -54,24 +60,54 @@ export class TrayRestore {
         });
     }
 
+    _pids(windows) {
+        return [...new Set(windows.map(window => window.get_pid()).filter(pid => pid > 0))];
+    }
+
+    _refreshHidden(enabled) {
+        if (enabled && !this._timer) {
+            this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, HIDDEN_REFRESH_SECONDS, () => {
+                this._schedule();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } else if (!enabled && this._timer) {
+            GLib.Source.remove(this._timer);
+            this._timer = 0;
+        }
+    }
+
     async _update(revision) {
-        const windows = [...this._windows.keys()]
-            .filter(window => window.minimized && window.get_pid() > 0)
-            .sort((left, right) => right.get_user_time() - left.get_user_time());
-        const pids = [...new Set(windows.map(window => window.get_pid()))];
-        const targets = pids.length ? await this._query(pids).catch(() => []) : [];
+        const windows = [...this._windows.keys()].sort((left, right) => right.get_user_time() - left.get_user_time());
+        const pids = this._pids(windows);
+        const state = pids.length || this._seen.size ? await this._query(pids).catch(() => null) : {running: [], windows: []};
         if (this._lifetime.is_cancelled() || revision !== this._revision)
             return;
-        const byPid = new Map(targets.map(target => [target.pid, target]));
+        if (!state) {
+            this._refreshHidden(this._seen.size > 0);
+            return;
+        }
+        const running = new Set(state.running.map(target => target.instance));
+        this._seen = new Set([...this._seen].filter(instance => running.has(instance)));
+        const byPid = new Map(state.windows.map(target => [target.pid, target]));
+        const withWindow = new Set();
         const selected = new Map();
         for (const window of windows) {
             const target = byPid.get(window.get_pid());
-            if (!target || !window.minimized || !this._windows.has(window))
+            if (!target || !this._windows.has(window))
                 continue;
+            withWindow.add(target.instance);
+            if (target.reopenHidden)
+                this._seen.add(target.instance);
             const key = targetKey(target);
-            if (!selected.has(key))
+            if (window.minimized && !selected.has(key))
                 selected.set(key, {window, target});
         }
+        for (const target of state.running) {
+            const key = targetKey(target);
+            if (target.reopenHidden && this._seen.has(target.instance) && !withWindow.has(target.instance) && !selected.has(key))
+                selected.set(key, {window: null, target});
+        }
+        this._refreshHidden([...selected.values()].some(entry => entry.window === null));
         for (const [key, icon] of this._icons) {
             if (!selected.has(key)) {
                 icon.panel.destroy();
@@ -81,7 +117,7 @@ export class TrayRestore {
         for (const [key, entry] of selected) {
             const icon = this._icons.get(key);
             if (icon)
-                icon.window = entry.window;
+                Object.assign(icon, entry);
             else
                 this._addIcon(key, entry.target, entry.window);
         }
@@ -96,27 +132,47 @@ export class TrayRestore {
         const button = new St.Button({accessible_name: name, can_focus: true, reactive: true,
             child: new St.Icon({gicon, style_class: 'system-status-icon'})});
         panel.add_child(button);
-        this._icons.set(key, {panel, window});
+        this._icons.set(key, {panel, window, target});
         button.connect('clicked', () => this._restore(key, global.get_current_time()));
         Main.panel.addToStatusArea(`nslaunch-restore/${key}`, panel, 0, 'right');
     }
 
     async _restore(key, timestamp) {
         const icon = this._icons.get(key);
-        if (!icon)
+        if (!icon || this._activating.has(key))
             return;
-        const window = icon.window;
-        const matches = await this._query([window.get_pid()]).catch(() => []);
-        if (this._lifetime.is_cancelled() || this._icons.get(key)?.window !== window ||
-            !this._windows.has(window) || !window.minimized || !matches.some(target => targetKey(target) === key))
-            return;
-        window.unminimize();
-        window.activate(timestamp);
+        const {window, target} = icon;
+        this._activating.add(key);
+        try {
+            const pids = window ? [window.get_pid()] : this._pids([...this._windows.keys()]);
+            const state = await this._query(pids);
+            const current = this._icons.get(key);
+            if (this._lifetime.is_cancelled() || !current || current.window !== window || current.target.instance !== target.instance)
+                return;
+            if (window) {
+                if (!this._windows.has(window) || !window.minimized ||
+                    !state.windows.some(match => match.pid === window.get_pid() && match.instance === target.instance))
+                    return;
+                window.unminimize();
+                window.activate(timestamp);
+            } else if (state.running.some(match => match.instance === target.instance && match.reopenHidden) &&
+                       !state.windows.some(match => match.instance === target.instance)) {
+                await this._reopen(target);
+            }
+        } catch (_error) {
+            if (!this._lifetime.is_cancelled())
+                Main.notifyError(`Could not restore ${target.app}`, `Sandbox: ${target.profile}`);
+        } finally {
+            this._activating.delete(key);
+            if (!this._lifetime.is_cancelled())
+                this._schedule();
+        }
     }
 
     destroy() {
         if (this._idle)
             GLib.Source.remove(this._idle);
+        this._refreshHidden(false);
         global.display.disconnect(this._createSignal);
         for (const window of this._windows.keys())
             this._forget(window);

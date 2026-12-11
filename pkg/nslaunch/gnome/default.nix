@@ -1,4 +1,4 @@
-{ lib, runCommand, gnome-shell, nsmaint }:
+{ lib, runCommand, gnome-shell, nsmaint, nslaunch }:
 
 let
   uuid = "nslaunch@7mind.io";
@@ -15,6 +15,7 @@ runCommand "gnome-shell-extension-nslaunch" {
   destination="$out/share/gnome-shell/extensions/${uuid}"
   install -d "$destination"
   printf '%s\n' "$metadata" > "$destination/metadata.json"
-  substitute ${./extension.js} "$destination/extension.js" --replace-fail '@nsmaint@' ${lib.getExe nsmaint}
+  substitute ${./extension.js} "$destination/extension.js" --replace-fail '@nsmaint@' ${lib.getExe nsmaint} \
+    --replace-fail '@nslaunch@' ${lib.getExe nslaunch}
   install -m 0644 ${./trayRestore.js} "$destination/trayRestore.js"
 ''

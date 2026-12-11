@@ -189,6 +189,7 @@ pkgs.testers.runNixOSTest {
         icon = "utilities-terminal";
         gnomeAppearance = true;
         gnomeRestoreIcon = true;
+        gnomeReopenHidden = true;
         mimeTypes = [ "x-scheme-handler/slack" ];
         legacyConfigDir = "Slack";
       };
@@ -279,6 +280,11 @@ pkgs.testers.runNixOSTest {
     restore = json.loads(machine.succeed(prepared + f"nsmaint desktop-restorable 1 {slack_pid}"))
     assert restore == [{"pid": int(slack_pid), "profile": "work", "backend": "wg", "appId": "slack",
                         "app": "Slack Probe", "icon": "utilities-terminal"}], restore
+    observed = json.loads(machine.succeed(prepared + f"nsmaint desktop-restore-state {slack_pid}"))
+    hidden = json.loads(machine.succeed(prepared + "nsmaint desktop-restore-state"))
+    assert hidden["windows"] == [] and hidden["running"] == observed["running"], hidden
+    app_state, = hidden["running"]
+    assert app_state["reopenHidden"] and app_state["instance"] == observed["windows"][0]["instance"], observed
     machine.succeed("${pkgs.python3}/bin/python3 ${checkedSwitch}")
     machine.fail("ip netns list | grep -q '^nordcheck-'")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")

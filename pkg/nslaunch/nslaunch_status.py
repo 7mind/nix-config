@@ -83,9 +83,15 @@ def running(runtime: Path) -> list[dict]:
     return [dict(profile=profile, backend=backend, app=app) for profile, backend, app in sorted(identities)]
 
 
-def restorable(runtime: Path, targets: dict[str, dict[str, str]], pids: list[int]) -> list[dict]:
+def restore_state(runtime: Path, targets: dict[str, dict[str, dict]], pids: list[int]) -> dict:
     by_pid = {app.pid: app for app in active_apps(runtime)}
-    result = []
+    running = {}
+    for app in by_pid.values():
+        if app.app_id is not None and (target := targets.get(app.profile, {}).get(app.app_id)):
+            running[app.pid] = dict(profile=app.profile, backend=app.backend, appId=app.app_id,
+                                    app=app.app, icon=target["icon"], reopenHidden=target["reopenHidden"],
+                                    instance=f"{app.pid}:{app.start}")
+    windows = []
     for window_pid in pids:
         pid = window_pid
         seen = set()
@@ -96,12 +102,11 @@ def restorable(runtime: Path, targets: dict[str, dict[str, str]], pids: list[int
                 break
             app = by_pid.get(pid)
             if app is not None and app.start == identity.start:
-                if app.app_id is not None and (icon := targets.get(app.profile, {}).get(app.app_id)):
-                    result.append(dict(pid=window_pid, profile=app.profile, backend=app.backend,
-                                       appId=app.app_id, app=app.app, icon=icon))
+                if pid in running:
+                    windows.append(dict(pid=window_pid, **running[pid]))
                 break
             pid = identity.parent
-    return result
+    return {"running": list(running.values()), "windows": windows}
 
 
 def main() -> None:
@@ -109,15 +114,21 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     inventory = commands.add_parser("running")
     inventory.add_argument("runtime", type=Path)
-    restore = commands.add_parser("restorable")
-    restore.add_argument("runtime", type=Path)
-    restore.add_argument("configured_apps", type=Path)
-    restore.add_argument("pid", type=int, nargs="+")
+    for command in ("restorable", "restore-state"):
+        restore = commands.add_parser(command)
+        restore.add_argument("runtime", type=Path)
+        restore.add_argument("configured_apps", type=Path)
+        restore.add_argument("pid", type=int, nargs="+" if command == "restorable" else "*")
     args = parser.parse_args()
     if args.command == "running":
         result = running(args.runtime)
     else:
-        result = restorable(args.runtime, json.loads(args.configured_apps.read_text()), args.pid)
+        state = restore_state(args.runtime, json.loads(args.configured_apps.read_text()), args.pid)
+        if args.command == "restorable":
+            result = [{k: v for k, v in window.items() if k not in ("instance", "reopenHidden")}
+                      for window in state["windows"]]
+        else:
+            result = state
     print(json.dumps(result))
 
 

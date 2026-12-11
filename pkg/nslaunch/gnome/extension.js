@@ -10,6 +10,7 @@ import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js'
 import {TrayRestore} from './trayRestore.js';
 
 const MAINT = '@nsmaint@';
+const LAUNCH = '@nslaunch@';
 const ICON = 'application-x-executable-symbolic';
 const REFRESH_SECONDS = 3;
 const CONFIRM_MICROSECONDS = 12 * GLib.USEC_PER_SEC;
@@ -26,6 +27,21 @@ function command(cancellable, ...args) {
                 if (!source.get_successful())
                     throw new Error(reply?.error ?? 'Sandbox information is unavailable');
                 resolve(reply);
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
+
+function reopen(cancellable, target) {
+    const process = Gio.Subprocess.new([LAUNCH, target.backend, target.profile, target.appId],
+        Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+    return new Promise((resolve, reject) => {
+        process.wait_check_async(cancellable, (source, result) => {
+            try {
+                source.wait_check_finish(result);
+                resolve();
             } catch (error) {
                 reject(error);
             }
@@ -306,7 +322,8 @@ export default class SandboxExtension extends Extension {
         this._lifetime = new Gio.Cancellable();
         const lifetime = this._lifetime;
         this._trayRestore = new TrayRestore(lifetime,
-            pids => command(lifetime, 'desktop-restorable', ...pids.map(String)));
+            pids => command(lifetime, 'desktop-restore-state', ...pids.map(String)),
+            target => reopen(lifetime, target));
         this._fetching = false;
         this._busy = null;
         this._revision = 0;
