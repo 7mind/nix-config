@@ -12,9 +12,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from ipaddress import IPv4Address, IPv4Interface, ip_address
+from ipaddress import IPv4Address, IPv4Interface, ip_address, ip_network
+from itertools import zip_longest
 from pathlib import Path
 
 from nordvpn_wireguard_extractor import ConnectivityChecker, NordVPNConfigExtractor, WireGuardConnectivityChecker, WireGuardPeer
@@ -28,7 +30,10 @@ EXIT_LIST_LIMIT = 20
 PROBE_TIMEOUT = 8
 KERNEL_TIMEOUT = 5
 CATALOGUE_TIMEOUT = 15
-SEARCH_LIMIT = 6
+SEARCH_LIMIT = 12
+SEARCH_JOBS = 3
+IPV4_SEARCH_PREFIX = 24
+IPV6_SEARCH_PREFIX = 64
 DNS_PROBE_HOSTNAME = "one.one.one.one"
 DNS_PROBE_TIMEOUT = 2
 
@@ -64,6 +69,24 @@ class Selection:
         if self.hostname is not None:
             data["hostname"] = self.hostname
         return data
+
+
+def search_candidates(peers: dict[str, Peer], current: Peer | None) -> list[tuple[str, Peer]]:
+    seen_endpoints = {current.endpoint} if current else set()
+    seen_keys = {current.public_key} if current else set()
+    subnets = {}
+    for name, peer in peers.items():
+        # Probing an alias of the active peer can move the provider's return path.
+        if peer.endpoint in seen_endpoints or peer.public_key in seen_keys:
+            continue
+        seen_endpoints.add(peer.endpoint)
+        seen_keys.add(peer.public_key)
+        address = ip_address(peer.endpoint.rpartition(":")[0].strip("[]"))
+        prefix = IPV4_SEARCH_PREFIX if address.version == 4 else IPV6_SEARCH_PREFIX
+        subnet = ip_network((address, prefix), strict=False)
+        subnets.setdefault(subnet, []).append((name, peer))
+    ordered = [item for wave in zip_longest(*subnets.values()) for item in wave if item is not None]
+    return ordered[:SEARCH_LIMIT]
 
 
 def run(*command, input_text=None):
@@ -261,7 +284,6 @@ class Tunnel:
     def select_working(self, peers: dict[str, Peer], checker: ConnectivityChecker, verify, report):
         current = self.current()
         self.require_probe_key()
-        seen = set()
         attempted = 0
         for name, peer in peers.items():
             if peer == current:
@@ -272,26 +294,25 @@ class Tunnel:
                 else:
                     return f"{name} {peer.endpoint}: already active and passed the quality checks"
                 break
-        for name, peer in peers.items():
-            # Testing another tunnel to the active peer can move the provider's return path.
-            if current is not None and (peer.endpoint == current.endpoint or peer.public_key == current.public_key):
-                continue
-            if peer.endpoint in seen:
-                continue
-            if attempted == SEARCH_LIMIT:
-                break
-            attempted += 1
-            seen.add(peer.endpoint)
-            result = checker.check(WireGuardPeer(peer.endpoint, peer.public_key))
-            report(f"{name} {peer.endpoint}: {result.detail}")
-            if not result.reachable:
-                continue
-            try:
-                self.switch(Selection(peer, name), verify=verify)
-            except ExitVerificationFailed as error:
-                report(f"{name} (in the sandbox): {error}")
-                continue
-            return f"{name} {peer.endpoint}: selected after WireGuard, HTTPS and DNS checks"
+        candidates = search_candidates(peers, current)
+        with ThreadPoolExecutor(max_workers=SEARCH_JOBS) as pool:
+            for offset in range(0, len(candidates), SEARCH_JOBS):
+                batch = candidates[offset:offset + SEARCH_JOBS]
+                probes = [WireGuardPeer(peer.endpoint, peer.public_key) for _, peer in batch]
+                # Wait until every disposable tunnel in this batch has been torn down.
+                results = list(pool.map(checker.check, probes))
+                attempted += len(results)
+                for (name, peer), result in zip(batch, results):
+                    report(f"{name} {peer.endpoint}: {result.detail}")
+                for (name, peer), result in zip(batch, results):
+                    if not result.reachable:
+                        continue
+                    try:
+                        self.switch(Selection(peer, name), verify=verify)
+                    except ExitVerificationFailed as error:
+                        report(f"{name} (in the sandbox): {error}")
+                        continue
+                    return f"{name} {peer.endpoint}: selected after WireGuard, HTTPS and DNS checks"
         raise ValueError(f"No usable exit found after checking {attempted} alternate endpoints; selection unchanged")
 
     def status(self):

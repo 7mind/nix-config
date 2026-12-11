@@ -22,10 +22,12 @@ let
     fileset = pkgs.lib.fileset.unions [ ../pkg/nslaunch/wireguard-control.py ../pkg/nslaunch/wireguard_desktop.py ];
   };
   checkedSwitch = pkgs.writeText "checked-wireguard-switch.py" ''
+    import base64
     import importlib.util
     import json
     import sys
     import tempfile
+    import threading
     from pathlib import Path
 
     sys.path[:0] = ["${controller}", "${../pkg/nordvpn-wireguard-extractor}"]
@@ -35,12 +37,21 @@ let
     spec.loader.exec_module(control)
     from nordvpn_wireguard_extractor import ConnectivityResult, WireGuardConnectivityChecker
 
+    def test_key(number):
+        return base64.b64encode(bytes([number]) * 32).decode()
+
     class Unreachable:
         def __init__(self):
             self.endpoints = []
+            self.keys = []
+            self.lock = threading.Lock()
+            self.overlap = threading.Barrier(control.SEARCH_JOBS)
 
         def check(self, peer):
-            self.endpoints.append(peer.endpoint)
+            with self.lock:
+                self.endpoints.append(peer.endpoint)
+                self.keys.append(peer.public_key)
+            self.overlap.wait(timeout=3)
             return ConnectivityResult(False, "no WireGuard handshake")
 
     with tempfile.TemporaryDirectory() as work:
@@ -86,22 +97,34 @@ let
                 raise AssertionError("Search ran with a different client key")
             assert not dummy.endpoints and tunnel.current() == before
             tunnel.key_file = Path("/etc/wg-fixture/client")
-            candidates = {"nl99.nordvpn.com": control.Peer("192.0.2.10:51820", "${second.public}")}
-            candidates.update({f"nl{number}.nordvpn.com": control.Peer(f"192.0.2.{number}:51820", "${second.public}")
-                               for number in range(10, 20)})
+            candidates = {
+                "nl99.nordvpn.com": control.Peer("192.0.2.10:51820", test_key(10)),
+                "nl98.nordvpn.com": control.Peer("198.51.100.240:51820", test_key(10)),
+                "nl97.nordvpn.com": control.Peer("198.51.100.241:51820", before.public_key),
+            }
+            candidates.update({f"nl{number}.nordvpn.com": control.Peer(f"192.0.2.{number}:51820", test_key(number + 1))
+                               for number in range(10, 25)})
+            candidates["nl100.nordvpn.com"] = control.Peer("198.51.100.10:51820", test_key(98))
+            candidates["nl101.nordvpn.com"] = control.Peer("203.0.113.10:51820", test_key(99))
+            attempts = []
             try:
-                tunnel.select_working(candidates, dummy, verify, print)
+                tunnel.select_working(candidates, dummy, verify, attempts.append)
             except ValueError as failure:
-                assert "checking 6 alternate endpoints; selection unchanged" in str(failure), failure
+                assert f"checking {control.SEARCH_LIMIT} alternate endpoints; selection unchanged" in str(failure), failure
             else:
                 raise AssertionError("Unreachable catalogue succeeded")
             assert len(dummy.endpoints) == len(set(dummy.endpoints)) == control.SEARCH_LIMIT
+            assert len(dummy.keys) == len(set(dummy.keys)) == control.SEARCH_LIMIT
+            assert before.public_key not in dummy.keys
+            assert [line.split()[1].removesuffix(":") for line in attempts[:3]] == [
+                "192.0.2.10:51820", "198.51.100.10:51820", "203.0.113.10:51820",
+            ], attempts
             assert tunnel.current() == before and tunnel.selected() is None
 
             checker = WireGuardConnectivityChecker(tunnel.key_file, 2, int(control.TRANSPORT_MARK),
                                                    "http://10.77.0.1:8080/probe", client_address=tunnel.address,
                                                    extra_check=tunnel.verify_dns)
-            dead = control.Peer("${second.transport}.2:51821", "${second.public}")
+            dead = control.Peer("${second.transport}.2:51821", test_key(143))
             report = []
             result = tunnel.select_working({"nl101.nordvpn.com": dead, selection.hostname: selection.peer},
                                            checker, verify, report.append)
