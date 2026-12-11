@@ -37,7 +37,17 @@ nslaunch ts work slack
 nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH configuration
 ```
 
-Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus, host keyring and audio sockets are not shared. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
+Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus and host keyring are not shared. Devices and files outside the isolated home are opt-in. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
+
+### Allow a device or share Downloads
+
+Set `apps.<app>.permissions` (or `brave.permissions`) on the profile. Each grant is off by default:
+
+- `audio = true` exposes just the session's PulseAudio socket. It works with PipeWire's PulseAudio compatibility service and permits playback, recording (including monitor sources), and session audio controls. Enable it only for apps trusted with session audio. It does not share `/dev/snd`, the session bus or the host runtime directory.
+- `camera = true` exposes the accessible V4L2 capture devices found at launch. This works with direct capture devices such as USB webcams; it does not expose a PipeWire camera portal or promise support for cameras that require one. Restart the app after plugging in a camera.
+- `downloads = "/home/desktop/Downloads/nslaunch"` mounts an existing desktop-owned directory read-write at `~/Downloads` inside the app. It must not be a symlink or writable by other users. Existing files in the sandbox's own Downloads directory remain on disk but are hidden behind the mount. Prefer a dedicated subdirectory. Any files in the shared directory can be read or changed by the opted-in app.
+
+### Desktop settings
 
 Brave and apps with `gnomeAppearance = true` read GNOME's title-bar layout at startup, including button order and side. They use Adwaita's dark GTK variant when GNOME prefers dark. The launcher does not share the host settings database or track live changes.
 

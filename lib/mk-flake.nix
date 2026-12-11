@@ -189,6 +189,7 @@ in
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
             nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
             nslaunch-wireguard = import ../tests/nslaunch-wireguard.nix { inherit pkgs; };
+            nslaunch-permissions = import ../tests/nslaunch-permissions.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };

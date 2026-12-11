@@ -29,7 +29,7 @@ class SandboxTest(unittest.TestCase):
         for path in (self.home, self.tmp, self.runtime):
             path.mkdir(mode=0o700)
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime), SSH_AUTH_SOCK="host-ssh-agent",
-                        DBUS_SESSION_BUS_ADDRESS="host-session-bus", DISPLAY=":0", WAYLAND_DISPLAY="",
+                        DBUS_SESSION_BUS_ADDRESS="host-session-bus", PULSE_SERVER="host-pulse", DISPLAY=":0", WAYLAND_DISPLAY="",
                         XDG_SESSION_TYPE="x11")
 
     def run_app(self, code, *args, home=None, netns=NETNS, pass_fds=(), sandbox_options=()):
@@ -55,7 +55,7 @@ assert Path('/proc/self/ns/pid').stat().st_ino != int(pidns)
 assert Path('/proc/self/ns/ipc').stat().st_ino != int(ipcns)
 for path in (secret, host_home, '/run/dbus', '/tmp/host-only'):
     assert not Path(path).exists(), path
-for key in ('SSH_AUTH_SOCK', 'DBUS_SESSION_BUS_ADDRESS', 'DISPLAY', 'XDG_SESSION_TYPE'):
+for key in ('SSH_AUTH_SOCK', 'DBUS_SESSION_BUS_ADDRESS', 'PULSE_SERVER', 'DISPLAY', 'XDG_SESSION_TYPE'):
     assert key not in os.environ, key
 try:
     os.fstat(int(host_fd))
@@ -99,6 +99,71 @@ with socket.socket(socket.AF_UNIX) as client:
             peer, _ = listener.accept()
             with peer:
                 self.assertEqual(peer.recv(100), b"wayland socket only")
+
+    def test_audio_grant_only_exposes_the_pulse_socket(self):
+        pulse = self.runtime / "pulse"
+        pulse.mkdir()
+        (pulse / "private").touch()
+        with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as bus:
+            listener.bind(str(pulse / "native"))
+            listener.listen()
+            listener.settimeout(1)
+            bus.bind(str(self.runtime / "bus"))
+            result = self.run_app("""
+import os, socket
+from pathlib import Path
+runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+pulse = runtime / 'pulse' / 'native'
+assert os.environ['PULSE_SERVER'] == f'unix:{pulse}'
+assert list(pulse.parent.iterdir()) == [pulse]
+assert not (runtime / 'bus').exists()
+assert 'DBUS_SESSION_BUS_ADDRESS' not in os.environ
+assert not Path('/dev/snd').exists()
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(str(pulse))
+    client.sendall(b'pulse socket only')
+""", sandbox_options=("--audio",))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            peer, _ = listener.accept()
+            with peer:
+                self.assertEqual(peer.recv(100), b"pulse socket only")
+
+    def test_missing_audio_socket_does_not_prevent_launch(self):
+        result = self.run_app("import os; assert 'PULSE_SERVER' not in os.environ", sandbox_options=("--audio",))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("audio is unavailable", result.stderr)
+
+    def test_downloads_grant_preserves_isolated_files_and_only_shares_the_configured_directory(self):
+        host_downloads = self.root / "Downloads"
+        shared = host_downloads / "shared"
+        shared.mkdir(parents=True)
+        (shared / "shared-file").write_text("host download")
+        (host_downloads / "private-file").write_text("outside the grant")
+        (self.home / "Downloads").mkdir()
+        (self.home / "Downloads" / "isolated-file").write_text("profile download")
+        result = self.run_app("""
+from pathlib import Path
+folder = Path.home() / 'Downloads'
+assert (folder / 'shared-file').read_text() == 'host download'
+assert not (folder / 'private-file').exists()
+assert not (folder / 'isolated-file').exists()
+(folder / 'new-download').write_text('app download')
+""", sandbox_options=("--downloads", shared))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((shared / "new-download").read_text(), "app download")
+        self.assertEqual((self.home / "Downloads" / "isolated-file").read_text(), "profile download")
+        self.assertFalse((self.home / "Downloads" / "new-download").exists())
+
+    def test_downloads_refuses_symlink_source_or_target(self):
+        shared = self.runtime / "shared"
+        shared.mkdir()
+        alias = self.runtime / "alias"
+        alias.symlink_to(shared)
+        source = self.run_app("print('started')", sandbox_options=("--downloads", alias))
+        self.assertEqual((source.returncode, source.stdout), (1, ""), source.stderr)
+        (self.home / "Downloads").symlink_to(self.home)
+        target = self.run_app("print('started')", sandbox_options=("--downloads", shared))
+        self.assertEqual((target.returncode, target.stdout), (1, ""), target.stderr)
 
     def test_certificate_grant_is_read_only_without_exposing_its_directory(self):
         archive = self.runtime / "approved-ca.tgz"

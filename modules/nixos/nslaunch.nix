@@ -3,6 +3,19 @@
 let
   inherit (lib) mkOption types;
   profiles = config.smind.nslaunch.profiles;
+  desktopPermissions = {
+    audio = lib.mkEnableOption "access to the session PulseAudio socket, including microphone and playback";
+    camera = lib.mkEnableOption "access to direct V4L2 capture devices available to the desktop user";
+    downloads = mkOption {
+      type = types.nullOr (types.strMatching "/.+");
+      default = null;
+      description = "Absolute host directory to mount read-write at Downloads in this application's sandbox home.";
+    };
+  };
+  permissionArgs = permissions: lib.escapeShellArgs (
+    lib.optional permissions.audio "--audio" ++ lib.optional permissions.camera "--camera"
+    ++ lib.optionals (permissions.downloads != null) [ "--downloads" permissions.downloads ]
+  );
   namespaceFirejail = pkgs.firejail.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../../pkg/nslaunch/netns-resolved-parent.patch ];
   });
@@ -138,7 +151,7 @@ let
             fi
           ''}
           run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-            ${lib.boolToString app.gnomeAppearance} -- ${lib.getExe app.package} "$@"
+            ${lib.boolToString app.gnomeAppearance} ${permissionArgs app.permissions} -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -179,7 +192,7 @@ let
               --user-data-dir ${guestBraveDir} --archive ${guestArchive}
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
-          run_app ${profileName} ${kind} ${namespace} brave Brave true "''${sandbox_options[@]}" -- \
+          run_app ${profileName} ${kind} ${namespace} brave Brave true ${permissionArgs profile.brave.permissions} "''${sandbox_options[@]}" -- \
             "''${prepare[@]}" ${lib.getExe profile.brave.package} \
             --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
           exit 0
@@ -462,6 +475,7 @@ in
                 type = types.nonEmptyStr;
                 description = "Desktop icon name or absolute icon path.";
               };
+              permissions = desktopPermissions;
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
               gnomeReopenHidden = lib.mkEnableOption "keeping the GNOME restore icon for known windows hidden on close, for applications that reopen their running instance when launched again";
@@ -479,6 +493,7 @@ in
           });
         };
         brave.package = lib.mkPackageOption pkgs "brave" { };
+        brave.permissions = desktopPermissions;
         brave.certificateArchive = mkOption {
           default = null;
           description = "Optional approved CA archive imported only into this profile's Brave data.";

@@ -5,6 +5,7 @@ import fcntl
 import os
 import pwd
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,11 @@ GUEST_HOME = Path("/home/sandbox")
 GNOME_DCONF_PROFILE = "/etc/dconf/profile/nslaunch-gnome"
 GNOME_DCONF_DATABASE = "/etc/dconf/db/nslaunch-gnome"
 BUTTON_LAYOUT = re.compile(r"'[a-zA-Z0-9_, -]*(?::[a-zA-Z0-9_, -]*)?'")
+V4L2_CAPABILITY = struct.Struct("=16s32s32s6I")
+VIDIOC_QUERYCAP = (2 << 30) | (V4L2_CAPABILITY.size << 16) | (ord("V") << 8)
+V4L2_CAPTURE = 0x00000001 | 0x00001000
+V4L2_MEM2MEM = 0x00004000 | 0x00008000
+V4L2_DEVICE_CAPS = 0x80000000
 
 
 def wayland_mount(runtime: Path, stack: ExitStack, pass_fds: list[int]) -> list[str]:
@@ -35,6 +41,66 @@ def wayland_mount(runtime: Path, stack: ExitStack, pass_fds: list[int]) -> list[
     pass_fds.append(source_fd)
     return ["--ro-bind-fd", str(source_fd), str(runtime / display), "--setenv", "WAYLAND_DISPLAY", display,
             "--setenv", "XDG_SESSION_TYPE", "wayland", "--setenv", "NIXOS_OZONE_WL", "1"]
+
+
+def audio_mount(runtime: Path, uid: int, stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    pulse = runtime / "pulse" / "native"
+    try:
+        host_runtime = private_directory(Path(os.environ.get("XDG_RUNTIME_DIR", "")), uid, stack)
+        pulse_dir = os.open("pulse", os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=host_runtime)
+        stack.callback(os.close, pulse_dir)
+        socket_fd = os.open("native", os.O_PATH | os.O_NOFOLLOW, dir_fd=pulse_dir)
+        stack.callback(os.close, socket_fd)
+        info = os.fstat(socket_fd)
+        if info.st_uid != uid or not stat.S_ISSOCK(info.st_mode):
+            raise ValueError("PulseAudio endpoint must be a socket owned by the desktop user")
+    except FileNotFoundError:
+        print("nslaunch: no session PulseAudio socket; audio is unavailable", file=sys.stderr)
+        return []
+    pass_fds.append(socket_fd)
+    return ["--ro-bind-fd", str(socket_fd), str(pulse), "--setenv", "PULSE_SERVER", f"unix:{pulse}"]
+
+
+def camera_mounts() -> list[str]:
+    args = []
+    for path in sorted(Path("/dev").glob("video*")):
+        if not re.fullmatch(r"video[0-9]+", path.name):
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as device:
+                info = os.fstat(device.fileno())
+                if not stat.S_ISCHR(info.st_mode) or os.major(info.st_rdev) != 81:
+                    continue
+                raw = fcntl.ioctl(device.fileno(), VIDIOC_QUERYCAP, bytes(V4L2_CAPABILITY.size))
+        except OSError:
+            continue
+        _, _, _, _, capabilities, device_caps, *_ = V4L2_CAPABILITY.unpack(raw)
+        caps = device_caps if capabilities & V4L2_DEVICE_CAPS else capabilities
+        if caps & V4L2_CAPTURE and not caps & V4L2_MEM2MEM:
+            args += ["--dev-bind-try", str(path), str(path)]
+    if not args:
+        print("nslaunch: no accessible V4L2 capture device; camera is unavailable", file=sys.stderr)
+    return args
+
+
+def downloads_mount(source: Path, home_fd: int, uid: int, stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    if not source.is_absolute():
+        raise ValueError("shared Downloads path must be absolute")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    source_fd = os.open(source, flags)
+    stack.callback(os.close, source_fd)
+    info = os.fstat(source_fd)
+    if info.st_uid != uid or info.st_mode & 0o022:
+        raise ValueError("shared Downloads must be owned by the desktop user and not writable by others")
+    try:
+        os.mkdir("Downloads", mode=0o700, dir_fd=home_fd)
+    except FileExistsError:
+        pass
+    target_fd = os.open("Downloads", flags, dir_fd=home_fd)
+    os.close(target_fd)
+    pass_fds.append(source_fd)
+    return ["--bind-fd", str(source_fd), str(GUEST_HOME / "Downloads")]
 
 
 def data_file(name: str, data: bytes) -> int:
@@ -112,7 +178,7 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
 
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
-           app_tag: list[str] | None, command: list[str]) -> int:
+           audio: bool, camera: bool, downloads: Path | None, app_tag: list[str] | None, command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -159,6 +225,12 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
             args += gnome_title_bar(*title_bar, dconf=bin_path / "dconf", stack=stack, pass_fds=pass_fds)
         if gnome_dark:
             args += ["--setenv", "GTK_THEME", "Adwaita:dark"]
+        if audio:
+            desktop += audio_mount(runtime, uid, stack, pass_fds)
+        if camera:
+            desktop += camera_mounts()
+        if downloads is not None:
+            desktop += downloads_mount(downloads, home_fd, uid, stack, pass_fds)
         child = subprocess.Popen([*args, *desktop, "--", *command], pass_fds=pass_fds)
         try:
             record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
@@ -182,13 +254,16 @@ def main() -> int:
     parser.add_argument("--certificate-archive", type=Path)
     parser.add_argument("--gnome-title-bar", nargs=3, metavar=("LAYOUT", "SCHEMAS", "GIO_MODULES"))
     parser.add_argument("--gnome-dark", action="store_true")
+    parser.add_argument("--audio", action="store_true")
+    parser.add_argument("--camera", action="store_true")
+    parser.add_argument("--downloads", type=Path)
     parser.add_argument("--app-tag", nargs=4, metavar=("PROFILE", "BACKEND", "APP_ID", "APP_NAME"))
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     try:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
                       args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
-                      args.app_tag, args.command)
+                      args.audio, args.camera, args.downloads, args.app_tag, args.command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1
