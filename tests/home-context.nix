@@ -62,13 +62,29 @@ let
       home.programs.codex.skills
       home.programs.pi.skills
     ];
-  scratchMounts = home: builtins.filter (mount: lib.hasSuffix "/yolo-scratch" mount.path) home.smind.hm.dev.llm.yolo.mounts;
-  scratchWiring = home: cache:
-    let path = "${cache}/yolo-scratch";
-    in map (mount: { inherit (mount) path access; }) (scratchMounts home) == [ { inherit path; access = "rw"; } ]
-      && lib.hasInfix (lib.escapeShellArg path) home.home.activation.createYoloScratch.data;
+  mountsAt = home: paths: builtins.filter (mount: builtins.elem mount.path paths) home.smind.hm.dev.llm.yolo.mounts;
+  agentContexts = home: map (path: home.home.file.${path}.text or "") [
+    "${home.programs.claude-code.configDir}/CLAUDE.md"
+    ".codex/AGENTS.md"
+    "${home.programs.pi.configDir}/AGENTS.md"
+  ];
+  scratchWiring = home: cache: extraPaths:
+    let
+      defaultPath = "${cache}/yolo-scratch";
+      paths = [ defaultPath ] ++ extraPaths;
+    in map (mount: { inherit (mount) path access; }) (mountsAt home paths)
+      == map (path: { inherit path; access = "rw"; }) paths
+      && lib.hasInfix (lib.escapeShellArg defaultPath) home.home.activation.createYoloScratch.data
+      && lib.all (context: lib.all (path: lib.hasInfix path context) paths) (agentContexts home);
   customCache = "/srv/fixture/cache with spaces";
-  disabledYolo = yoloHome false false { };
+  extraScratch = { path = "/srv/fixture/build scratch"; purpose = "Disposable build intermediates."; };
+  appState = "/srv/fixture/application-state";
+  customYolo = yoloHome true true {
+    xdg.cacheHome = customCache;
+    smind.hm.dev.llm.scratchDirectories = [ extraScratch ];
+    smind.hm.dev.llm.yolo.mounts = [ { path = appState; access = "rw"; } ];
+  };
+  disabledYolo = yoloHome false false { smind.hm.dev.llm.scratchDirectories = [ extraScratch ]; };
   config = standalone.value.config;
   otherConfig = relocated.value.config;
   nixos = flake.nixosConfigurations.testbench;
@@ -88,9 +104,15 @@ assert lib.assertMsg (!hasPrivate || (if am5Pavel.smind.hm.electron-wrappers.sla
 else am5Pavel.smind.hm.electron-wrappers.slack.netns == (if builtins.elem "vpn" am5Pavel.smind.hm.globals.net.namespaces then "vpn" else null))) "pavel-am5: Slack must not be installed outside its declared host sandbox";
 # BG @specified: Flurry reaches every harness independently of VM support.
 assert lib.assertMsg (skillWiring false && skillWiring true) "Flurry must reach Claude/Codex/Pi with or without VMs; local-test-vms must remain conditional";
-assert lib.assertMsg (scratchWiring (yoloHome true false { }) "/home/pavel/.cache"
-  && scratchWiring (yoloHome true true { xdg.cacheHome = customCache; }) customCache
-  && scratchMounts disabledYolo == [ ] && !(disabledYolo.home.activation ? createYoloScratch)) "Yolo scratch must follow XDG cache home and exist only for enabled profiles";
+assert lib.assertMsg (scratchWiring (yoloHome true false { }) "/home/pavel/.cache" [ ]
+  && scratchWiring customYolo customCache [ extraScratch.path ]
+  && lib.all (context: lib.hasInfix extraScratch.purpose context && !(lib.hasInfix appState context)) (agentContexts customYolo)
+  && !(lib.hasInfix (lib.escapeShellArg extraScratch.path) customYolo.home.activation.createYoloScratch.data)
+) "Managed contexts and Yolo grants must cover every declared scratch directory without advertising unrelated mounts or creating extra directories";
+assert lib.assertMsg (mountsAt disabledYolo [ "/home/pavel/.cache/yolo-scratch" extraScratch.path ] == [ ]
+  && !(disabledYolo.home.activation ? createYoloScratch)
+  && lib.all (context: !(lib.hasInfix "/yolo-scratch" context || lib.hasInfix extraScratch.path context)) (agentContexts disabledYolo)
+) "Scratch directories must not be provisioned, mounted or advertised when LLM support is disabled";
 assert lib.assertMsg (standalone.name == "pavel@ubuntu-x86_64") "Standalone export must use the supplied hostname and architecture";
 assert lib.assertMsg (config.home.username == "pavel" && config.home.homeDirectory == "/home/pavel") "Standalone identity must come from its context";
 assert lib.assertMsg (config.smind.hm.globals.isDesktop && !config.smind.hm.globals.llama-swap.enable) "Standalone capabilities must come from its declaration";
