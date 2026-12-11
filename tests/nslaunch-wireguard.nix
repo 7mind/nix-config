@@ -222,8 +222,6 @@ pkgs.testers.runNixOSTest {
         name = "Slack Probe";
         icon = "utilities-terminal";
         gnomeAppearance = true;
-        gnomeRestoreIcon = true;
-        gnomeShowIconWhileVisible = true;
         gnomeReopenHidden = true;
         mimeTypes = [ "x-scheme-handler/slack" ];
         legacyConfigDir = "Slack";

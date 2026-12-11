@@ -55,9 +55,16 @@ export default class RestoreFixture extends Extension {
             } else if (phase === 'raising' && global.display.focus_window === matched) {
                 if (!icon || matched.minimized)
                     throw new Error('nslaunch lost its persistent icon while raising a visible window');
-                matched.minimize();
+                icon.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+                focusDeadline = GLib.get_monotonic_time() + 2 * GLib.USEC_PER_SEC;
+                phase = 'minimizing';
+            } else if (phase === 'minimizing' && matched.minimized) {
+                if (ordinary.minimized)
+                    throw new Error('nslaunch minimized the unrelated window');
                 ordinary.minimize();
                 phase = 'minimized';
+            } else if (phase === 'minimizing' && GLib.get_monotonic_time() > focusDeadline) {
+                throw new Error('clicking the frontmost app did not minimize it');
             } else if (phase === 'raising' && GLib.get_monotonic_time() > focusDeadline) {
                 throw new Error('clicking the persistent icon did not focus the visible window');
             } else if (phase === 'minimized' && icon) {

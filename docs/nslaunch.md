@@ -6,7 +6,7 @@ Declare named profiles with `smind.nslaunch.profiles` in a NixOS configuration b
 smind.nslaunch.profiles.work = {
   user = "desktop"; # An existing normal user
   slot = 1;
-  trayColor = "#3584E4"; # Optional GNOME restore icon background
+  trayColor = "#3584E4"; # Optional GNOME panel icon background
   ts = {
     authKeyFile = "/var/lib/tailscale-ns-work/authkey";
     exitNode = "work-exit";
@@ -20,8 +20,6 @@ smind.nslaunch.profiles.work = {
     name = "Slack";
     icon = "${pkgs.slack}/share/icons/hicolor/512x512/apps/slack.png";
     gnomeAppearance = true;
-    gnomeRestoreIcon = true;
-    gnomeShowIconWhileVisible = true;
     gnomeReopenHidden = true;
   };
 };
@@ -95,9 +93,9 @@ Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interact
 
 `nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
 
-In GNOME, `gnomeRestoreIcon = true` adds a panel icon for minimized windows. `gnomeShowIconWhileVisible = true` also keeps it visible when the app has an unminimized window; clicking it brings that window forward. `gnomeReopenHidden = true` keeps the icon when the app is running without a window. Use it only for apps like Slack that reopen the running instance on repeat launch. Set `trayColor = "#RRGGBB"` on the profile to draw its restore icons on coloured circles; omit it for the default appearance. The icon is removed after the app quits and does not expose its tray menu, unread count, or session bus.
+GNOME shows Brave and configured apps in the top panel while they run, one icon per app, profile, and VPN backend. Click to bring the app's window forward, minimize it if it's already in front, or restore it if it's minimized. An app with no window stays listed; clicking its icon reopens it only if `gnomeReopenHidden = true`. Enable that only for apps like Slack that reopen their running instance on repeat launch. App icons disappear when the apps quit. Set `trayColor = "#RRGGBB"` on a profile to add coloured backgrounds. For a declared app, set `gnomeRestoreIcon = false` to hide its panel icon, or `gnomeShowIconWhileVisible = false` to hide it while it has only unminimized windows.
 
-Open **Quick Settings → Sandboxes** to see running apps and control each profile's Tailscale connection. **Reconnect** brings the sandbox’s Tailscale connection down and back up without changing its enrollment or exit selection. **Connect** is available if it is stopped. Apps stay open, with no fallback to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
+Open **Quick Settings → Sandboxes** to launch a stopped app, bring a running app forward, or control each profile's Tailscale connection. **Reconnect** brings the sandbox’s Tailscale connection down and back up without changing its enrollment or exit selection. **Connect** is available if it is stopped. Apps stay open, with no fallback to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
 
 ### WireGuard exits
 
@@ -114,6 +112,6 @@ sudo nsmaint wg work apply-exit                     # restore a declared endpoin
 
 WireGuard profiles use slots `1`–`63`, with IPv4 inside the tunnel. There is no direct uplink in the app namespace; the kernel's encrypted WireGuard transport runs in the host namespace. DNS goes through the tunnel. When `nordvpn = true`, discovery queries NordVPN's public catalogue by country from the host, without an access token or the private key. Use NordVPN's two-letter country codes (e.g. `nl`, `gb`).
 
-Selection changes the live peer without restarting apps or replacing their network namespace. A successful command means that the kernel accepted the new peer, not that the exit works. Use `status` for the latest handshake timestamp and verify traffic through the selected exit. Existing connections may break when the public IP changes. A runtime selection survives service and host restarts; `apply-exit` clears it and selects one of the declared endpoints. If the provider API is unavailable, the running peer and the configured defaults remain usable. Avoid using the same client key against the same server from multiple active machines: one connection can displace the other. For a NordVPN-enabled profile, open GNOME **Quick Settings → Sandboxes → Choose NordVPN exit**, select a country, and click **Find working exit**. This runs the same bounded search as `select-working-exit`: it keeps a working exit in that country or saves a verified replacement. If no candidate passes, it leaves the previous selection unchanged. Connections can drop while verifying a replacement. These controls belong to the profile owner and never change the host VPN. The administrator’s `nsmaint … select-exit` command still configures a named peer without a reachability check.
+Selection changes the live peer without restarting apps or replacing their network namespace. A successful command means that the kernel accepted the new peer, not that the exit works. Use `status` for the latest handshake timestamp and verify traffic through the selected exit. Existing connections may break when the public IP changes. A runtime selection survives service and host restarts; `apply-exit` clears it and selects one of the declared endpoints. If the provider API is unavailable, the running peer and the configured defaults remain usable. Avoid using the same client key against the same server from multiple active machines: one connection can displace the other. For a NordVPN-enabled profile, open GNOME **Quick Settings → Sandboxes → Choose NordVPN exit**, select a flag (or filter by country name or code), and click **Find working exit**. This runs the same bounded search as `select-working-exit`: it keeps a working exit in that country or saves a verified replacement. If no candidate passes, it leaves the previous selection unchanged. Connections can drop while verifying a replacement. These controls belong to the profile owner and never change the host VPN. The administrator’s `nsmaint … select-exit` command still configures a named peer without a reachability check.
 
 On the NetBird management side, distribute only the intended exit network and routing peer to each dedicated identity. The local reconciler excludes these exit networks from ordinary clients; it cannot pin a routing peer against management changes.

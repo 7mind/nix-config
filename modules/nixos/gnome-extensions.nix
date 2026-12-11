@@ -48,6 +48,7 @@ in
   config = lib.mkIf config.smind.desktop.gnome.enable {
 
     environment.systemPackages = extensions;
+    fonts.packages = lib.optional nslaunchEnabled pkgs.noto-fonts-color-emoji;
     smind.desktop.gnome.extensions.extraPackages =
       lib.optional hibernateCfg.enable hibernateExtensionPatched
       ++ lib.optional config.smind.desktop.gnome.sticky-keys.enable pkgs.gnomeExtensions.keyboard-modifiers-status

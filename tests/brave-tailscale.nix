@@ -307,6 +307,14 @@ pkgs.testers.runNixOSTest {
     assert json.loads(machine.succeed(inventory)) == [{"profile": "legacy", "backend": "ts", "app": "Brave"}]
     declarations = json.loads(machine.succeed("runuser -u browser -- nsmaint desktop-profiles"))
     assert {(item["name"], item["tailscale"]) for item in declarations} == {("legacy", True), ("other", True)}
+    legacy_apps = next(item["apps"] for item in declarations if item["name"] == "legacy")
+    assert {(app["profile"], app["backend"], app["appId"]) for app in legacy_apps} == {
+        ("legacy", "ts", "brave"), ("legacy", "ts", "probe"),
+    }, legacy_apps
+    browser = next(app for app in legacy_apps if app["appId"] == "brave")
+    running, = json.loads(machine.succeed(inventory.replace("desktop-apps", "desktop-restore-state")))["running"]
+    assert {key: running[key] for key in browser} == browser, running
+    assert running["panelIcon"] and running["showWhileVisible"], running
     assert json.loads(machine.succeed(launch))["netns"] == namespace
     machine.execute("pkill -u browser -f -- '--probe-command' || true")
     machine.wait_until_succeeds(free, timeout=60)

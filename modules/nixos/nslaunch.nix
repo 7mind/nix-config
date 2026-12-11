@@ -108,14 +108,25 @@ let
 
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
-  restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON (lib.mapAttrs (_: profile:
-    lib.mapAttrs (_: app: {
-      inherit (app) icon;
+  braveIcon = profile: "${profile.brave.package}/share/icons/hicolor/128x128/apps/brave-browser.png";
+  desktopApps = lib.mapAttrs (_: profile: {
+    brave = {
+      app = "Brave";
+      icon = braveIcon profile;
       inherit (profile) trayColor;
-      showWhileVisible = app.gnomeShowIconWhileVisible;
-      reopenHidden = app.gnomeReopenHidden;
-    }) (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
-  ) profiles));
+      panelIcon = true;
+      showWhileVisible = true;
+      reopenHidden = false;
+    };
+  } // lib.mapAttrs (_: app: {
+    app = app.name;
+    inherit (app) icon;
+    inherit (profile) trayColor;
+    panelIcon = app.gnomeRestoreIcon;
+    showWhileVisible = app.gnomeShowIconWhileVisible;
+    reopenHidden = app.gnomeReopenHidden;
+  }) profile.apps) profiles;
+  restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON desktopApps);
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
   guestArchive = "/run/nslaunch/brave-ca-archive";
@@ -344,6 +355,12 @@ let
               netbird = profile.nb != null;
               wireguard = profile.wg != null;
               nordvpn = profile.wg != null && profile.wg.nordvpn;
+              apps = lib.concatMap ({ layout, ... }: lib.mapAttrsToList (appId: app: {
+                profile = name;
+                inherit (layout) backend;
+                inherit appId;
+                inherit (app) app icon;
+              }) desktopApps.${name}) (lib.filter ({ layout, ... }: layout.profileName == name) entries);
             }) profiles)))}
           *) echo '[]' ;;
         esac
@@ -430,7 +447,7 @@ let
     desktopName = "Brave — ${layout.profileName} (${backendNames.${layout.backend}})";
     genericName = if profile.unconfined then "VPN web browser" else "Isolated web browser";
     exec = "${lib.getExe launch} ${layout.backend} ${layout.profileName} brave %U";
-    icon = "brave-browser";
+    icon = braveIcon profile;
     categories = [ "Network" "WebBrowser" ];
     startupWMClass = layout.desktop;
     terminal = false;
@@ -473,7 +490,7 @@ in
         trayColor = mkOption {
           type = types.nullOr (types.strMatching "#[0-9a-fA-F]{6}");
           default = null;
-          description = "Optional #RRGGBB background for this profile’s GNOME tray restore icons.";
+          description = "Optional #RRGGBB background for this profile’s GNOME panel app icons.";
         };
         ts = mkOption {
           default = null;
@@ -556,9 +573,17 @@ in
               permissions = desktopPermissions;
               slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
-              gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
-              gnomeShowIconWhileVisible = lib.mkEnableOption "keeping the GNOME restore icon visible when this application has an unminimized window";
-              gnomeReopenHidden = lib.mkEnableOption "a GNOME restore icon when this application is running without a window and reopens its running instance when launched again";
+              gnomeRestoreIcon = mkOption {
+                type = types.bool;
+                default = true;
+                description = "Show this application’s icon in the GNOME panel while it is running.";
+              };
+              gnomeShowIconWhileVisible = mkOption {
+                type = types.bool;
+                default = true;
+                description = "Keep the GNOME panel icon visible even when the application has an unminimized window.";
+              };
+              gnomeReopenHidden = lib.mkEnableOption "reopening a running instance without a window by launching it again from GNOME";
               mimeTypes = mkOption {
                 type = types.listOf types.nonEmptyStr;
                 default = [ ];
@@ -607,9 +632,6 @@ in
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
       message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";
-    }) profiles ++ lib.mapAttrsToList (name: profile: {
-      assertion = lib.all (app: !(app.gnomeReopenHidden || app.gnomeShowIconWhileVisible) || app.gnomeRestoreIcon) (lib.attrValues profile.apps);
-      message = "nslaunch profile ${name}: gnomeReopenHidden and gnomeShowIconWhileVisible each require gnomeRestoreIcon.";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: !profile.apps.${app}.slackSignIn || app == "slack") (lib.attrNames profile.apps);
       message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";

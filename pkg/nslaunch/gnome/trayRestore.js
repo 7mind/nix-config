@@ -1,24 +1,34 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 
-const HIDDEN_REFRESH_SECONDS = 2;
+const ACTIVITY_REFRESH_SECONDS = 2;
 
-function targetKey(target) {
+export function appKey(target) {
     return `${target.profile}/${target.backend}/${target.appId}`;
 }
 
-export class TrayRestore {
-    constructor(lifetime, query, reopen) {
+export function appIcon(target, styleClass) {
+    const gicon = target.icon.startsWith('/')
+        ? new Gio.FileIcon({file: Gio.File.new_for_path(target.icon)})
+        : new Gio.ThemedIcon({name: target.icon});
+    return new St.Icon({gicon, style_class: styleClass});
+}
+
+export class SandboxApps {
+    constructor(lifetime, query, launch, onActivity) {
         this._lifetime = lifetime;
         this._query = query;
-        this._reopen = reopen;
+        this._launch = launch;
+        this._onActivity = onActivity;
         this._windows = new Map();
         this._icons = new Map();
         this._activating = new Set();
+        this._launching = new Map();
         this._idle = 0;
         this._timer = 0;
         this._revision = 0;
@@ -81,13 +91,14 @@ export class TrayRestore {
         });
     }
 
-    _pids(windows) {
-        return [...new Set(windows.map(window => window.get_pid()).filter(pid => pid > 0))];
+    _queryWindows() {
+        const pids = [...new Set([...this._windows.keys()].map(window => window.get_pid()).filter(pid => pid > 0))];
+        return this._query(pids);
     }
 
-    _refreshHidden(enabled) {
+    _pollActivity(enabled) {
         if (enabled && !this._timer) {
-            this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, HIDDEN_REFRESH_SECONDS, () => {
+            this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, ACTIVITY_REFRESH_SECONDS, () => {
                 this._schedule();
                 return GLib.SOURCE_CONTINUE;
             });
@@ -97,93 +108,103 @@ export class TrayRestore {
         }
     }
 
+    _runningApps(state) {
+        const apps = new Map(state.running.map(target => [appKey(target), {target, windows: []}]));
+        const byPid = new Map(state.windows.map(target => [target.pid, appKey(target)]));
+        for (const window of this._windows.keys()) {
+            if (!window.skip_taskbar)
+                apps.get(byPid.get(window.get_pid()))?.windows.push(window);
+        }
+        return apps;
+    }
+
     async _update(revision) {
-        const windows = [...this._windows.keys()].sort((left, right) => right.get_user_time() - left.get_user_time());
-        const state = await this._query(this._pids(windows)).catch(() => null);
+        const state = await this._queryWindows().catch(() => null);
         if (this._lifetime.is_cancelled() || revision !== this._revision)
             return;
         if (!state) {
-            this._refreshHidden(true);
+            this._pollActivity(true);
+            this._onActivity(null);
             return;
         }
-        const byPid = new Map(state.windows.map(target => [target.pid, target]));
-        const withWindow = new Set();
-        const selected = new Map();
-        for (const window of windows) {
-            const target = byPid.get(window.get_pid());
-            if (!target || !this._windows.has(window))
-                continue;
-            withWindow.add(target.instance);
-            const key = targetKey(target);
-            if ((target.showWhileVisible || window.minimized) && !selected.has(key))
-                selected.set(key, {window, target});
+        const apps = this._runningApps(state);
+        for (const [key, {windows}] of apps) {
+            if (windows.length > 0)
+                this._launching.delete(key);
         }
-        for (const target of state.running) {
-            const key = targetKey(target);
-            if (target.reopenHidden && !withWindow.has(target.instance) && !selected.has(key))
-                selected.set(key, {window: null, target});
-        }
-        this._refreshHidden(this._runningMonitor === null || [...selected.values()].some(entry => entry.window === null));
-        for (const [key, icon] of this._icons) {
-            if (!selected.has(key)) {
-                icon.panel.destroy();
+        this._pollActivity(this._runningMonitor === null || apps.size > 0);
+        const shown = new Map([...apps].filter(([, {target, windows}]) => target.panelIcon &&
+            (target.showWhileVisible || windows.length === 0 || windows.some(window => window.minimized))));
+        for (const [key, {panel}] of this._icons) {
+            if (!shown.has(key)) {
+                panel.destroy();
                 this._icons.delete(key);
             }
         }
-        for (const [key, entry] of selected) {
-            const icon = this._icons.get(key);
-            if (icon)
-                Object.assign(icon, entry);
-            else
-                this._addIcon(key, entry.target, entry.window);
+        for (const [key, {target, windows}] of shown) {
+            const item = this._icons.get(key) ?? this._addIcon(key, target);
+            item.button.reactive = item.button.can_focus = windows.length > 0 || target.reopenHidden;
         }
+        this._onActivity(new Map([...apps].map(([key, {target, windows}]) =>
+            [key, windows.length > 0 || target.reopenHidden])));
     }
 
-    _addIcon(key, target, window) {
-        const name = `Show ${target.app} · ${target.profile}`;
-        const gicon = target.icon.startsWith('/')
-            ? new Gio.FileIcon({file: Gio.File.new_for_path(target.icon)})
-            : new Gio.ThemedIcon({name: target.icon});
+    _addIcon(key, target) {
+        const name = `${target.app} · ${target.profile} (${target.backend.toUpperCase()})`;
         const panel = new PanelMenu.Button(0.0, name, true);
-        const icon = new St.Icon({gicon, style_class: 'system-status-icon'});
+        const icon = appIcon(target, 'system-status-icon');
         if (/^#[0-9a-f]{6}$/i.test(target.trayColor)) {
             icon.set_style(`background-color: ${target.trayColor}; border-radius: 999px; padding: 2px;`);
             icon.set_x_align(Clutter.ActorAlign.CENTER);
             icon.set_y_align(Clutter.ActorAlign.CENTER);
         }
-        const button = new St.Button({accessible_name: name, can_focus: true, reactive: true, child: icon});
+        const button = new St.Button({accessible_name: name, child: icon});
         panel.add_child(button);
-        this._icons.set(key, {panel, window, target});
-        button.connect('clicked', () => this._restore(key, global.get_current_time()));
+        const item = {panel, button};
+        this._icons.set(key, item);
+        button.connect('clicked', () => this.activate(target, global.get_current_time(), {toggle: true, launchIfStopped: false}));
         Main.panel.addToStatusArea(`nslaunch-restore/${key}`, panel, 0, 'right');
+        return item;
     }
 
-    async _restore(key, timestamp) {
-        const icon = this._icons.get(key);
-        if (!icon || this._activating.has(key))
+    async activate(target, timestamp, {toggle, launchIfStopped}) {
+        const key = appKey(target);
+        if (this._activating.has(key))
             return;
-        const {window, target} = icon;
         this._activating.add(key);
         try {
-            const pids = window ? [window.get_pid()] : this._pids([...this._windows.keys()]);
-            const state = await this._query(pids);
-            const current = this._icons.get(key);
-            if (this._lifetime.is_cancelled() || !current || current.window !== window || current.target.instance !== target.instance)
+            const state = await this._queryWindows();
+            if (this._lifetime.is_cancelled())
                 return;
-            if (window) {
-                if (!this._windows.has(window) || !state.windows.some(match => match.pid === window.get_pid() &&
-                    match.instance === target.instance && (match.showWhileVisible || window.minimized)))
-                    return;
-                if (window.minimized)
-                    window.unminimize();
-                Main.activateWindow(window, timestamp);
-            } else if (state.running.some(match => match.instance === target.instance && match.reopenHidden) &&
-                       !state.windows.some(match => match.instance === target.instance)) {
-                await this._reopen(target);
+            const running = this._runningApps(state).get(key);
+            if (!running) {
+                if (launchIfStopped)
+                    this._start(key, target);
+                return;
             }
+            const {windows} = running;
+            if (windows.length === 0) {
+                if (running.target.reopenHidden)
+                    this._start(key, running.target);
+                return;
+            }
+            const workspace = global.workspace_manager.get_active_workspace();
+            const visible = global.display.sort_windows_by_stacking(
+                global.display.get_tab_list(Meta.TabList.NORMAL_ALL, workspace).filter(window => !window.minimized));
+            const frontmost = visible.at(-1);
+            const window = visible.findLast(candidate => windows.includes(candidate)) ??
+                windows.sort((left, right) => Number(left.minimized) - Number(right.minimized) ||
+                    right.get_user_time() - left.get_user_time())[0];
+            if (toggle && window === frontmost) {
+                if (window.can_minimize())
+                    window.minimize();
+                return;
+            }
+            if (window.minimized)
+                window.unminimize();
+            Main.activateWindow(window, timestamp);
         } catch (_error) {
-            if (!this._lifetime.is_cancelled())
-                Main.notifyError(`Could not restore ${target.app}`, `Sandbox: ${target.profile}`);
+            this._notifyFailure(target);
         } finally {
             this._activating.delete(key);
             if (!this._lifetime.is_cancelled())
@@ -191,16 +212,40 @@ export class TrayRestore {
         }
     }
 
+    async _start(key, target) {
+        if (this._launching.has(key))
+            return;
+        const start = {};
+        this._launching.set(key, start);
+        try {
+            // nslaunch can stay alive for the lifetime of the app, not just until the window opens.
+            await this._launch(target);
+        } catch (_error) {
+            if (this._launching.get(key) === start)
+                this._notifyFailure(target);
+        } finally {
+            if (this._launching.get(key) === start)
+                this._launching.delete(key);
+            if (!this._lifetime.is_cancelled())
+                this._schedule();
+        }
+    }
+
+    _notifyFailure(target) {
+        if (!this._lifetime.is_cancelled())
+            Main.notifyError(`Could not open ${target.app}`, `Sandbox: ${target.profile}`);
+    }
+
     destroy() {
         this._runningMonitor?.cancel();
         if (this._idle)
             GLib.Source.remove(this._idle);
-        this._refreshHidden(false);
+        this._pollActivity(false);
         global.display.disconnect(this._createSignal);
         for (const window of this._windows.keys())
             this._forget(window);
-        for (const icon of this._icons.values())
-            icon.panel.destroy();
+        for (const {panel} of this._icons.values())
+            panel.destroy();
         this._icons.clear();
     }
 }

@@ -16,7 +16,7 @@ export XDG_CONFIG_DIRS="$work/config" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKT
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GSETTINGS_BACKEND=keyfile
 export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 NSLAUNCH_TEST_LOG="$work/commands.log"
 export NSLAUNCH_TEST_RESTORE_PID="$XDG_RUNTIME_DIR/nslaunch/running/fixture.json" NSLAUNCH_TEST_RESTORED="$work/restored"
-export NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
+export NSLAUNCH_TEST_BROWSER_PID="$XDG_RUNTIME_DIR/nslaunch/running/browser.json" NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
 unset DISPLAY WAYLAND_DISPLAY
 staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
 mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$staged_extension"
@@ -72,7 +72,7 @@ for ((try=0; try<60; try++)); do
                     tail -n 40 "$NSLAUNCH_TEST_LOG.result"
                     grep -Fqx 'ok' "$NSLAUNCH_TEST_LOG.result" || break
                     grep -Fqx 'ts work desktop status' "$NSLAUNCH_TEST_LOG"
-                    grep -Fqx 'desktop-apps' "$NSLAUNCH_TEST_LOG"
+                    grep -Fqx 'desktop-profiles' "$NSLAUNCH_TEST_LOG"
                     if grep -Fq 'wg manual desktop' "$NSLAUNCH_TEST_LOG"; then
                         echo 'Unexpected desktop backend call for plain WireGuard' >&2
                         break
@@ -81,12 +81,13 @@ for ((try=0; try<60; try++)); do
                         <(grep 'desktop select-working-exit' "$NSLAUNCH_TEST_LOG")
                     test "$(grep -Fxc 'ts work desktop reconnect' "$NSLAUNCH_TEST_LOG")" -eq 1
                     test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
+                    test "$(grep -Fxc 'launch: wg travel brave' "$NSLAUNCH_TEST_LOG")" -eq 1
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then
                         break
                     fi
-                    echo 'The panel icon restored the matched minimized and closed windows; the NordVPN picker passed'
+                    echo 'Panel focus/minimize/restore, Quick Settings app launch and NordVPN flag selection passed'
                     exit 0
                 fi ;;
             *"'state': <3.0>"*"'error': <''>"*) ;;

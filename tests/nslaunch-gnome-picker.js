@@ -41,9 +41,12 @@ function results(picker) {
     return picker._resultButtons.map(([, button]) => button);
 }
 
-function choose(picker, query, label) {
+function choose(picker, query, name) {
     picker._entry.set_text(query);
-    click(results(picker).find(button => button.label === label));
+    const buttons = results(picker);
+    check(buttons.length === 1 && buttons[0].accessible_name === name,
+        `Filtering by ${query} did not find ${name}`);
+    click(buttons[0]);
 }
 
 export default class SandboxExtensionFixture extends SandboxExtension {
@@ -75,14 +78,37 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         check(!commands().some(line => / desktop (countries|select-working-exit)( |$)/.test(line)),
             'Catalogue or search queried before opening the picker');
 
-        Main.panel.statusArea.quickSettings.menu.open();
-        this._tile.menu.open();
+        const open = () => {
+            Main.panel.statusArea.quickSettings.menu.open();
+            this._tile.menu.open();
+        };
+        const browser = view.appRows[0].item;
+        const browserIcon = () => Main.panel.statusArea['nslaunch-restore/travel/wg/brave'];
+        const browserWindow = () => global.get_window_actors().map(actor => actor.meta_window)
+            .find(window => window?.get_title() === 'Launched browser fixture');
+        check(!browserIcon() && browser.sensitive, 'A stopped app needs a launcher, not a panel icon');
+        const stoppedLabel = browser.label.text;
+        open();
+        browser.activate(null);
+        await waitFor(() => browserIcon() && browserWindow() && browser.label.text !== stoppedLabel,
+            'The menu launcher did not start Brave and mark it as running');
+        const window = browserWindow();
+        window.minimize();
+        open();
+        browser.activate(null);
+        await waitFor(() => !window.minimized && global.display.focus_window === window,
+            'Activating the running app from the menu did not restore its window');
+        check(browserWindow() === window, 'The menu replaced the running window');
+
+        open();
         picker.item.menu.open(false);
-        await waitFor(() => results(picker).length === 2, 'NordVPN countries did not load');
-        check(picker._switch.label === 'Find working exit' && !picker._switch.reactive,
-            'Picker requires a selected country before finding a working exit');
-        choose(picker, 'NL', 'Netherlands (NL)');
-        choose(picker, 'fr', 'France (FR)');
+        await waitFor(() => results(picker).length === 7, 'Catalogue did not show all countries without paging');
+        const france = results(picker).find(button => button.accessible_name === 'France');
+        check(france?.label.startsWith('🇫🇷') && france.get_parent() === results(picker)[0].get_parent(),
+            'The catalogue did not lay out the right flag alongside other countries');
+        check(!picker._switch.reactive, 'Picker requires a selected country before finding a working exit');
+        choose(picker, 'NL', 'Netherlands');
+        choose(picker, 'ance', 'France');
         check(picker._selectionLabel.label.text === 'Selected · France' && picker._switch.reactive,
             'Country selection did not enable the search');
         check(!commands().some(line => / desktop (exits|select-exit|select-working-exit)( |$)/.test(line)),
@@ -92,11 +118,12 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         picker._entry.grab_key_focus();
         const focus = global.stage.get_key_focus();
         check(focus === picker._entry || focus === picker._entry.clutter_text, 'Filter could not take keyboard focus');
-        GLib.file_set_contents(`${LOG}.state.apps`, 'new');
-        await waitFor(() => view.apps.label.text === 'Running: New app', 'Polling did not update running apps');
+        window.delete(global.get_current_time());
+        await waitFor(() => !browserIcon() && browser.label.text === stoppedLabel,
+            'A quitting app kept its panel icon or running marker');
         check(this._views.get('travel').nordvpn === picker && picker.item.menu.isOpen &&
-            picker._entry.get_text() === 'fr' && global.stage.get_key_focus() === focus,
-            'Polling recreated the picker or lost its search/focus');
+            picker._entry.get_text() === 'ance' && global.stage.get_key_focus() === focus,
+            'An app status update recreated the picker or lost its search/focus');
 
         click(picker._switch);
         check(picker._message.label.text.includes('in France') && !picker._switch.reactive && !results(picker)[0].reactive,

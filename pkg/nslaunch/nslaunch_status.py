@@ -103,8 +103,9 @@ def restore_state(runtime: Path, targets: dict[str, dict[str, dict]], pids: list
     for app in by_pid.values():
         if app.app_id is not None and (target := targets.get(app.profile, {}).get(app.app_id)):
             running[app.pid] = dict(profile=app.profile, backend=app.backend, appId=app.app_id,
-                                    app=app.app, icon=target["icon"], reopenHidden=target["reopenHidden"],
-                                    showWhileVisible=target["showWhileVisible"], trayColor=target["trayColor"],
+                                    app=target["app"], icon=target["icon"], reopenHidden=target["reopenHidden"],
+                                    panelIcon=target["panelIcon"], showWhileVisible=target["showWhileVisible"],
+                                    trayColor=target["trayColor"],
                                     instance=f"{app.pid}:{app.start}")
     windows = []
     for window_pid in pids:
@@ -152,8 +153,8 @@ def main() -> None:
     else:
         state = restore_state(args.runtime, json.loads(args.configured_apps.read_text()), args.pid)
         if args.command == "restorable":
-            result = [{k: v for k, v in window.items() if k not in ("instance", "reopenHidden", "showWhileVisible", "trayColor")}
-                      for window in state["windows"]]
+            result = [{k: window[k] for k in ("pid", "profile", "backend", "appId", "app", "icon")}
+                      for window in state["windows"] if window["panelIcon"]]
         else:
             result = state
     print(json.dumps(result))

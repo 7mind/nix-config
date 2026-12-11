@@ -7,14 +7,24 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
-import {TrayRestore} from './trayRestore.js';
+import {appIcon, appKey, SandboxApps} from './trayRestore.js';
 
 const MAINT = '@nsmaint@';
 const LAUNCH = '@nslaunch@';
 const ICON = 'application-x-executable-symbolic';
 const REFRESH_SECONDS = 3;
 const CONFIRM_MICROSECONDS = 12 * GLib.USEC_PER_SEC;
-const PAGE_SIZE = 5;
+const FLAG_COLUMNS = 5;
+const REGIONAL_INDICATOR_A = 0x1f1e6;
+
+function flagLabel(code) {
+    const upper = code.toUpperCase();
+    if (!/^[A-Z]{2}$/.test(upper))
+        return upper;
+    const flag = String.fromCodePoint(...[...upper].map(letter =>
+        REGIONAL_INDICATOR_A + letter.codePointAt(0) - 'A'.codePointAt(0)));
+    return `${flag} ${upper}`;
+}
 
 function command(cancellable, ...args) {
     const process = Gio.Subprocess.new([MAINT, ...args],
@@ -34,7 +44,7 @@ function command(cancellable, ...args) {
     });
 }
 
-function reopen(cancellable, target) {
+function launch(cancellable, target) {
     const process = Gio.Subprocess.new([LAUNCH, target.backend, target.profile, target.appId],
         Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
     return new Promise((resolve, reject) => {
@@ -102,7 +112,6 @@ class NordVpnPicker {
         this._findExit = findExit;
         this._countries = null;
         this._country = null;
-        this._page = 0;
         this._load = null;
         this._loadError = null;
         this._busy = false;
@@ -118,20 +127,14 @@ class NordVpnPicker {
         const prompt = 'Find a country by name or code';
         this._entry = new St.Entry({can_focus: true, x_expand: true, hint_text: prompt, accessible_name: prompt});
         row(submenu).add_child(this._entry);
-        this._entry.clutter_text.connect('text-changed', () => {
-            this._page = 0;
-            this._renderResults();
-        });
+        this._entry.clutter_text.connect('text-changed', () => this._renderResults());
+        this._selectionLabel = text(submenu, '', true);
+        this._switch = action(submenu, 'Find working exit', () => this._selectExit(), false);
+        this._message = text(submenu, '', true);
         this._resultsLabel = text(submenu, '', true);
         this._retry = action(submenu, 'Reload list', () => this._loadCatalogue(), true);
         this._results = new PopupMenu.PopupMenuSection();
         submenu.addMenuItem(this._results);
-        this._pager = row(submenu);
-        this._prev = buttonIn(this._pager, 'Previous', () => this._turnPage(-1));
-        this._next = buttonIn(this._pager, 'Next', () => this._turnPage(1));
-        this._selectionLabel = text(submenu, '', true);
-        this._message = text(submenu, '', true);
-        this._switch = action(submenu, 'Find working exit', () => this._selectExit(), false);
         this._renderResults();
         this._updateControls();
         this.item.menu.connect('open-state-changed', (_submenu, open) => {
@@ -189,7 +192,6 @@ class NordVpnPicker {
         this._results.removeAll();
         this._resultButtons = [];
         this._retry.get_parent().visible = this._loadError !== null;
-        this._pager.hide();
         if (this._loadError !== null) {
             this._resultsLabel.label.text = this._loadError;
             return;
@@ -204,32 +206,23 @@ class NordVpnPicker {
             this._resultsLabel.label.text = 'No matching countries';
             return;
         }
-        const offset = this._page * PAGE_SIZE;
-        const page = matches.slice(offset, offset + PAGE_SIZE);
-        this._resultsLabel.label.text = `Countries · ${offset + 1}–${offset + page.length} of ${matches.length}`;
-        this._pager.visible = matches.length > PAGE_SIZE;
-        setEnabled(this._prev, offset > 0);
-        setEnabled(this._next, offset + PAGE_SIZE < matches.length);
-        for (const country of page) {
-            const label = `${country.name} (${country.code.toUpperCase()})`;
-            const button = action(this._results, label, () => {
+        this._resultsLabel.label.text = `Countries · ${matches.length}`;
+        let flags;
+        for (const [index, country] of matches.entries()) {
+            if (index % FLAG_COLUMNS === 0)
+                flags = row(this._results);
+            const button = buttonIn(flags, flagLabel(country.code), () => {
                 this._country = country;
                 this._message.label.text = '';
                 this._updateControls();
+                if (this._switch.can_focus)
+                    this._switch.grab_key_focus();
             }, !this._busy);
+            button.accessible_name = country.name;
+            button.style = 'padding: 4px 6px;';
             this._updateResult(country, button);
             this._resultButtons.push([country, button]);
         }
-    }
-
-    _turnPage(direction) {
-        this._page += direction;
-        this._renderResults();
-        const focus = global.stage.get_key_focus();
-        if (focus === this._prev && !this._prev.reactive)
-            this._next.grab_key_focus();
-        else if (focus === this._next && !this._next.reactive)
-            this._prev.grab_key_focus();
     }
 
     async _selectExit() {
@@ -259,9 +252,13 @@ export default class SandboxExtension extends Extension {
     enable() {
         this._lifetime = new Gio.Cancellable();
         const lifetime = this._lifetime;
-        this._trayRestore = new TrayRestore(lifetime,
+        this._appControls = new SandboxApps(lifetime,
             pids => command(lifetime, 'desktop-restore-state', ...pids.map(String)),
-            target => reopen(lifetime, target));
+            target => launch(lifetime, target),
+            apps => {
+                this._apps = apps;
+                this._renderApps();
+            });
         this._fetching = false;
         this._busy = null;
         this._revision = 0;
@@ -280,15 +277,17 @@ export default class SandboxExtension extends Extension {
         this._scroller = new St.ScrollView({
             child: this._section.box,
             hscrollbar_policy: St.PolicyType.NEVER,
-            vscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
         });
+        this._scroller.set_mouse_scrolling(true);
+        this._scroller.set_touch_scrolling(true);
         // Keep PopupMenuSection's menu parenting and signals while capping the
         // height of its contents separately from GNOME's Quick Settings grid.
         this._section.actor = this._scroller;
         this._scroller._delegate = this._section;
         global.stage.connectObject('notify::key-focus', () => {
             const focus = global.stage.get_key_focus();
-            if (this._hasNord && focus?.has_allocation() && this._section.box.contains(focus))
+            if (focus?.has_allocation() && this._section.box.contains(focus))
                 ensureActorVisibleInScrollView(this._scroller, focus);
         }, this._scroller);
         this._tile.menu.addMenuItem(this._section);
@@ -313,8 +312,8 @@ export default class SandboxExtension extends Extension {
         GLib.Source.remove(this._timer);
         this._lifetime.cancel();
         this._lifetime = null;
-        this._trayRestore.destroy();
-        this._trayRestore = null;
+        this._appControls.destroy();
+        this._appControls = null;
         this._tile.destroy();
         this._indicator.destroy();
         this._tile = this._indicator = this._section = this._scroller = null;
@@ -327,10 +326,7 @@ export default class SandboxExtension extends Extension {
         const revision = this._revision;
         const lifetime = this._lifetime;
         try {
-            const [profiles, apps] = await Promise.all([
-                command(lifetime, 'desktop-profiles').catch(() => null),
-                command(lifetime, 'desktop-apps').catch(() => null),
-            ]);
+            const profiles = await command(lifetime, 'desktop-profiles').catch(() => null);
             const observed = Object.create(null);
             const wireguard = new Map();
             for (const profile of profiles ?? []) {
@@ -350,7 +346,6 @@ export default class SandboxExtension extends Extension {
             // A transient profile lookup failure must not tear down an open picker.
             this._profiles = profiles ?? this._profiles;
             this._profilesUnavailable = profiles === null;
-            this._apps = apps;
             this._observed = observed;
             if (profiles !== null)
                 this._wireguard = wireguard;
@@ -425,8 +420,6 @@ export default class SandboxExtension extends Extension {
     }
 
     _setViewport() {
-        if (!this._hasNord)
-            return;
         const workArea = Main.layoutManager.getWorkAreaForMonitor(Main.layoutManager.primaryIndex);
         const scale = St.ThemeContext.get_for_stage(global.stage).scale_factor;
         // Leave the majority of the work area to the Quick Settings controls.
@@ -434,20 +427,26 @@ export default class SandboxExtension extends Extension {
     }
 
     _buildLayout() {
-        this._hasNord = Boolean(this._profiles?.some(profile => profile.wireguard && profile.nordvpn));
-        this._scroller.vscrollbar_policy = this._hasNord ? St.PolicyType.AUTOMATIC : St.PolicyType.NEVER;
-        this._scroller.set_mouse_scrolling(this._hasNord);
-        this._scroller.set_touch_scrolling(this._hasNord);
-        if (this._hasNord)
-            this._setViewport();
-        else
-            this._scroller.style = '';
+        this._setViewport();
         this._views.clear();
         this._section.removeAll();
         for (const profile of this._profiles ?? []) {
             const {name} = profile;
             this._section.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(name));
-            const view = {apps: text(this._section, '')};
+            const backends = new Set(profile.apps.map(target => target.backend));
+            const appRows = profile.apps.map(target => {
+                const label = backends.size > 1 ? `${target.app} (${target.backend.toUpperCase()})` : target.app;
+                const item = new PopupMenu.PopupMenuItem(label);
+                item.insert_child_at_index(appIcon(target, 'popup-menu-icon'), 0);
+                item.connect('activate', () => {
+                    const timestamp = global.get_current_time();
+                    Main.panel.statusArea.quickSettings.menu.close();
+                    this._appControls.activate(target, timestamp, {toggle: false, launchIfStopped: true});
+                });
+                this._section.addMenuItem(item);
+                return {item, label, key: appKey(target)};
+            });
+            const view = {appRows};
             this._views.set(name, view);
             if (profile.netbird)
                 text(this._section, 'NetBird configured');
@@ -477,17 +476,25 @@ export default class SandboxExtension extends Extension {
             this._buildLayout();
         }
         this._tile.visible = this._profiles === null || this._profiles.length > 0;
-        const connected = Object.values(this._observed).filter(status => status?.state === 'Running').length;
-        this._tile.subtitle = this._profilesUnavailable ? 'Status unavailable' : this._apps === null ? 'App status unavailable' :
-            `${this._apps.length} running app${this._apps.length === 1 ? '' : 's'} · ${connected} Tailscale connected`;
+        this._renderApps();
         for (const [name, view] of this._views) {
-            const names = this._apps?.filter(app => app.profile === name).map(app => app.app);
-            view.apps.label.text = names === undefined ? 'App status unavailable' :
-                names.length ? `Running: ${[...new Set(names)].join(', ')}` : 'No apps running';
             if (view.tailscale)
                 this._renderTailscale(name, view);
             if (view.peer)
                 this._renderWireguard(name, view);
+        }
+    }
+
+    _renderApps() {
+        const connected = Object.values(this._observed).filter(status => status?.state === 'Running').length;
+        this._tile.subtitle = this._profilesUnavailable ? 'Status unavailable' : this._apps === null ? 'App status unavailable' :
+            `${this._apps.size} running app${this._apps.size === 1 ? '' : 's'} · ${connected} Tailscale connected`;
+        for (const {appRows} of this._views.values()) {
+            for (const {item, label, key} of appRows) {
+                const running = this._apps?.has(key);
+                item.label.text = running ? `${label} · Running` : label;
+                item.setSensitive(!this._profilesUnavailable && this._apps !== null && (!running || this._apps.get(key)));
+            }
         }
     }
 
@@ -541,10 +548,8 @@ export default class SandboxExtension extends Extension {
         const current = status.choices.find(peer => peer.id === status.exit?.id);
         const exit = status.exit ? (current?.label ?? 'Unknown exit') + (status.exit.online ? '' : ' (offline)') : 'Not confirmed';
         const picker = new PopupMenu.PopupSubMenuMenuItem(`Exit node · ${exit}`);
-        if (this._hasNord) {
-            picker.menu.actor.set_mouse_scrolling(false);
-            picker.menu.actor.set_touch_scrolling(false);
-        }
+        picker.menu.actor.set_mouse_scrolling(false);
+        picker.menu.actor.set_touch_scrolling(false);
         view.tailscalePicker = picker;
         section.addMenuItem(picker);
         if (!status.choices.length)
