@@ -25,7 +25,8 @@ ln -s "$extension/extension.js" "$staged_extension/implementation.js"
 cp "$picker_fixture" "$staged_extension/extension.js"
 observer="$XDG_DATA_DIRS/gnome-shell/extensions/$observer_uuid"
 mkdir -p "$observer"
-printf '{"uuid":"%s","name":"Restore fixture","description":"Exercise the restore button","shell-version":["%s"]}\n' \
+# Keep the observer ahead of nslaunch so disabling nslaunch does not rebase the observer.
+printf '{"uuid":"%s","name":"Restore fixture","description":"Exercise the restore button","shell-version":["%s"],"session-modes":["user","unlock-dialog"]}\n' \
     "$observer_uuid" "$(jq -r '."shell-version"[0]' "$extension/metadata.json")" > "$observer/metadata.json"
 cp "$restore_fixture" "$observer/extension.js"
 gsettings --schemadir "$schemas" set org.gnome.shell enabled-extensions "['$uuid', '$observer_uuid']"

@@ -198,6 +198,7 @@ pkgs.testers.runNixOSTest {
     smind.nslaunch.profiles.work = {
       user = "browser";
       slot = 1;
+      trayColor = "#3584E4";
       wg = {
         privateKeyFile = "/etc/wg-fixture/client";
         address = "10.77.0.2/32";
@@ -308,6 +309,7 @@ pkgs.testers.runNixOSTest {
     assert hidden["windows"] == [] and hidden["running"] == observed["running"], hidden
     app_state, = hidden["running"]
     assert app_state["reopenHidden"] and app_state["instance"] == observed["windows"][0]["instance"], observed
+    assert app_state["trayColor"] == observed["windows"][0]["trayColor"] == "#3584E4", observed
     machine.succeed("${pkgs.python3}/bin/python3 ${checkedSwitch}")
     machine.fail("ip netns list | grep -q '^nordcheck-'")
     machine.wait_until_succeeds(f"grep -Fx second {path}/exits")

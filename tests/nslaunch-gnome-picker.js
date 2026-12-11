@@ -48,14 +48,20 @@ function choose(picker, query, label) {
 export default class SandboxExtensionFixture extends SandboxExtension {
     enable() {
         super.enable();
-        this._testPicker().then(
-            () => GLib.file_set_contents(`${LOG}.result`, 'ok\n'),
-            error => GLib.file_set_contents(`${LOG}.result`, `${error.message}\n${error.stack}\n`));
+        const lifetime = this._lifetime;
+        const report = result => {
+            if (!lifetime.is_cancelled())
+                GLib.file_set_contents(`${LOG}.result`, result);
+        };
+        this._testPicker(lifetime).then(() => report('ok\n'), error => report(`${error.message}\n${error.stack}\n`));
     }
 
-    async _testPicker() {
+    async _testPicker(lifetime) {
         const restored = GLib.getenv('NSLAUNCH_TEST_RESTORED');
-        await waitFor(() => GLib.file_test(restored, GLib.FileTest.EXISTS), 'Tray restore fixture did not finish');
+        await waitFor(() => lifetime.is_cancelled() || GLib.file_test(restored, GLib.FileTest.EXISTS),
+            'Tray restore fixture did not finish');
+        if (lifetime.is_cancelled())
+            return;
         await waitFor(() => this._views.has('travel'), 'VPN views did not load');
         const view = this._views.get('travel');
         const picker = view.nordvpn;

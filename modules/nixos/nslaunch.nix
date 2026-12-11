@@ -93,8 +93,11 @@ let
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
   restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON (lib.mapAttrs (_: profile:
-    lib.mapAttrs (_: app: { inherit (app) icon; reopenHidden = app.gnomeReopenHidden; })
-      (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
+    lib.mapAttrs (_: app: {
+      inherit (app) icon;
+      inherit (profile) trayColor;
+      reopenHidden = app.gnomeReopenHidden;
+    }) (lib.filterAttrs (_: app: app.gnomeRestoreIcon) profile.apps)
   ) profiles));
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
@@ -407,6 +410,11 @@ in
           type = types.ints.between 0 63;
           description = "Stable, unique link allocation on this host. Slot 0 preserves the original Brave namespace and on-disk identities; use slots 1–63 for new profiles.";
         };
+        trayColor = mkOption {
+          type = types.nullOr (types.strMatching "#[0-9a-fA-F]{6}");
+          default = null;
+          description = "Optional #RRGGBB background for this profile’s GNOME tray restore icons.";
+        };
         ts = mkOption {
           default = null;
           description = "Tailscale backend settings; null disables it for this profile.";
@@ -489,7 +497,7 @@ in
               slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
               gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
               gnomeRestoreIcon = lib.mkEnableOption "a GNOME panel icon to restore a minimized window of this application";
-              gnomeReopenHidden = lib.mkEnableOption "keeping the GNOME restore icon for known windows hidden on close, for applications that reopen their running instance when launched again";
+              gnomeReopenHidden = lib.mkEnableOption "a GNOME restore icon when this application is running without a window and reopens its running instance when launched again";
               mimeTypes = mkOption {
                 type = types.listOf types.nonEmptyStr;
                 default = [ ];

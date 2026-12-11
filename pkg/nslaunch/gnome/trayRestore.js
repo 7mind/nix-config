@@ -1,3 +1,4 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
@@ -17,7 +18,6 @@ export class TrayRestore {
         this._reopen = reopen;
         this._windows = new Map();
         this._icons = new Map();
-        this._seen = new Set();
         this._activating = new Set();
         this._idle = 0;
         this._timer = 0;
@@ -78,16 +78,13 @@ export class TrayRestore {
 
     async _update(revision) {
         const windows = [...this._windows.keys()].sort((left, right) => right.get_user_time() - left.get_user_time());
-        const pids = this._pids(windows);
-        const state = pids.length || this._seen.size ? await this._query(pids).catch(() => null) : {running: [], windows: []};
+        const state = await this._query(this._pids(windows)).catch(() => null);
         if (this._lifetime.is_cancelled() || revision !== this._revision)
             return;
         if (!state) {
-            this._refreshHidden(this._seen.size > 0);
+            this._refreshHidden(true);
             return;
         }
-        const running = new Set(state.running.map(target => target.instance));
-        this._seen = new Set([...this._seen].filter(instance => running.has(instance)));
         const byPid = new Map(state.windows.map(target => [target.pid, target]));
         const withWindow = new Set();
         const selected = new Map();
@@ -96,15 +93,13 @@ export class TrayRestore {
             if (!target || !this._windows.has(window))
                 continue;
             withWindow.add(target.instance);
-            if (target.reopenHidden)
-                this._seen.add(target.instance);
             const key = targetKey(target);
             if (window.minimized && !selected.has(key))
                 selected.set(key, {window, target});
         }
         for (const target of state.running) {
             const key = targetKey(target);
-            if (target.reopenHidden && this._seen.has(target.instance) && !withWindow.has(target.instance) && !selected.has(key))
+            if (target.reopenHidden && !withWindow.has(target.instance) && !selected.has(key))
                 selected.set(key, {window: null, target});
         }
         this._refreshHidden([...selected.values()].some(entry => entry.window === null));
@@ -129,8 +124,13 @@ export class TrayRestore {
             ? new Gio.FileIcon({file: Gio.File.new_for_path(target.icon)})
             : new Gio.ThemedIcon({name: target.icon});
         const panel = new PanelMenu.Button(0.0, name, true);
-        const button = new St.Button({accessible_name: name, can_focus: true, reactive: true,
-            child: new St.Icon({gicon, style_class: 'system-status-icon'})});
+        const icon = new St.Icon({gicon, style_class: 'system-status-icon'});
+        if (/^#[0-9a-f]{6}$/i.test(target.trayColor)) {
+            icon.set_style(`background-color: ${target.trayColor}; border-radius: 999px; padding: 2px;`);
+            icon.set_x_align(Clutter.ActorAlign.CENTER);
+            icon.set_y_align(Clutter.ActorAlign.CENTER);
+        }
+        const button = new St.Button({accessible_name: name, can_focus: true, reactive: true, child: icon});
         panel.add_child(button);
         this._icons.set(key, {panel, window, target});
         button.connect('clicked', () => this._restore(key, global.get_current_time()));

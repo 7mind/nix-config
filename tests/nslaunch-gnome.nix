@@ -30,7 +30,7 @@ let
           echo '{"running":[],"windows":[]}'
           exit 0
         fi
-        target=$(printf '{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s,"instance":"fixture:%s","reopenHidden":true}' "$pid" "$pid")
+        target=$(printf '{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","pid":%s,"instance":"fixture:%s","reopenHidden":true,"trayColor":"#3584E4"}' "$pid" "$pid")
         for candidate in "$@"; do
           if [[ $candidate == "$pid" ]]; then
             printf '{"running":[%s],"windows":[%s]}\n' "$target" "$target"
