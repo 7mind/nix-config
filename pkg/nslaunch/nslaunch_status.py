@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 
 
@@ -53,6 +54,19 @@ def running_app(runtime: Path, pid: int, profile: str, backend: str, app_id: str
             yield
         finally:
             marker.unlink(missing_ok=True)
+
+
+def track(runtime: Path, profile: str, backend: str, app_id: str, app: str, command: list[str]) -> int:
+    runtime.mkdir(mode=0o700, exist_ok=True)
+    child = subprocess.Popen(command)
+    try:
+        with running_app(runtime, child.pid, profile, backend, app_id, app):
+            status = child.wait()
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait()
+    return status if status >= 0 else 128 - status
 
 
 def active_apps(runtime: Path) -> list[ActiveApp]:
@@ -115,12 +129,24 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     inventory = commands.add_parser("running")
     inventory.add_argument("runtime", type=Path)
+    tracked = commands.add_parser("track")
+    tracked.add_argument("runtime", type=Path)
+    for field in ("profile", "backend", "app_id", "app"):
+        tracked.add_argument(field)
+    tracked.add_argument("argv", nargs="+")
     for command in ("restorable", "restore-state"):
         restore = commands.add_parser(command)
         restore.add_argument("runtime", type=Path)
         restore.add_argument("configured_apps", type=Path)
         restore.add_argument("pid", type=int, nargs="+" if command == "restorable" else "*")
     args = parser.parse_args()
+    if args.command == "track":
+        try:
+            raise SystemExit(track(args.runtime, args.profile, args.backend, args.app_id, args.app, args.argv))
+        except OSError as error:
+            parser.exit(1, f"nslaunch: {error}\n")
+        except KeyboardInterrupt:
+            raise SystemExit(130)
     if args.command == "running":
         result = running(args.runtime)
     else:

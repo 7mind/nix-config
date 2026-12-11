@@ -41,6 +41,23 @@ nslaunch ts work ssh user@tailnet-machine  # Network-only, using host SSH config
 
 Brave and declared apps get generated desktop launchers and a private home at `$XDG_DATA_HOME/nslaunch/profiles/PROFILE/home` (`~/.local/share` by default). Apps in one profile **share that home and can read each other's data**. They start in a private filesystem and process/IPC namespaces, use the desktop's Wayland socket if present, and inherit the caller's standard input, output and error. The host home, X11, desktop D-Bus and host keyring are not shared. Devices and files outside the isolated home are opt-in. This is application isolation, not a VM boundary. Close apps before switching to another VPN backend or desktop runtime for a profile.
 
+### Share files with every app in an isolated profile
+
+```nix
+smind.nslaunch.profiles.work.mounts = {
+  readOnly = [ { source = "/home/desktop/reference"; target = "/mnt/reference"; } ];
+  readWrite = [ { source = "/home/desktop/project"; target = "/mnt/project"; } ];
+};
+```
+
+Sources must be existing regular files or directories, not symlinks. Destinations must be distinct, non-overlapping paths below `/mnt`. Read-write grants respect the desktop user's host permissions. Grant only the files you intend to share, and avoid directories containing host service sockets. Restart the apps to apply mount changes.
+
+### Use the host filesystem with a profile’s VPN
+
+Set `smind.nslaunch.profiles.work.unconfined = true` to run Brave and declared apps through the same network-only launcher used for ordinary commands. They can read and write host files as the desktop user and use host desktop services. The launcher retains namespace DNS and its protections against reuse of the host resolver and SSH ControlMaster. Use this mode only for trusted apps: host services or existing host instances can still act outside the namespace on an app's behalf.
+
+Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts and the sandboxed Slack sign-in broker cannot be enabled in this mode. Per-app device and Downloads grants and isolated GNOME appearance settings are not applied, since these apps already see the host.
+
 ### Allow a device or share Downloads
 
 Set `apps.<app>.permissions` (or `brave.permissions`) on the profile. Each grant is off by default:

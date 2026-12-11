@@ -5,6 +5,9 @@ let
   runtime = "/run/user/1000";
   shared = "/home/${owner}/Downloads/nslaunch";
   home = "/home/${owner}/.local/share/nslaunch/profiles/work/home";
+  hostDir = "/home/${owner}/host-files";
+  readOnly = "${hostDir}/read only";
+  readWrite = "${hostDir}/read write";
   audio = pkgs.lib.getExe' pkgs.pulseaudio "pactl";
   camera = pkgs.writeText "check-camera.py" ''
     import fcntl
@@ -19,6 +22,8 @@ let
     destination=""
     for arg; do destination=$arg; done
     test -z "''${DBUS_SESSION_BUS_ADDRESS:-}"
+    read -r zone < '/mnt/read only/country'
+    test "$zone" = 'fixture readonly'
     case "$destination" in
       sign-in)
         if xdg-open 'https://slack.com.invalid/signin'; then exit 1; fi
@@ -49,6 +54,10 @@ let
     test ! -e "$XDG_RUNTIME_DIR/bus"
     test ! -e /dev/snd
     test -z "''${DBUS_SESSION_BUS_ADDRESS:-}"
+    ${grep} -Fx 'fixture readonly' '/mnt/read only/country'
+    test ! -e '${hostDir}/host-only'
+    if (printf '%s\n' changed > '/mnt/read only/country'); then exit 1; fi
+    printf '%s\n' 'written in sandbox' > '/mnt/read write/marker'
     if [[ $1 == granted ]]; then
       test -S "$XDG_RUNTIME_DIR/pulse/native"
       test "$PULSE_SERVER" = "unix:$XDG_RUNTIME_DIR/pulse/native"
@@ -67,6 +76,23 @@ let
       test ! -e /dev/video8
       test ! -e "$HOME/Downloads/shared-file"
     fi
+  '';
+  networkProbe = pkgs.writeShellScriptBin "network-only-probe" ''
+    set -eu
+    test "$HOME" = /home/${owner}
+    read -r host < '${hostDir}/host-only'
+    test "$host" = 'host data'
+    printf '%s\n' namespaced > '${hostDir}/network-only-written'
+    test "$(stat -Lc %i /proc/self/ns/net)" = "$NSLAUNCH_EXPECTED_NETNS"
+    ${grep} -Fx 'nameserver 10.77.0.1' /etc/resolv.conf >&2
+    if [[ ''${1:-} == watch ]]; then
+      exec sleep 60
+    fi
+    for arg; do
+      case "$arg" in
+        --user-data-dir=*) printf '%s\n' "''${arg#*=}" ;;
+      esac
+    done
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -91,6 +117,19 @@ pkgs.testers.runNixOSTest {
       text = "qHtVYdqnMXIejokV/Lw0FasWvR71gicY5PI7olFsXkU=";
       mode = "0400";
     };
+    smind.nslaunch.profiles.hostfs = {
+      user = owner;
+      slot = 2;
+      unconfined = true;
+      wg = config.smind.nslaunch.profiles.work.wg;
+      brave.package = networkProbe;
+      apps.probe = {
+        package = networkProbe;
+        name = "Network-only probe";
+        icon = "utilities-terminal";
+        legacyConfigDir = "Existing";
+      };
+    };
     smind.nslaunch.profiles.work = {
       user = owner;
       slot = 1;
@@ -100,6 +139,10 @@ pkgs.testers.runNixOSTest {
         dns = "10.77.0.1";
         peerPublicKey = "IB78CifYS1Q1KQOjV1BfvPObTZvJNSW/RbRU5bforg8=";
         peerEndpoints = [ "127.0.0.1:51820" ];
+      };
+      mounts = {
+        readOnly = [ { source = readOnly; target = "/mnt/read only"; } ];
+        readWrite = [ { source = readWrite; target = "/mnt/read write"; } ];
       };
       brave.package = linkScript;
       apps = {
@@ -117,21 +160,44 @@ pkgs.testers.runNixOSTest {
 
   # Exercise the actual launcher, device grants and same-profile link round trip.
   testScript = ''
+    import os
+    import shlex
+
     machine.start()
     machine.wait_for_unit("nslaunch-wg-work.service")
+    machine.wait_for_unit("nslaunch-wg-hostfs.service")
     machine.succeed("loginctl enable-linger ${owner}")
     machine.wait_until_succeeds("test -S ${runtime}/pulse/native")
     machine.wait_until_succeeds("test -c /dev/video8 && test $(stat -c %u /dev/video8) = 1000")
     machine.succeed("ln -s /dev/video8 /dev/video9")
     user = "runuser -u ${owner} -- env XDG_RUNTIME_DIR=${runtime} "
     machine.succeed(user + "${audio} load-module module-null-sink sink_name=nslaunch_probe")
-    machine.succeed(user + "sh -c 'mkdir -p ${shared}; echo shared content >${shared}/shared-file; echo private >$(dirname ${shared})/private-file'")
+    machine.succeed(user + "sh -c 'mkdir -p ${shared} \"${readOnly}\" \"${readWrite}\" \"$HOME/.config/Existing\"; "
+        "echo shared content >${shared}/shared-file; echo private >$(dirname ${shared})/private-file; "
+        "echo fixture readonly >\"${readOnly}/country\"; echo host data >${hostDir}/host-only'")
     machine.succeed(user + "nslaunch wg work granted granted")
     machine.succeed("grep -Fx 'app download' ${shared}/from-app")
+    machine.succeed("grep -Fx 'written in sandbox' '${readWrite}/marker'")
+    machine.succeed("grep -Fx 'fixture readonly' '${readOnly}/country'")
     machine.fail("test -e ${home}/Downloads/from-app")
     machine.succeed(user + "nslaunch wg work denied denied")
     machine.succeed(user + "nslaunch wg work slack sign-in")
     machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
     machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -print)\"")
+    inode = machine.succeed("stat -Lc %i /run/netns/wg-hostfs").strip()
+    host = user + "NSLAUNCH_EXPECTED_NETNS=" + inode + " nslaunch wg hostfs "
+    machine.succeed(host + "probe check")
+    machine.succeed("grep -Fx namespaced ${hostDir}/network-only-written")
+    browser_profile = machine.succeed(host + "brave").splitlines()[-1]
+    assert os.path.isabs(browser_profile), browser_profile
+    assert browser_profile != "/home/${owner}/.config/BraveSoftware/Brave-Browser", browser_profile
+    machine.succeed("test -d " + shlex.quote(browser_profile))
+    machine.fail("test -e /home/${owner}/.local/share/nslaunch/profiles/hostfs/home")
+    machine.succeed("systemd-run --unit=network-only-probe --setenv=PATH=/run/current-system/sw/bin " + host + "probe watch")
+    machine.wait_until_succeeds(user + "nsmaint desktop-apps | grep -F '\"app\": \"Network-only probe\"'")
+    machine.succeed("systemctl stop network-only-probe.service nslaunch-wg-hostfs.service")
+    machine.succeed("mv ${hostDir}/network-only-written ${hostDir}/first-write")
+    machine.fail(host + "probe check")
+    machine.fail("test -e ${hostDir}/network-only-written")
   '';
 }

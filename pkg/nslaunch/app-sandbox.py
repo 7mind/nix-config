@@ -8,7 +8,8 @@ import stat
 import struct
 import subprocess
 import sys
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 import re
 import tempfile
 
@@ -17,6 +18,7 @@ from nslaunch_status import running_app
 
 
 GUEST_HOME = Path("/home/sandbox")
+PROFILE_MOUNT_ROOT = PurePosixPath("/mnt")
 GNOME_DCONF_PROFILE = "/etc/dconf/profile/nslaunch-gnome"
 GNOME_DCONF_DATABASE = "/etc/dconf/db/nslaunch-gnome"
 BUTTON_LAYOUT = re.compile(r"'[a-zA-Z0-9_, -]*(?::[a-zA-Z0-9_, -]*)?'")
@@ -102,6 +104,36 @@ def downloads_mount(source: Path, home_fd: int, uid: int, stack: ExitStack, pass
     os.close(target_fd)
     pass_fds.append(source_fd)
     return ["--bind-fd", str(source_fd), str(GUEST_HOME / "Downloads")]
+
+
+@dataclass(frozen=True)
+class MountGrant:
+    source: Path
+    target: str
+    read_only: bool
+
+
+def profile_mounts(grants: list[MountGrant], stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    targets = set()
+    args = []
+    for grant in grants:
+        target = PurePosixPath(grant.target)
+        if (str(target) != grant.target or ".." in target.parts or target == PROFILE_MOUNT_ROOT
+                or not target.is_relative_to(PROFILE_MOUNT_ROOT)):
+            raise ValueError(f"Profile mount target must be an absolute, normalized path below /mnt: {grant.target!r}")
+        if any(target.is_relative_to(other) or other.is_relative_to(target) for other in targets):
+            raise ValueError(f"Overlapping profile mount target: {target}")
+        targets.add(target)
+        if not grant.source.is_absolute():
+            raise ValueError(f"Profile mount source must be absolute: {grant.source}")
+        fd = os.open(grant.source, os.O_PATH | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        mode = os.fstat(fd).st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise ValueError(f"Profile mount source must be a regular file or directory, not a symlink: {grant.source}")
+        pass_fds.append(fd)
+        args.extend(["--ro-bind-fd" if grant.read_only else "--bind-fd", str(fd), str(target)])
+    return args
 
 
 def link_mount(opener: Path, runtime: Path, uid: int, stack: ExitStack, pass_fds: list[int]) -> list[str]:
@@ -197,7 +229,7 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
            audio: bool, camera: bool, downloads: Path | None, link_opener: Path | None,
-           app_tag: list[str] | None, command: list[str]) -> int:
+           mounts: list[MountGrant], app_tag: list[str] | None, command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -260,7 +292,8 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 pass_fds.append(uri_fd)
                 desktop += ["--args", str(uri_fd)]
                 command = [sys.executable, str(Path(__file__).with_name("desktop_links.py")), "exec", "--", *command]
-        child = subprocess.Popen([*args, *desktop, "--", *command], pass_fds=pass_fds)
+        shared_files = profile_mounts(mounts, stack, pass_fds)
+        child = subprocess.Popen([*args, *desktop, *shared_files, "--", *command], pass_fds=pass_fds)
         try:
             record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
             with record:
@@ -287,13 +320,17 @@ def main() -> int:
     parser.add_argument("--camera", action="store_true")
     parser.add_argument("--downloads", type=Path)
     parser.add_argument("--link-opener", type=Path)
+    parser.add_argument("--ro-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
+    parser.add_argument("--rw-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
     parser.add_argument("--app-tag", nargs=4, metavar=("PROFILE", "BACKEND", "APP_ID", "APP_NAME"))
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
+    mounts = [MountGrant(Path(source), target, True) for source, target in args.ro_mount]
+    mounts += [MountGrant(Path(source), target, False) for source, target in args.rw_mount]
     try:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
                       args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
-                      args.audio, args.camera, args.downloads, args.link_opener, args.app_tag, args.command)
+                      args.audio, args.camera, args.downloads, args.link_opener, mounts, args.app_tag, args.command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1

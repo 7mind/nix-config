@@ -184,6 +184,57 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(archive.read_bytes(), b"public CA fixture")
 
+    def test_profile_mounts_respect_mode_and_only_share_configured_paths(self):
+        source = self.root / "read only"
+        source.mkdir()
+        (source / "visible").write_text("read-only fixture")
+        writable = self.root / "write"
+        writable.mkdir()
+        marker = self.root / "single-file"
+        marker.write_text("file fixture")
+        private = self.root / "private"
+        private.touch()
+        result = self.run_app("""
+import errno, sys
+from pathlib import Path
+visible = Path('/mnt/shared/ro/visible')
+assert visible.read_text() == 'read-only fixture'
+try:
+    visible.write_text('unexpected change')
+except OSError as error:
+    assert error.errno == errno.EROFS, error
+else:
+    raise AssertionError('read-only grant was writable')
+assert Path('/mnt/single file').read_text() == 'file fixture'
+assert not Path(sys.argv[1]).exists()
+Path('/mnt/shared/rw/created').write_text('read-write fixture')
+""", private, sandbox_options=("--ro-mount", source, "/mnt/shared/ro", "--ro-mount", marker, "/mnt/single file",
+                                  "--rw-mount", writable, "/mnt/shared/rw"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((writable / "created").read_text(), "read-write fixture")
+        self.assertEqual((source / "visible").read_text(), "read-only fixture")
+
+    def test_invalid_mounts_prevent_application_launch(self):
+        directory = self.root / "share"
+        directory.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(directory)
+        cases = (
+            ("relative", "/mnt/share", "source must be absolute"),
+            (directory, "/mnt/../etc", "target must be"),
+            (directory, "/home/sandbox/ghost", "target must be"),
+            (alias, "/mnt/share", "source must be a regular file or directory"),
+        )
+        for source, target, reason in cases:
+            with self.subTest(source=source, target=target):
+                result = self.run_app("print('started')", sandbox_options=("--ro-mount", source, target))
+                self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                self.assertIn(reason, result.stderr)
+        result = self.run_app("print('started')", sandbox_options=("--ro-mount", directory, "/mnt/share",
+                                                                 "--rw-mount", self.runtime, "/mnt/share/nested"))
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertIn("Overlapping", result.stderr)
+
     def test_refuses_wrong_namespace_before_running_the_app(self):
         result = self.run_app("print('started')", netns=0)
         self.assertEqual(result.returncode, 1, result.stderr)

@@ -16,6 +16,22 @@ let
     lib.optional permissions.audio "--audio" ++ lib.optional permissions.camera "--camera"
     ++ lib.optionals (permissions.downloads != null) [ "--downloads" permissions.downloads ]
   );
+  mountList = types.listOf (types.submodule {
+    options = {
+      source = mkOption {
+        type = types.strMatching "/.+";
+        description = "Absolute host path to an existing regular file or directory.";
+      };
+      target = mkOption {
+        type = types.strMatching "/mnt(/[^/]+)+";
+        description = "Normalized destination below /mnt in the isolated filesystem.";
+      };
+    };
+  });
+  mountArgs = mounts: lib.escapeShellArgs (
+    lib.concatMap (mount: [ "--ro-mount" mount.source mount.target ]) mounts.readOnly
+    ++ lib.concatMap (mount: [ "--rw-mount" mount.source mount.target ]) mounts.readWrite
+  );
   namespaceFirejail = pkgs.firejail.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ../../pkg/nslaunch/netns-resolved-parent.patch ];
   });
@@ -105,10 +121,13 @@ let
   guestArchive = "/run/nslaunch/brave-ca-archive";
   legacyBraveName = profile: if profile.slot == 0 then "Brave-Browser-NetBird" else "Brave-Browser-nslaunch-${profile.profileName}";
   storageFunctions = ''
-    sandbox_home() {
+    nslaunch_data_dir() {
       local data_home="''${XDG_DATA_HOME:-}"
       if [[ $data_home != /* ]]; then data_home="''${HOME:?HOME must be set}/.local/share"; fi
-      printf '%s/nslaunch/profiles/%s/home\n' "$data_home" "$1"
+      printf '%s/nslaunch\n' "$data_home"
+    }
+    sandbox_home() {
+      printf '%s/profiles/%s/home\n' "$(nslaunch_data_dir)" "$1"
     }
     legacy_config_dir() {
       local config_home="''${XDG_CONFIG_HOME:-}"
@@ -150,17 +169,22 @@ let
       appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app: ''
         ${lib.escapeShellArg name})
           shift
-          ${lib.optionalString (app.legacyConfigDir != null) ''
-            target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
-            source=$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})
-            if [[ ! -d $target && ( -e $source || -L $source ) ]]; then
-              echo 'nslaunch: close the old application and run nsmaint migrate-app ${profileName} ${name} first' >&2
-              exit 1
-            fi
+          ${if profile.unconfined then ''
+            run_network_app ${profileName} ${kind} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
+              ${lib.getExe app.package} "$@"
+          '' else ''
+            ${lib.optionalString (app.legacyConfigDir != null) ''
+              target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
+              source=$(legacy_config_dir ${lib.escapeShellArg app.legacyConfigDir})
+              if [[ ! -d $target && ( -e $source || -L $source ) ]]; then
+                echo 'nslaunch: close the old application and run nsmaint migrate-app ${profileName} ${name} first' >&2
+                exit 1
+              fi
+            ''}
+            run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
+              ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
+              ${permissionArgs app.permissions} ${mountArgs profile.mounts} -- ${lib.getExe app.package} "$@"
           ''}
-          run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-            ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
-            ${permissionArgs app.permissions} -- ${lib.getExe app.package} "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -187,28 +211,37 @@ let
         ''}
         if [[ $1 == brave ]]; then
           shift
-          browser_profile="$(sandbox_home ${profileName})/${braveRelativeDir}"
-          legacy_profile=$(legacy_brave_dir ${profileDir})
-          if [[ ! -d $browser_profile && ( -e $legacy_profile || -L $legacy_profile ) ]]; then
-            echo 'nslaunch: close the old Brave instance and run nsmaint migrate-brave ${profileName} first' >&2
-            exit 1
-          fi
-          sandbox_options=()
+          ${if profile.unconfined then ''
+            browser_profile="$(nslaunch_data_dir)/network-only/${kind}/${profileName}/brave"
+            install -d -m 0700 -- "$browser_profile"
+          '' else ''
+            browser_profile="$(sandbox_home ${profileName})/${braveRelativeDir}"
+            legacy_profile=$(legacy_brave_dir ${profileDir})
+            if [[ ! -d $browser_profile && ( -e $legacy_profile || -L $legacy_profile ) ]]; then
+              echo 'nslaunch: close the old Brave instance and run nsmaint migrate-brave ${profileName} first' >&2
+              exit 1
+            fi
+            browser_profile=${guestBraveDir}
+          ''}
           prepare=()
           ${lib.optionalString (archive != null) ''
-            sandbox_options+=(--certificate-archive ${lib.escapeShellArg archive.path})
             prepare=(${lib.getExe pkgs.python3} ${../../pkg/nslaunch/brave-profile-ca-import.py} --managed
-              --user-data-dir ${guestBraveDir} --archive ${guestArchive}
+              --user-data-dir "$browser_profile" --archive ${if profile.unconfined then lib.escapeShellArg archive.path else guestArchive}
               --archive-sha256 ${lib.escapeShellArg archive.sha256} --launch)
           ''}
-          run_app ${profileName} ${kind} ${namespace} brave Brave true \
-            ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} ${permissionArgs profile.brave.permissions} "''${sandbox_options[@]}" -- \
-            "''${prepare[@]}" ${lib.getExe profile.brave.package} \
-            --user-data-dir=${guestBraveDir} --profile-directory=Default --class=${desktop} --name=${desktop} "$@"
+          browser=("''${prepare[@]}" ${lib.getExe profile.brave.package}
+            --user-data-dir="$browser_profile" --profile-directory=Default --class=${desktop} --name=${desktop} "$@")
+          ${if profile.unconfined then ''
+            run_network_app ${profileName} ${kind} brave Brave "''${browser[@]}"
+          '' else ''
+            run_app ${profileName} ${kind} ${namespace} brave Brave true \
+              ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} \
+              ${permissionArgs profile.brave.permissions} ${mountArgs profile.mounts} \
+              ${lib.optionalString (archive != null) "--certificate-archive ${lib.escapeShellArg archive.path}"} -- "''${browser[@]}"
+          ''}
           exit 0
         fi
-        export PATH="${isolatedSsh}/bin:$PATH"
-        exec "''${jail[@]}" "$@"
+        run_network "''${jail[@]}" "$@"
         ;;
     '';
   launch = pkgs.writeShellApplication {
@@ -219,6 +252,21 @@ let
         gnome_setting() {
           timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get "$@"
         }
+        run_network() {
+          export PATH="${isolatedSsh}/bin:$PATH"
+          exec "$@"
+        }
+        ${lib.optionalString (lib.any (profile: profile.unconfined) (lib.attrValues profiles)) ''
+          run_network_app() {
+            local profile=$1 backend=$2 app_id=$3 app=$4
+            shift 4
+            if [[ ''${XDG_RUNTIME_DIR:-} == /* ]]; then
+              run_network ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py track "$XDG_RUNTIME_DIR/nslaunch" \
+                "$profile" "$backend" "$app_id" "$app" -- "''${jail[@]}" "$@"
+            fi
+            run_network "''${jail[@]}" "$@"
+          }
+        ''}
         run_app() (
           local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_target=$7
           local profile_home app_tmp expected_netns scheme button_layout
@@ -377,10 +425,10 @@ let
       esac
     '';
   };
-  desktopItem = { layout, ... }: pkgs.makeDesktopItem {
+  desktopItem = { layout, profile, ... }: pkgs.makeDesktopItem {
     name = layout.desktop;
     desktopName = "Brave — ${layout.profileName} (${backendNames.${layout.backend}})";
-    genericName = "Isolated web browser";
+    genericName = if profile.unconfined then "VPN web browser" else "Isolated web browser";
     exec = "${lib.getExe launch} ${layout.backend} ${layout.profileName} brave %U";
     icon = "brave-browser";
     categories = [ "Network" "WebBrowser" ];
@@ -410,6 +458,17 @@ in
         slot = mkOption {
           type = types.ints.between 0 63;
           description = "Stable, unique link allocation on this host. Slot 0 preserves the original Brave namespace and on-disk identities; use slots 1–63 for new profiles.";
+        };
+        unconfined = lib.mkEnableOption "running applications with the host filesystem and only the profile’s network restrictions";
+        mounts.readOnly = mkOption {
+          type = mountList;
+          default = [ ];
+          description = "Read-only mounts shared with every isolated app in the profile.";
+        };
+        mounts.readWrite = mkOption {
+          type = mountList;
+          default = [ ];
+          description = "Read-write mounts shared with every isolated app in the profile, subject to host permissions.";
         };
         trayColor = mkOption {
           type = types.nullOr (types.strMatching "#[0-9a-fA-F]{6}");
@@ -479,7 +538,7 @@ in
         };
         apps = mkOption {
           default = { };
-          description = "Applications to run in the profile's persistent isolated home, with generated desktop launchers.";
+          description = "Applications to run in the profile's network namespace, with generated desktop launchers.";
           type = types.attrsOf (types.submodule {
             options = {
               package = mkOption {
@@ -554,6 +613,10 @@ in
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = lib.all (app: !profile.apps.${app}.slackSignIn || app == "slack") (lib.attrNames profile.apps);
       message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";
+    }) profiles ++ lib.mapAttrsToList (name: profile: {
+      assertion = !profile.unconfined || (profile.mounts.readOnly == [ ] && profile.mounts.readWrite == [ ]
+        && !(profile.apps.slack.slackSignIn or false));
+      message = "nslaunch profile ${name}: unconfined cannot be combined with profile mounts or the sandboxed Slack sign-in broker.";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);
