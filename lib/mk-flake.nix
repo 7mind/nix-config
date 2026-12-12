@@ -47,6 +47,8 @@ in
     value = { inherit (home) hostname username platform; };
   }) homes);
 
+  secretctlTargets = import ./secretctl-targets.nix { lib = inputs.nixpkgs.lib; flake = self; };
+
   agenix-rekey = inputs.agenix-rekey.configure {
     userFlake = self;
     nixosConfigurations = self.nixosConfigurations // self.darwinConfigurations;
@@ -142,13 +144,14 @@ in
       ++ privateOutputs.overlays;
     };
     setup = pkgs.callPackage ../pkg/setup { };
+    secretctl = pkgs.callPackage ../pkg/secretctl { };
   in
   {
     inherit pkgs;
     packages = {
       flurry = pkgs.flurry;
       home-manager-cli = inputs.home-manager.packages.${system}.default;
-      inherit setup;
+      inherit setup secretctl;
     }
     // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
       jabridge = pkgs.callPackage ../pkg/jabridge/package.nix { };
@@ -175,6 +178,7 @@ in
       tmux-status = import ../tests/tmux-status.nix { inherit pkgs; };
       tmux-disk-view = import ../tests/tmux-disk-view.nix { inherit pkgs; };
       setup = pkgs.callPackage ../pkg/setup/tests { inherit setup; };
+      secretctl = pkgs.callPackage ../pkg/secretctl/test.nix { };
     }
     // pkgs.lib.optionalAttrs (system == "x86_64-linux" && self ? systemConfigs.ubuntu-bandwhich) {
       bandwhich-system-profile = self.systemConfigs.ubuntu-bandwhich;
@@ -301,6 +305,7 @@ in
     devShells.default = pkgs.mkShellNoCC {
       shellHook = ''
         export NIX_CONFIG_DEV_SHELL=1
+        export NIX_CONFIG_SECRETCTL=${secretctl}/bin/secretctl
         # agenix edit runs under `set -u` and requires EDITOR. Keep a
         # user-chosen editor; otherwise use a store-pinned vim, for which
         # agenix disables swap/undo/viminfo files holding the plaintext.
@@ -310,6 +315,7 @@ in
       '';
       packages = with pkgs; [
         agenix-rekey
+        secretctl
         (callPackage ../pkg/resock/default.nix { })
         age
         age-plugin-tpm

@@ -22,10 +22,13 @@ let
       filename = source.name or name;
       relative = if lib.hasPrefix "${user}/" key then "${user}/${filename}" else filename;
       sourcePath = source.rekeyFile or null;
-      pubkeyHash = builtins.hashString "sha256" host.age.hostPubkey;
-      hash = builtins.substring 0 32 (builtins.hashString "sha256" (pubkeyHash + builtins.hashFile "sha256" sourcePath));
+      rekeyedName = import ../../lib/age-rekey-file-name.nix {
+        inherit (host.age) hostPubkey;
+        name = filename;
+        sourceDigest = builtins.hashFile "sha256" sourcePath;
+      };
       directory = host.age.localStorageDir + lib.optionalString (host.owner != user) "-${user}";
-      file = "${directory}/${hash}-${filename}.age";
+      file = "${directory}/${rekeyedName}";
     in
     lib.nameValuePair key {
       file = lib.mkDefault (

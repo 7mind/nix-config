@@ -1,5 +1,6 @@
 [
   ./age.nix
+  ./age-operator-tools.nix
   ./attic-cache.nix
   ./builders.nix
   ./env-settings.nix

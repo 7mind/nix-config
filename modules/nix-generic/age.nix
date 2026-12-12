@@ -25,36 +25,39 @@ let
       }
     else
       { };
+  rekeyFileName = import ../../lib/age-rekey-file-name.nix;
+  userRekeySources = lib.genAttrs cfg.additionalUserOnlySecrets (user: {
+    secrets = loadSecretsFile user (defaultSecretsFileFor user);
+    storageDir = "${cfg-meta.paths.secrets}/rekeyed/${cfg-meta.hostname}-${user}";
+  });
   rekeyedUserSecrets =
     user:
     let
-      secrets = loadSecretsFile user (defaultSecretsFileFor user);
-      outputDir = "${cfg-meta.paths.secrets}/rekeyed/${cfg-meta.hostname}-${user}";
-      pubkeyHash = builtins.hashString "sha256" hostPubkey;
+      inherit (userRekeySources.${user}) secrets storageDir;
       rekeyedSecretFor =
         name:
         let
           secret = builtins.getAttr name secrets;
           secretName = secret.name or name;
-          identHash = builtins.substring 0 32 (
-            builtins.hashString "sha256" (pubkeyHash + builtins.hashFile "sha256" secret.rekeyFile)
-          );
-          file = "${outputDir}/${identHash}-${secretName}.age";
+          filename = rekeyFileName {
+            inherit hostPubkey;
+            name = secretName;
+            sourceDigest = builtins.hashFile "sha256" secret.rekeyFile;
+          };
+          file = "${storageDir}/${filename}";
         in
-        # These secrets bypass agenix-rekey (rekeyFile is stripped below), so
-        # its eval-time existence checks do not apply. Mirror them here: a
-        # missing rekeyed file must fail evaluation, not system activation
-        # (agenix only warns, then chown fails on the never-decrypted file).
-        assert lib.assertMsg (builtins.pathExists secret.rekeyFile) ''
-          smind.age.additionalUserOnlySecrets: source secret for age.secrets."${user}/${secretName}" does not exist: ${toString secret.rekeyFile}
-        '';
-        assert lib.assertMsg (builtins.pathExists file) ''
-          smind.age.additionalUserOnlySecrets: rekeyed secret for age.secrets."${user}/${secretName}" not found, please run `./private/rekey-user-secrets ${cfg-meta.hostname} ${user}` as ${user} and commit the results to git.
-            rekeyed secret path: ${file}
-        '';
         builtins.removeAttrs secret [ "rekeyFile" ]
         // {
-          inherit file;
+          # Keep existence checks on the runtime file, not metadata the rekey
+          # tool needs in order to create that file in the first place.
+          file = assert lib.assertMsg (builtins.pathExists secret.rekeyFile) ''
+            smind.age.additionalUserOnlySecrets: source secret for age.secrets."${user}/${secretName}" does not exist: ${toString secret.rekeyFile}
+          '';
+          assert lib.assertMsg (builtins.pathExists file) ''
+            smind.age.additionalUserOnlySecrets: rekeyed secret for age.secrets."${user}/${secretName}" not found, run `secretctl rekey user ${cfg-meta.hostname} ${user}` and stage the results.
+              rekeyed secret path: ${file}
+          '';
+          file;
           name = "${user}/${secretName}";
         };
     in
@@ -152,6 +155,12 @@ in
     default = [ ];
     description = "Additional users whose pre-rekeyed secrets should be loaded into age.secrets under <user>/... keys.";
   };
+  options.smind.age.userRekeySources = lib.mkOption {
+    type = lib.types.attrsOf lib.types.raw;
+    internal = true;
+    readOnly = true;
+    description = "Source definitions and storage directories for declared additional users.";
+  };
 
   options.smind.age.masterIdentity = {
     identity = lib.mkOption {
@@ -169,6 +178,7 @@ in
 
   config = lib.mkMerge [
     {
+      smind.age.userRekeySources = if cfg.enable then userRekeySources else { };
       # agenix-rekey merges every node's agePlugins into the flake-wide
       # edit/rekey apps. Its default (age-plugin-yubikey from each host's own
       # pkgs) makes those apps depend on aarch64/darwin builds, so they fail on

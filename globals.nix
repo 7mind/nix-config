@@ -185,6 +185,7 @@ rec {
         };
 
       cfg-flakes = {
+        secretctl = self.packages.${arch}.secretctl;
         pylontech = inputs.pylontech.packages."${arch}";
         qendercore-adapter = inputs.qendercore-adapter;
         mqtt-spc = inputs.mqtt-spc;
