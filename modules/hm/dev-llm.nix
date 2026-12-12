@@ -1,6 +1,4 @@
 # Supplies host-only facts that the portable harness module cannot access.
-# The legacy cq wrapper (inputs.cq.homeManagerModules.dev-llm) is removed;
-# cq4 is not wired yet. The harness itself comes from ponygirls.
 { config, lib, pkgs, inputs, ... }:
 let
   cfg = config.smind.hm.dev.llm;
@@ -26,8 +24,6 @@ in
 
     # Register the codegraph MCP tools directly in Pi instead of behind
     # pi-mcp-adapter's mcp() proxy, so its tools load eagerly into context.
-    # Scoped to this server (not `true`) so a future verbose MCP server stays
-    # proxied. The legacy cq `ledger` server is not registered until cq4.
     smind.hm.dev.llm.pi.mcpDirectTools = [ "codegraph" ]; # "ledger"
 
     # Suppress Codex's "switch to a lower tier model" nudge on the rate-limit

@@ -142,8 +142,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Legacy github:7mind/cq input removed. Replacement is ../cq4; not wired yet.
-
     # Resilient WAN-bonding tunnel with adaptive FEC, used by modules/nixos/wanbond.nix.
     wanbond = {
       url = "github:7mind/wanbond/main";
