@@ -4,12 +4,12 @@
 # Refresh component URLs/hashes from the selected upstream CMakeLists.txt.
 curl-impersonate.overrideAttrs (old:
   let
-    version = "2.3.3";
+    version = "2.4.2";
     src = fetchFromGitHub {
       owner = "lexiforest";
       repo = "curl-impersonate";
-      rev = "050900aaeb01946c27362033f9b65033a7e03499"; # v2.3.3
-      hash = "sha256-SY6tdz+y0Gfe6f7+1sX5TcEmr5ZIatvppzplJ6CAd1I=";
+      rev = "71b5a036cb3dfa390a6625fc74685dae226908b8"; # v2.4.2
+      hash = "sha256-FiDsI3q8YsJ2wKR8wfKvFHWUbRkKOboAo57f5X/hO/4=";
     };
     brotli = fetchurl {
       name = "brotli-1.2.1.tar.gz";
