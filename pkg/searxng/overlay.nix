@@ -37,6 +37,28 @@ let
         pythonRelaxDeps = (old.pythonRelaxDeps or [ ]) ++ [ "certifi" ];
         nativeCheckInputs = old.nativeCheckInputs ++ [ python-final.jsonpath-ng ];
       });
+      # SearXNG master requires 2.19.0, which builds with hatchling instead of
+      # setuptools; keep the dependency private to this Python scope.
+      babel = python-prev.babel.overridePythonAttrs (old: {
+        version = "2.19.0";
+        src = prev.fetchPypi {
+          pname = "babel";
+          version = "2.19.0";
+          hash = "sha256-/d0su7rHwpmvPCiAviNgnDMb2U8JErrKbLCr/gVN/Cc=";
+        };
+        # babel 2.19.0 pins its build backend to hatchling~=1.27.0, which
+        # nixpkgs has moved past.
+        build-system = [
+          (python-final.hatchling.overridePythonAttrs (hatchling: {
+            version = "1.27.0";
+            src = prev.fetchPypi {
+              pname = "hatchling";
+              version = "1.27.0";
+              hash = "sha256-lxwpbZgZq7OBERL8UsepdRyNOBiY82Uzuxb5eR6UH9Y=";
+            };
+          }))
+        ];
+      });
       # Keep one markdown-it-py version in SearXNG's closure, including rich.
       markdown-it-py = python-prev.markdown-it-py.overridePythonAttrs (old: rec {
         version = "4.3.0";
@@ -60,11 +82,11 @@ let
 in
 {
   searxng = (prev.searxng.override { python3 = python; }).overrideAttrs (finalAttrs: previousAttrs: {
-    version = "0-unstable-2026-12-01";
+    version = "0-unstable-2026-12-11";
 
     src = previousAttrs.src.override {
-      rev = "21ec6283bd8708c3a8c732a6e3d2bcc232957bba";
-      hash = "sha256-LzWlbEmz9sq1PMbFj0K+xjefEJokI29qtbEsZkPsrhw=";
+      rev = "810901eb5506e1f62c0c57bf44c846e9361a78d0";
+      hash = "sha256-C2Ypya6yARcL3KnqwLIAl+dI8AhRBwoC0hWS48TceuE=";
     };
 
     passthru = (previousAttrs.passthru or { }) // {
