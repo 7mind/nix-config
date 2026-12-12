@@ -119,6 +119,25 @@ in
         inputs.agenix-rekey.overlays.default
         (import ../pkg/openlinkhub/overlay.nix)
         (final: _: { flurry = final.callPackage ../pkg/flurry/package.nix { }; })
+        (final: prev: {
+          age-plugin-tpm =
+            let
+              plugin = prev.age-plugin-tpm;
+            in
+            if plugin.version == "1.0.1" && plugin.meta.broken && final.lib.versionAtLeast final.age.version "1.4" then
+              # Drop once nixpkgs ships the compatible plugin: https://github.com/Foxboron/age-plugin-tpm/pull/52
+              plugin.overrideAttrs (old: {
+                patches = (old.patches or [ ]) ++ [
+                  (final.fetchurl {
+                    url = "https://github.com/Foxboron/age-plugin-tpm/commit/d2dba4cc6fc57888c645abe81d27bc53b56df8b9.patch";
+                    hash = "sha256-rjhdvlGqhRTTS6WjN7T2q+vFAOwfRaHhlT3fdz5HDiQ=";
+                  })
+                ];
+                vendorHash = "sha256-3mowMNt8brgxyxagoDRZpO2CFlyG2FbyPhTXnWBbWmU=";
+                meta = old.meta // { broken = false; };
+              })
+            else plugin;
+        })
       ]
       ++ privateOutputs.overlays;
     };
