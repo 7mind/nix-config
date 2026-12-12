@@ -26,10 +26,10 @@ let
       curl-cffi = (python-prev.curl-cffi.override {
         curl-impersonate = curlImpersonate;
       }).overridePythonAttrs (old: rec {
-        version = "0.17.0";
+        version = "0.17.1";
         src = old.src.override {
           tag = "v${version}";
-          hash = "sha256-1QN7gf0WPACxFgjK560M7/TA40+/zsQQ7HBCRdx6BLc=";
+          hash = "sha256-nOuwzs+ABX5Nw/hgfEso0kYXoMsvWxBH19BZmiW2EVQ=";
         };
         patches = [ ./curl-cffi-use-system-libs.patch ];
         # curl-cffi uses certifi.where(); Nix's NSS 3.131.1 CA certificates
