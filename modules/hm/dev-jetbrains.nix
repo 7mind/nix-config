@@ -52,33 +52,33 @@ in
 
     home.packages = [
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.idea;
+        pkg = pkgs.intellij-idea;
         path = "bin/intellij-idea";
       })
 
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.webstorm;
+        pkg = pkgs.webstorm;
         path = "bin/webstorm";
       })
 
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.pycharm;
+        pkg = pkgs.pycharm;
         path = "bin/pycharm";
       })
 
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.datagrip;
+        pkg = pkgs.datagrip;
         path = "bin/datagrip";
       })
 
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.rider;
+        pkg = pkgs.rider;
         path = "bin/rider";
         extraPaths = [ pkgs.dotnet-sdk_9 ];
       })
 
       (mkJetbrainsPackage {
-        pkg = pkgs.jetbrains.clion;
+        pkg = pkgs.clion;
         path = "bin/clion";
         extraLdLibs = with pkgs; [
           libGL
