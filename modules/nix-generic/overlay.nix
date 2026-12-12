@@ -82,20 +82,6 @@
 
       pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
         (python-final: python-prev: {
-          mcp = python-prev.mcp.overridePythonAttrs (old: {
-            nativeCheckInputs = old.nativeCheckInputs ++ [
-              (python-prev.blockbuster.overridePythonAttrs (blockbusterOld: {
-                version = "1.5.29";
-                nativeCheckInputs = blockbusterOld.nativeCheckInputs ++ [ python-prev.pytest-benchmark ];
-                src = prev.fetchPypi {
-                  pname = "blockbuster";
-                  version = "1.5.29";
-                  hash = "sha256-D9UHpKEV65Pt31gNegwp8KjvLUR97X+FPQz5qxz5eH0=";
-                };
-              }))
-            ];
-          });
-
           # Local MCP 1.x release, newer than nixpkgs' compatibility package.
           mcp_1 = python-final.callPackage ../../pkg/mcp-1 { };
 
