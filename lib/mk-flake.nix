@@ -155,6 +155,7 @@ in
       inherit setup secretctl;
     }
     // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+      caddy-route53 = pkgs.callPackage ../pkg/caddy-route53 { };
       jabridge = pkgs.callPackage ../pkg/jabridge/package.nix { };
       tsnet-forward = pkgs.callPackage ../pkg/tsnet-forward { };
     }
