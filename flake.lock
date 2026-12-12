@@ -537,11 +537,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794602703,
-        "narHash": "sha256-DmDXwk1dZRWUlvw5LEljeFSp7WVM1vqgU8veN+s9oF0=",
+        "lastModified": 1797112915,
+        "narHash": "sha256-QCqyxr1mqhJV5/T9F3nRvyd1gtjdFj38IKKVnOjJFf0=",
         "ref": "wip/full-patchset",
-        "rev": "3baeb11f20d264f8bba636aefff76764340d678f",
-        "revCount": 3283,
+        "rev": "058b11da23ab73c90ad84074a684921223e72e74",
+        "revCount": 3265,
         "type": "git",
         "url": "https://gitlab.gnome.org/pshirshov/fractal.git"
       },
