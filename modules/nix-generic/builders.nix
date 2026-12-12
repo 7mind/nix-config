@@ -12,13 +12,12 @@ let
   isSelf = machine: builderShortName machine == config.networking.hostName;
 
   trx40HostName = "pavel-trx40.agents.7mind.io";
+  trx40HostKey = "c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUZYQkJQZFpLRDNwTVJvWEc4WjhoUVQvbWFwd0t1K0QrUWlFckRYakE0Y2gK";
   allBuildMachines = [
       # Threadripper 3970x box (32 cores / 64 threads, dual GPU). May
       # be powered off or otherwise unreachable; relies on
       # `nix.settings.fallback = true` below so a missing builder
       # degrades to a local build instead of failing the rebuild.
-      # publicHostKey carried over from the prior `pavel-nix` install
-      # (the host SSH ed25519 key was preserved across the takeover).
       {
         hostName = trx40HostName;
         system = "x86_64-linux";
@@ -26,7 +25,7 @@ let
         sshUser = "root";
         maxJobs = 3;
         sshKey = lib.mkIf builderKeyEnabled "${config.age.secrets.builder-key.path}";
-        publicHostKey = "c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUxqclA0bHIrV1NnTDNrNWVBNis0Q0dZbXR6NlVpdEltWSszUkFSYU0wcnkgcm9vdEBmcmVzaG5peAo=";
+        publicHostKey = trx40HostKey;
         # vm's x86 speedFactor is 2; the Threadripper benchmarks well
         # over 4x faster (per the user), and Nix prefers higher
         # speedFactor builders for the same system. Keep some headroom
@@ -56,7 +55,7 @@ let
         sshUser = "root";
         maxJobs = 3;
         sshKey = lib.mkIf builderKeyEnabled "${config.age.secrets.builder-key.path}";
-        publicHostKey = "c3NoLWVkMjU1MTkgQUFBQUMzTnphQzFsWkRJMU5URTVBQUFBSUxqclA0bHIrV1NnTDNrNWVBNis0Q0dZbXR6NlVpdEltWSszUkFSYU0wcnkgcm9vdEBmcmVzaG5peAo=";
+        publicHostKey = trx40HostKey;
         speedFactor = 10;
         supportedFeatures = [ "benchmark" "big-parallel" ];
         mandatoryFeatures = [ ];
