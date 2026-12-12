@@ -44,14 +44,13 @@
         unwrapped = llvm-prev.unwrapped.override { enableManpages = false; };
       });
 
-      # arrow-cpp's arrow-azurefs-test fails deterministically when built in
-      # the nix sandbox on the ARM workers (Azurite-backed blob tests in a
-      # ~20 minute suite; passed twice in retry loops upstream). Disable the
-      # Azure filesystem backend via the package's own switch: the desktop
-      # closure builds again and azure-sdk-for-cpp leaves the closure.
-      # Re-enable if Azure Blob/ADLS access from pyarrow is needed, and
-      # re-check that test then.
-      arrow-cpp = prev.arrow-cpp.override { enableAzure = false; };
+      # Pi's 16 KiB jemalloc forces an Arrow rebuild, where the Azure tests
+      # failed on ARM builders. Leave amd64 on the stock cacheable derivation.
+      arrow-cpp =
+        if prev.stdenv.hostPlatform.isAarch64 then
+          prev.arrow-cpp.override { enableAzure = false; }
+        else
+          prev.arrow-cpp;
 
       # vmnet-natd is the package's only ET_EXEC (non-PIE) daemon binary.
       # patchelf's rpath relocation (autoPatchelfHook) moves its .dynamic

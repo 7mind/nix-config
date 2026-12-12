@@ -4,6 +4,17 @@
   };
 
   config = lib.mkIf config.smind.hw.uhk-keyboard.enable {
+    # The affected nixpkgs pin references a withdrawn 11.0.1 AppImage.
+    nixpkgs.overlays = [
+      (final: prev: {
+        uhk-agent =
+          if prev.uhk-agent.version == "11.0.1" then
+            final.callPackage ../../pkg/uhk-agent/11.0.0.nix { }
+          else
+            prev.uhk-agent;
+      })
+    ];
+
     services.udev = {
       packages = with pkgs; [ uhk-udev-rules ];
     };
