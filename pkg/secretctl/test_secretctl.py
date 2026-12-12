@@ -33,10 +33,12 @@ class SecretctlTests(unittest.TestCase):
         nix.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
 from pathlib import Path
 assert sys.argv[1:3] == ["eval", "--json"]
-assert sys.argv[4:] == ["--no-write-lock-file", "--offline"], sys.argv
+attr = sys.argv[3].removeprefix(".#")
+audit_flags = ["--option", "allow-import-from-derivation", "false"] if attr.startswith("secretctlAudit.") else []
+assert sys.argv[4:] == ["--no-write-lock-file", "--offline", *audit_flags], sys.argv
 fixture = Path(os.environ["FIXTURE_METADATA"])
 assert Path.cwd() == fixture.parent
-print(json.dumps(json.loads(fixture.read_text())[sys.argv[3].removeprefix(".#")]))
+print(json.dumps(json.loads(fixture.read_text())[attr]))
 ''')
         nix.chmod(0o700)
         self.master, self.master_recipient = self.key("master")
@@ -93,6 +95,54 @@ print(json.dumps(json.loads(fixture.read_text())[sys.argv[3].removeprefix(".#")]
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout)
         return result
+
+    def audit_metadata(self, *, incomplete=False):
+        def binding(name, source, kind):
+            return {"name": name, "source": source, "kind": kind, "enabled": True,
+                    "externalSource": False, "intermediary": False,
+                    "user": "fixture-user", "target": "fixture",
+                    "masters": [self.master_recipient], "recipient": self.host_recipient}
+
+        self.metadata["secretctlAudit.targets"] = {"nixos": ["fixture", "unavailable"] if incomplete else ["fixture"],
+                                                  "darwin": [], "home": ["fixture-home"]}
+        self.metadata["secretctlAudit.sourceRecipients"] = self.metadata["secretctlPolicy.sourceRecipients"]
+        self.metadata['secretctlAudit.nixos."fixture"'] = [
+            binding("declared-token", "secrets/master/item.age", "host"),
+            binding("policy-gap", "secrets/generic/unclassified.age", "host"),
+        ]
+        self.metadata['secretctlAudit.home."fixture-home"'] = [binding("runtime-token", None, "runtime-home")]
+        self.save_metadata()
+
+    def test_audit_shows_declared_access_and_policy_gaps_without_opening_secrets(self):
+        self.audit_metadata()
+        self.git("add", "flake.nix")
+        extra = self.root / "orphan-ciphertext.age"
+        extra.write_bytes(b"not a configured binding")
+        self.git("add", extra.name)
+        before = self.git("status", "--porcelain")
+        identity_call = self.base / "credential-tool-called"
+        for name in ("age", "age-keygen", "age-plugin-tpm"):
+            tool = self.base / "bin" / name
+            tool.write_text(f'#!/bin/sh\ntouch "{identity_call}"\nexit 99\n')
+            tool.chmod(0o700)
+        result = self.invoke("audit")
+        rows = {name: next(line for line in result.stdout.splitlines() if name in line)
+                for name in ("declared-token", "policy-gap", "runtime-token")}
+        self.assertIn("secrets/master/item.age", rows["declared-token"])
+        self.assertIn(hashlib.sha256(self.master_recipient.encode()).hexdigest()[:12], rows["declared-token"])
+        self.assertIn("missing", rows["policy-gap"])
+        self.assertIn("runtime-home", rows["runtime-token"])
+        self.assertNotIn(self.master_recipient, result.stdout)
+        self.assertNotIn(extra.name, result.stdout)
+        self.assertFalse(identity_call.exists())
+        self.assertEqual(self.git("status", "--porcelain"), before)
+
+    def test_incomplete_audit_keeps_available_rows_but_returns_failure(self):
+        self.audit_metadata(incomplete=True)
+        result = self.invoke("audit", ok=False)
+        self.assertIn("declared-token", result.stdout)
+        self.assertIn("runtime-token", result.stdout)
+        self.assertIn("unavailable", result.stderr)
 
     def test_plan_and_rekey_use_only_the_named_target_and_stage_opt_in(self):
         plan = self.invoke("plan", "rekey", "host", "fixture")

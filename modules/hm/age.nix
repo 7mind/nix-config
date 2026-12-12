@@ -77,8 +77,17 @@ if cfg-meta.isStandalone or false then {
     readOnly = true;
     description = "Whether host-backed secrets use the privileged runtime refresh instead of native Home Manager age.";
   };
+  options.smind.hm.age.auditSources = lib.mkOption {
+    type = lib.types.attrsOf (lib.types.nullOr (lib.types.either lib.types.path lib.types.str));
+    internal = true;
+    readOnly = true;
+    description = "Source declarations for host-backed Home Manager bindings.";
+  };
   config = {
     smind.hm.age.runtimeOnly = runtimeOnly;
+    smind.hm.age.auditSources = if runtimeOnly then lib.mapAttrs' (name: source:
+      lib.nameValuePair (projectedName name) (source.rekeyFile or null)
+    ) selected else { };
     age.enable = lib.mkDefault hostBacked;
     age.secrets = lib.mkIf runtimeOnly (lib.mapAttrs (_: secret: builtins.removeAttrs secret [ "group" ]) secrets);
     age.identityPaths = lib.mkIf runtimeOnly [ "/etc/ssh/ssh_host_ed25519_key" ];

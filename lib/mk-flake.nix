@@ -48,6 +48,7 @@ in
   }) homes);
 
   secretctlTargets = import ./secretctl-targets.nix { lib = inputs.nixpkgs.lib; flake = self; };
+  secretctlAudit = import ./secretctl-audit.nix { lib = inputs.nixpkgs.lib; flake = self; };
 
   agenix-rekey = inputs.agenix-rekey.configure {
     userFlake = self;

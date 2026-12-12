@@ -18,6 +18,9 @@ import tempfile
 import tpm
 
 
+DUMMY_DEPLOYMENT_RECIPIENT = "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq"
+
+
 class SecretError(Exception):
     pass
 
@@ -107,7 +110,7 @@ def deployment_recipient(value) -> str:
     if not isinstance(value, str) or not (
         re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]+={0,3}", value)
         or is_native_recipient(value)
-    ) or value == "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq":
+    ) or value == DUMMY_DEPLOYMENT_RECIPIENT:
         raise SecretError("expected a configured native age or SSH ed25519 deployment recipient")
     return value
 
@@ -292,15 +295,97 @@ def rekey(args):
             checkout.stage(published)
 
 
+def matching_source_policy(checkout: Checkout, source: Path, policies: dict):
+    matches = [(len(path.parts), values) for prefix, values in policies.items()
+               if source.is_relative_to(path := checkout.path(prefix))]
+    return max(matches, key=lambda match: match[0])[1] if matches else None
+
+
 def source_recipients(checkout: Checkout, source: Path) -> tuple[str, ...]:
     policies = checkout.evaluate("secretctlPolicy.sourceRecipients")
     if not isinstance(policies, dict):
         raise SecretError("source recipient policy must be a path-to-recipients attribute set")
-    matches = [(len(path.parts), values) for prefix, values in policies.items()
-               if source.is_relative_to(path := checkout.path(prefix))]
-    if not matches:
+    recipients = matching_source_policy(checkout, source, policies)
+    if recipients is None:
         raise SecretError("no recipient policy declared for this source path")
-    return master_recipients(max(matches, key=lambda match: match[0])[1])
+    return master_recipients(recipients)
+
+
+def audit_fingerprints(values) -> str:
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        raise SecretError("audit recipients must be a list of public strings")
+    return ", ".join(sorted({digest(value.encode())[:12] for value in values
+                             if value not in {"", "age", DUMMY_DEPLOYMENT_RECIPIENT}})) or "—"
+
+
+@dataclass(frozen=True)
+class AuditBinding:
+    name: str
+    target: str
+    kind: str
+    user: str | None
+    source: str | None
+    externalSource: bool
+    enabled: bool
+    intermediary: bool
+    masters: list[str]
+    recipient: str | None
+
+    def row(self, checkout: Checkout, policies: dict) -> tuple[str, ...]:
+        if self.source is None:
+            source = "external" if self.externalSource else "—"
+            source_policy = "—"
+        else:
+            source = self.source
+            recipients = matching_source_policy(checkout, checkout.path(source), policies)
+            source_policy = "missing" if recipients is None else audit_fingerprints(recipients)
+        state = "disabled" if not self.enabled else "intermediary" if self.intermediary else "configured"
+        deployment = audit_fingerprints([self.recipient] if self.recipient is not None else [])
+        return (source, self.name, f"{self.kind} {self.target}", self.user or "—", source_policy,
+                audit_fingerprints(self.masters), deployment, state)
+
+
+def print_audit(rows: list[tuple[str, ...]]):
+    if not rows:
+        print("No configured age secret bindings found.")
+        return
+    headers = ("SOURCE", "SECRET", "TARGET", "USER", "SOURCE POLICY", "REKEY MASTER", "DEPLOY RECIPIENT", "STATE")
+    cells = [tuple("".join(c if c.isprintable() else repr(c)[1:-1] for c in value) for value in row)
+             for row in sorted(rows)]
+    widths = [max(map(len, column)) for column in zip(headers, *cells)]
+    print(" | ".join(value.ljust(width) for value, width in zip(headers, widths)))
+    print("-+-".join("-" * width for width in widths))
+    for row in cells:
+        print(" | ".join(value.ljust(width) for value, width in zip(row, widths)))
+    print("Public recipient fingerprints shown as the first 12 hex digits of SHA-256.")
+
+
+def audit(args):
+    default_checkout = checkout_from(args)
+    checkout = Checkout(default_checkout.root,
+                        (*default_checkout.nix_args, "--option", "allow-import-from-derivation", "false"))
+    targets = checkout.evaluate("secretctlAudit.targets")
+    policies = checkout.evaluate("secretctlAudit.sourceRecipients")
+    if not isinstance(targets, dict) or not isinstance(policies, dict):
+        raise SecretError("invalid secretctl audit manifest")
+    rows = []
+    failed = []
+    for kind in ("nixos", "darwin", "home"):
+        names = targets.get(kind)
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise SecretError(f"invalid audit target list: {kind}")
+        for name in names:
+            try:
+                entries = checkout.evaluate(f"secretctlAudit.{kind}.{json.dumps(name)}")
+                if not isinstance(entries, list):
+                    raise SecretError("expected a list of bindings")
+                rows.extend(AuditBinding(**entry).row(checkout, policies) for entry in entries)
+            except (SecretError, OSError, TypeError) as error:
+                failed.append(f"{kind} {name}")
+                print(f"secretctl: could not audit {kind} {name!r}: {error}", file=sys.stderr)
+    print_audit(rows)
+    if failed:
+        raise SecretError(f"audit incomplete: {len(failed)} target(s) could not be fully evaluated")
 
 
 def modify_source(args):
@@ -354,6 +439,7 @@ def main(argv):
     cli.add_argument("--offline", action="store_true", help="pass --offline to Nix")
     cli.add_argument("--override-input", action="append", nargs=2, default=[], metavar=("INPUT", "REF"))
     commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("audit", help="list configured age bindings and public recipient fingerprints").set_defaults(handler=audit)
     plan = commands.add_parser("plan", help="show rekey paths and recipient fingerprints without unlocking")
     plan_commands = plan.add_subparsers(required=True)
     for parent, action, callback in [(plan_commands, "rekey", plan_rekey), (commands, "rekey", rekey)]:

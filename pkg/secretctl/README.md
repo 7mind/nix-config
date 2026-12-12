@@ -36,6 +36,25 @@ without `--force`. The tool does not delete obsolete ciphertext; a removed or
 rotated recipient may still be able to read older ciphertext, including from
 Git history. Rotate the underlying credential when revoking access.
 
+## Configured secret audit
+
+```sh
+nix run .#secretctl -- audit
+```
+
+The table lists configured NixOS, Darwin, and Home Manager age bindings, including
+host-backed homes, additional users, disabled bindings, and intermediaries. It
+separates the source editing policy, the rekey masters, and the declared
+deployment recipient. The identities shown are abbreviated public fingerprints,
+not private identity paths or a test of who can decrypt the current ciphertext.
+
+`missing` means a known source has no editing policy. A dash in `SOURCE` means
+the binding does not declare a managed source; `external` means the declared
+source is outside the flake. Audit does not evaluate deployed ciphertext paths,
+scan for unreferenced files, unlock keys, or modify the checkout.
+It evaluates one target at a time; if any target cannot be evaluated, it keeps
+the available rows, names the failed targets, and exits nonzero.
+
 ## Source policy and editing
 
 The consuming flake can declare public policy, for example:
