@@ -44,7 +44,7 @@ def _sync_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--message", metavar="MESSAGE", help="Required message for --commit")
     parser.add_argument("--check", choices=("eval", "full", "none"), default="eval", help="Validation before publication (default: eval)")
     parser.add_argument("--update-input", action="append", default=[], metavar="NAME",
-                        help="Pin a top-level Git input to one revision across selected flakes; repeatable")
+                        help="Pin a named top-level Git input across selected flakes (repeatable), or use '*' for all mutable Git inputs")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -155,7 +155,14 @@ def _plan(run: Invocation) -> int:
             console.line(changes, Tone.WARNING)
     for update in plan.input_updates:
         resolution = f"published {update.provider}" if update.provider is not None else f"resolve {update.source.url} once"
-        console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
+        if update.name is None:
+            console.line(f"Pin {', '.join(map(str, update.inputs))}: {resolution}", Tone.INFO)
+        else:
+            console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
+    for skip in plan.input_update_skips:
+        console.line(str(skip), Tone.MUTED)
+    if "*" in options.update_inputs and not plan.input_updates:
+        console.line("No eligible mutable Git inputs to pin.", Tone.MUTED)
     console.line(f"Existing edits: {options.dirty_mode}; generated locks: commit and publish; checks: {options.check_mode}", Tone.INFO)
     return 0
 

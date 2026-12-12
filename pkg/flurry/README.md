@@ -147,6 +147,7 @@ skips validation and emits a warning. Flurry never activates or deploys anything
 ```bash
 flurry plan --update-input nixpkgs --update-input home-manager
 flurry sync --update-input nixpkgs --update-input home-manager
+flurry plan --update-input '*'
 ```
 
 Repeat `--update-input NAME` for each top-level input to refresh. Flurry resolves
@@ -162,6 +163,16 @@ is used), and subdirectory. Conflicts, fixed `rev`/`narHash` declarations,
 non-Git inputs and excluded providers are refused rather than silently
 repinned. External resolution uses Nix's direct Git fetchers without CLI
 registry redirects (verified on Nix 2.31 and 2.35).
+
+Use the quoted `--update-input '*'` with `plan` or `sync` to select all direct,
+explicit mutable Git inputs of included flakes. Unlike named updates, the
+wildcard groups by Git source, ref and subdirectory rather than by input name.
+Aliases with different names can share a pin; identical names tracking different
+refs are pinned separately. The plan lists selected inputs and skips: `follows`
+aliases, fixed revisions or hashes, sources not explicitly declared as Git, and
+inputs supplied by excluded providers. An empty selection adds no updates; normal synchronization
+still applies. Do not combine the wildcard with named updates. On `resume`,
+external groups reuse their recorded revisions, just as named inputs do.
 
 Flurry lets Nix regenerate each trial's lock graph, without changing
 `flake.nix` or replacing `follows` aliases. Independently locked transitive

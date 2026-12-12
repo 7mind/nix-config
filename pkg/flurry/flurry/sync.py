@@ -11,7 +11,7 @@ from typing import Callable
 
 from .clean import CleanCheckout, Context, clean_checkout, config_values, physical_file, settings
 from .git import Git, Prepared, Recovery
-from .input_updates import InputUpdate, select_input_updates
+from .input_updates import InputUpdate, SkippedInput, select_input_updates
 from .nix import Input, LockGraph, Nix
 from .process import FlurryError, Runner, error_context, printable, redact, remote_head, shown_url
 from .source import Source, is_full_revision, parse_source
@@ -109,7 +109,8 @@ class SyncPlan:
     targets: tuple[Target, ...]
     options: SyncOptions
     repositories: tuple[Repository, ...]
-    input_updates: tuple[InputUpdate, ...] = ()
+    input_updates: tuple[InputUpdate, ...]
+    input_update_skips: tuple[SkippedInput, ...]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -120,7 +121,8 @@ class SyncPlan:
             "edges": [{"provider": edge.provider.name, "consumer": edge.consumer.name,
                        "input": edge.input.name} for edge in self.graph.edges],
             "input_updates": [update.to_dict() for update in self.input_updates],
-        }
+        } | ({"input_update_skips": [skip.to_dict() for skip in self.input_update_skips]}
+             if "*" in self.options.update_inputs else {})
 
 
 def target_for(repo: Repository, runner: Runner, config: bytes | None = None) -> Target:
@@ -227,8 +229,8 @@ def plan_sync(config: Config, runner: Runner, nix: Nix, options: SyncOptions, *,
                 witnesses[repo.name] = witness
                 continue
         validate_dirty_policy(repo, runner, options)
-    updates = select_input_updates(options.update_inputs, graph, declarations)
-    return SyncPlan(graph, targets, options, repositories, updates)
+    selection = select_input_updates(options.update_inputs, graph, declarations)
+    return SyncPlan(graph, targets, options, repositories, selection.updates, selection.skipped)
 
 
 def default_branch(runner: Runner, edge: Edge) -> str:
@@ -396,11 +398,13 @@ class Sync:
         trial_repositories, graph = self._rehearsed_graph(config, plan, witnesses, prepared, selected_inventory, declarations)
         # Asked again: a default branch may have moved while the rehearsals ran.
         validate_edges(graph, targets, self.runner)
-        updates = select_input_updates(options.update_inputs, graph, declarations)
+        selection = select_input_updates(options.update_inputs, graph, declarations)
         for name, item in prepared.items():
             with error_context(name):
                 self.git.verify(item)
-        revisions = self._resolve_input_revisions(updates, prepared, journal, guard.input_pins if guard is not None else None)
+        for skip in selection.skipped:
+            self.report(str(skip))
+        revisions = self._resolve_input_revisions(selection.updates, prepared, journal, guard.input_pins if guard is not None else None)
         active_ids = {identity for repo in trial_repositories if not repo.excluded for identity in provider_identities(repo)}
         frozen_ids = {identity for repo in trial_repositories if repo.excluded for identity in provider_identities(repo)} - active_ids
         for repo in graph.order:
@@ -408,8 +412,8 @@ class Sync:
                 continue
             name = repo.name
             edges = [edge for edge in graph.edges if edge.consumer.name == name and not edge.provider.excluded and not edge.input.fixed]
-            pins = {update.name: (update.consumers[name], revisions[update.name] if update.provider is None else prepared[update.provider].head)
-                    for update in updates if name in update.consumers}
+            pins = {target.name: (source, revisions[update.journal_key] if update.provider is None else prepared[update.provider].head)
+                    for update in selection.updates for target, source in update.inputs.items() if target.repository == name}
             with error_context(name):
                 self._update_lock(run, name, edges, pins, frozen_ids)
                 self._publish(run, name)
@@ -525,7 +529,7 @@ class Sync:
 
     def _resolve_input_revisions(self, updates: tuple[InputUpdate, ...], prepared: dict[str, Prepared],
                                  journal: Journal, previous: dict[str, object] | None) -> dict[str, str]:
-        external = {update.name: update for update in updates if update.provider is None}
+        external = {update.journal_key: update for update in updates if update.provider is None}
         if previous is not None and previous.keys() != external.keys():
             raise FlurryError(f"External input selection changed since resolution (then: {', '.join(sorted(previous)) or 'none'}; "
                               f"now: {', '.join(sorted(external)) or 'none'}); review a new plan")
@@ -534,20 +538,20 @@ class Sync:
         journal.action("resolving-inputs")
         revisions: dict[str, str] = {}
         records: dict[str, object] = {}
-        for name, update in external.items():
+        for key, update in external.items():
             if previous is None:
-                representative = next(iter(update.consumers))
-                with error_context(f"--update-input {name}"):
+                representative = next(iter(update.inputs)).repository
+                with error_context(f"--update-input {update.label}"):
                     revision = self.nix.resolve_revision(prepared[representative].trial, update.source)
             else:
-                saved = previous[name]
+                saved = previous[key]
                 revision = saved.get("revision") if isinstance(saved, dict) else None
                 if not is_full_revision(revision) or saved != update.pin_record(revision):
-                    raise FlurryError(f"--update-input {name}: the pin resolved by the interrupted run is invalid or its source changed "
+                    raise FlurryError(f"--update-input {update.label}: the pin resolved by the interrupted run is invalid or its source changed "
                                       f"(saved {saved!r}, declared {update.source.url}); review a new plan")
-            revisions[name] = revision
-            records[name] = update.pin_record(revision)
-            self.report(f"Pinning {name} to {revision}: {', '.join(update.consumers)}")
+            revisions[key] = revision
+            records[key] = update.pin_record(revision)
+            self.report(f"Pinning {update.label} to {revision}: {', '.join(update.consumers)}")
         journal.document["input_pins"] = records
         journal.save()
         return revisions

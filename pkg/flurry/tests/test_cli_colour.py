@@ -98,7 +98,7 @@ class CliColourTests(unittest.TestCase):
         target = Target(self.repository, 'origin', 'refs/heads/main', 'origin', 'refs/heads/main',
                         'https://github.com/example/application', 'github.com/example/application')
         graph = WorkspaceGraph((self.repository,), ())
-        return SyncPlan(graph, (target,), options, (self.repository,))
+        return SyncPlan(graph, (target,), options, (self.repository,), (), ())
 
     def invoke(self, arguments, terminal, machine):
         output = TerminalBuffer() if terminal else io.StringIO()
