@@ -10,7 +10,7 @@
 }:
 
 let
-  release = "b10516";
+  release = "b13171";
   runtime =
     device: filename: hash:
     stdenvNoCC.mkDerivation {
@@ -42,9 +42,9 @@ let
 in
 {
   cpu =
-    runtime "cpu" "llama-b10516-bin-ubuntu-x64.tar.gz"
-      "f263a91280471b4c33c4999d7c76259c0f3a0a53a0b3e692b2c0b84380137a35";
+    runtime "cpu" "llama-b13171-bin-ubuntu-x64.tar.gz"
+      "9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b";
   vulkan =
-    runtime "vulkan" "llama-b10516-bin-ubuntu-vulkan-x64.tar.gz"
-      "5ce186720f43c415465869b0cd93973b828b219cbf6fbcc22aa899531973c505";
+    runtime "vulkan" "llama-b13171-bin-ubuntu-vulkan-x64.tar.gz"
+      "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0";
 }
