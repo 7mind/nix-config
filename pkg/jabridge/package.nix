@@ -14,13 +14,13 @@
 
 buildGo127Module rec {
   pname = "jabridge";
-  version = "1.8.0";
+  version = "1.10.3";
 
   src = fetchFromGitHub {
     owner = "Watchdog0x";
     repo = "jabridge";
-    rev = "281f7ecf7f441d57d51ba34f616c251286dec621";
-    hash = "sha256-goxTyS2GMiQqMlHNwYtXeYhW0Aq31yPf8ljBtdFR2A8=";
+    rev = "0c573d3514b0063344a0faebcf727fe77ac38746";
+    hash = "sha256-xb8kPFOW6ImfQcoy6ZbPYBMp/mSppjXAEFtgVbyFtiM=";
   };
 
   vendorHash = "sha256-4WiNhTIAEwgiI/4BFXpDHilGKr7zhhlPQzhgsSEAROk=";
