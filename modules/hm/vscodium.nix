@@ -93,9 +93,6 @@ in
   };
 
   config = lib.mkIf config.smind.hm.vscodium.enable {
-    home.packages = with pkgs; [
-    ];
-
     # sometimes vscodium borks extensions.json so it's better to make sure there is nothing before deployment
     # when extensions dir is a nix store symlink (mutableExtensionsDir=false) the rm is a no-op
     home.activation.vscode-cleanup = lib.mkIf (!config.smind.hm.vscodium.mutableConfig)
