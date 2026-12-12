@@ -52,6 +52,22 @@
         else
           prev.arrow-cpp;
 
+      # KDE's released Plasma Camera still references the pre-0.8 libcamera enums.
+      kdePackages = prev.kdePackages.overrideScope (_: kdePrev: {
+        plasma-camera =
+          if kdePrev.plasma-camera.version == "26.08.3" && prev.lib.versionAtLeast final.libcamera.version "0.8.0" then
+            kdePrev.plasma-camera.overrideAttrs (old: {
+              patches = (old.patches or [ ]) ++ [
+                (final.fetchurl {
+                  url = "https://github.com/KDE/plasma-camera/commit/7faa4d51fb38b6734111297adaf25232f471bdd8.patch";
+                  hash = "sha256-NjPyZKdj7RxYJ6rmFejOfv1ovRDKOEgt1GU7sT9yXVY=";
+                })
+              ];
+            })
+          else
+            kdePrev.plasma-camera;
+      });
+
       # vmnet-natd is the package's only ET_EXEC (non-PIE) daemon binary.
       # patchelf's rpath relocation (autoPatchelfHook) moves its .dynamic
       # into a read-only LOAD segment, so glibc's loader segfaults in
