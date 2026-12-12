@@ -21,6 +21,10 @@ class TpmError(RuntimeError):
     """The selected TPM enrollment cannot be used or changed safely."""
 
 
+def default_directory() -> Path:
+    return Path.home() / ".age"
+
+
 def _absolute(path: Path) -> Path:
     if ".." in path.parts:
         raise TpmError("TPM paths must not contain '..'")
@@ -273,7 +277,7 @@ def add_command(subparsers):
     for name, handler in (("enroll", _enroll), ("verify", _verify)):
         action = actions.add_parser(name)
         action.add_argument("--expected-recipient", required=True, metavar="AGE1")
-        action.add_argument("--tpm-dir", type=Path, default=Path.home() / ".age", metavar="PATH")
+        action.add_argument("--tpm-dir", type=Path, default=default_directory(), metavar="PATH")
         action.set_defaults(handler=handler)
         if name == "enroll":
             action.add_argument("--backup", type=Path, required=True, metavar="PATH")

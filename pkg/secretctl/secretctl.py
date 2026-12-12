@@ -159,8 +159,6 @@ def workspace():
 
 @contextmanager
 def identity(args, allowed: tuple[str, ...], checkout: Checkout):
-    if args.identity is None and args.password_key is None and args.tpm_dir is None:
-        raise SecretError("an existing source requires --identity, --tpm-dir or --password-key")
     with workspace() as work:
         if args.identity is not None:
             path = args.identity.resolve(strict=True)
@@ -169,14 +167,28 @@ def identity(args, allowed: tuple[str, ...], checkout: Checkout):
             mode = path.stat().st_mode
             if not stat.S_ISREG(mode) or mode & 0o077:
                 raise SecretError("the identity must be a regular file with no group or other permissions")
+            print(f"Using identity file: {str(path)!r}", file=sys.stderr)
         else:
             path = Path(work) / "identity"
             if args.password_key is not None:
-                plaintext = age_command(["age", "--decrypt", str(args.password_key.resolve(strict=True))],
-                                        what="unlock password backup", data=None)
+                backup = args.password_key.resolve(strict=True)
+                print(f"Using password backup: {str(backup)!r}", file=sys.stderr)
+                plaintext = age_command(["age", "--decrypt", str(backup)], what="unlock password backup", data=None)
                 private_write(path, plaintext)
+            elif args.tpm_dir is not None:
+                directory = args.tpm_dir.absolute()
+                print(f"Using TPM enrollment: {str(directory)!r}", file=sys.stderr)
+                tpm.unlock(directory, path)
             else:
-                tpm.unlock(args.tpm_dir, path)
+                if sys.platform != "linux":
+                    raise SecretError("select an identity with --identity or --password-key on this platform")
+                directory = tpm.default_directory()
+                print(f"Using default TPM enrollment: {str(directory)!r}", file=sys.stderr)
+                try:
+                    tpm.unlock(directory, path)
+                except (tpm.TpmError, OSError) as error:
+                    raise SecretError(f"default TPM unlock failed: {error}; select another identity explicitly "
+                                      "with --identity, --tpm-dir or --password-key") from error
         # Do not let age try extra identities from a multi-key file.
         text = path.read_text(encoding="ascii")
         keys = [line for line in text.splitlines() if line.strip() and not line.startswith("#")]
@@ -189,6 +201,7 @@ def identity(args, allowed: tuple[str, ...], checkout: Checkout):
         public = age_command(["age-keygen", "-y", str(path)], what="derive master recipient", data=None).decode("ascii").strip()
         if public not in allowed:
             raise SecretError("the unlocked identity is not a declared master recipient for this target")
+        print(f"Verified master recipient SHA-256: {digest(public.encode())}", file=sys.stderr)
         yield path
 
 
@@ -328,10 +341,10 @@ def modify_source(args):
             checkout.stage([source])
 
 
-def add_identity_flags(parser, *, required: bool):
-    methods = parser.add_mutually_exclusive_group(required=required)
+def add_identity_flags(parser):
+    methods = parser.add_mutually_exclusive_group()
     methods.add_argument("--identity", type=Path, help="existing native age identity outside the checkout")
-    methods.add_argument("--tpm-dir", type=Path, help="existing TPM enrollment directory")
+    methods.add_argument("--tpm-dir", type=Path, help="existing TPM enrollment directory (default: ~/.age on Linux)")
     methods.add_argument("--password-key", type=Path, help="explicitly unlock the password-protected backup")
 
 
@@ -352,7 +365,7 @@ def main(argv):
             if kind == "user":
                 target.add_argument("user", metavar="USER")
             if callback is rekey:
-                add_identity_flags(target, required=True)
+                add_identity_flags(target)
                 target.add_argument("--force", action="store_true", help="regenerate even existing destination files")
                 target.add_argument("--stage", action="store_true", help="stage only ciphertext written by this command")
             target.set_defaults(handler=callback)
@@ -362,7 +375,7 @@ def main(argv):
     change.add_argument("--from-recipient", required=True, action="append", help="previous master recipient for the supplied identity")
     for operation in (edit, change):
         operation.add_argument("source", metavar="SECRET.age")
-        add_identity_flags(operation, required=operation is change)
+        add_identity_flags(operation)
         operation.add_argument("--stage", action="store_true")
         operation.set_defaults(handler=modify_source)
     tpm.add_command(commands)

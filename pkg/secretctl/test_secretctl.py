@@ -148,7 +148,9 @@ print(json.dumps(json.loads(fixture.read_text())[sys.argv[3].removeprefix(".#")]
         initial = self.source.read_bytes()
         self.invoke("edit", relative, "--identity", self.master, env=env | {"EDITOR_EXIT": "8"}, ok=False)
         self.assertEqual(self.source.read_bytes(), initial)
-        self.invoke("edit", relative, "--identity", self.master, env=env)
+        result = self.invoke("edit", relative, "--identity", self.master, env=env)
+        self.assertIn(str(self.master), result.stderr)
+        self.assertNotIn(self.master.read_text().splitlines()[-1], result.stdout + result.stderr)
         self.assertEqual(self.decrypt(self.master, self.source), b"updated")
         self.assertNotEqual(subprocess.run(["age", "-d", "-i", self.other, self.source], capture_output=True).returncode, 0)
 

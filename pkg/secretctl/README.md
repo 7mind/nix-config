@@ -6,7 +6,7 @@ package or run it from a configuration flake that imports `lib.mkFlake`:
 
 ```sh
 nix run .#secretctl -- plan rekey host workstation
-nix run .#secretctl -- rekey host workstation --tpm-dir "$HOME/.age" --stage
+nix run .#secretctl -- rekey host workstation --stage  # Linux with default TPM enrollment
 nix run .#secretctl -- rekey home alice@workstation-x86_64 --identity /secure/alice.agekey
 nix run .#secretctl -- rekey user workstation alice --identity /secure/alice.agekey
 ```
@@ -20,10 +20,13 @@ Run from the consuming checkout or set `--flake-dir DIR` before the command.
 The rekey target must use local storage. A Home Manager profile that consumes
 host ciphertext is not a native rekey target; the diagnostic names the host or
 host/user command to use. Host rekey never includes additional users. The
-operator chooses a plaintext identity, existing TPM enrollment, or the
-encrypted password backup (`--password-key`). A failed unlock never tries
-another method. Plaintext identity files must be private and outside the
-checkout and Nix store.
+operator can supply a plaintext identity (`--identity`), another TPM
+enrollment (`--tpm-dir`), or a password backup (`--password-key`). With no
+identity flag, operations that need a key use the Linux TPM enrollment in
+`$HOME/.age`. On other platforms, choose an identity explicitly. A failed
+unlock never tries another method. Secretctl reports the identity source and
+path on stderr, followed by the public recipient fingerprint once verified.
+Plaintext identity files must be private and outside the checkout and Nix store.
 
 New ciphertext is published only after all pending inputs have decrypted and
 re-encrypted successfully. Publication is atomic per file, not across the set;
@@ -53,7 +56,7 @@ Host and native home targets use their own evaluated `age.rekey` recipients.
 Do not put generated ciphertext inside an editable source policy scope.
 
 ```sh
-secretctl edit secrets/alice/token.age --identity /secure/alice.agekey
+secretctl edit secrets/alice/token.age  # Linux with default TPM enrollment
 secretctl recipients set secrets/alice/token.age \
   --from-recipient "$OLD_MASTER_PUBLIC_KEY" --identity /secure/old.agekey
 ```
