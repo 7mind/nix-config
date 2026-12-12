@@ -378,9 +378,6 @@ rec {
             overlays = [
               inputs.nix-vscode-extensions.overlays.default
               inputs.rust-overlay.overlays.default
-              (final: _: {
-                fastfetch-minimal = final.callPackage ./pkg/fastfetch-minimal { };
-              })
             ] ++ builtins.concatMap (path:
               (import path {
                 inherit pkgs cfg-meta inputs;

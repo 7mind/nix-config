@@ -15,10 +15,6 @@
       })
     ];
 
-    services.udev = {
-      packages = with pkgs; [ uhk-udev-rules ];
-    };
-
     # SmartMacroCopy store-write workaround removed: upstream
     # UltimateHackingKeyboard/agent#3024 (chmod -R +w around the doc copies)
     # landed in the packaged v11.0.0, so the substituteInPlace patch and the

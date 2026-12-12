@@ -23,10 +23,6 @@ in
     };
   };
 
-  # GNOME suspend loop fix is now applied via overlay patch (gnome-settings-daemon MR !462)
-  # See: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/merge_requests/462
-  # See: https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/issues/903
-
   config = lib.mkIf cfg.enable {
     # Workaround: Disable systemd 256+ user session freezing during sleep
     systemd.services.systemd-suspend.environment.SYSTEMD_SLEEP_FREEZE_USER_SESSIONS =

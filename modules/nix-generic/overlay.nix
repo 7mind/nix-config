@@ -80,13 +80,6 @@
         '';
       });
 
-      # mcp-proxy requires mcp<2; keep its scope on the compatibility package.
-      mcp-proxy = prev.mcp-proxy.override {
-        python3Packages = prev.python3Packages.overrideScope (mcp-final: _: {
-          mcp = mcp-final.mcp_1;
-        });
-      };
-
       pythonPackagesExtensions = prev.pythonPackagesExtensions ++ [
         (python-final: python-prev: {
           mcp = python-prev.mcp.overridePythonAttrs (old: {

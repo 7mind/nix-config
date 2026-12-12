@@ -27,7 +27,6 @@
       supportedFilesystems = [ "zfs" ];
       initrd = { supportedFilesystems = [ "zfs" ]; };
       zfs.removeLinuxDRM = true;
-      zfs.package = pkgs.zfs_unstable;
     };
 
     services.zfs = {
