@@ -52,7 +52,6 @@
           "--skip=env_var_pager_value_bat"
           "--skip=help_uses_valid_config"
           "--skip=help_works_with_invalid_config"
-          "--skip=list_languages"
           "--skip=long_help"
           "--skip=short_help"
         ];
@@ -114,17 +113,6 @@
               disabledTests = (old.disabledTests or [ ]) ++ [
                 "test_brokenpipeerror"
               ];
-            });
-
-          websockets = python-prev.websockets.overridePythonAttrs (old:
-            prev.lib.optionalAttrs prev.stdenv.hostPlatform.isAarch64 {
-              # unittestCheckHook ignores disabledTests, so make these two
-              # socket-error timing tests undiscoverable on aarch64.
-              postPatch = (old.postPatch or "") + ''
-                substituteInPlace tests/sync/test_connection.py \
-                  --replace-fail "def test_writing_in_recv_events_fails" "def disabled_writing_in_recv_events_fails" \
-                  --replace-fail "def test_writing_in_send_context_fails" "def disabled_writing_in_send_context_fails"
-              '';
             });
 
           pillow = python-prev.pillow.overridePythonAttrs (_:
