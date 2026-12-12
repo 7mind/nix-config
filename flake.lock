@@ -69,11 +69,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797084531,
-        "narHash": "sha256-1pieTFjSLEoUWbFCm060nFlu1jqaJtC57qCWaKbardE=",
+        "lastModified": 1797112915,
+        "narHash": "sha256-VB1xXCgakIzO8ktEakj9FLIcdXYJNwxhSM8JieTwFn8=",
         "owner": "pshirshov",
         "repo": "browservice",
-        "rev": "28387dfdfb2b32956f36d0186327c5a921c93b1f",
+        "rev": "ee96c288f5e39c178d69943d6e2162ee126f0aac",
         "type": "github"
       },
       "original": {
@@ -1102,11 +1102,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1797084560,
-        "narHash": "sha256-/eWewUm6JM9pupKxloIMzXlk50wGlUSgaEhppCtMzTE=",
+        "lastModified": 1797111734,
+        "narHash": "sha256-J4EsXlIFsNLHJbD7JWSKqS/INGaJQgU/u1KPahTPE/4=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "5441a4bfebc4579fe264b5ff416a6aa40ae18699",
+        "rev": "125ddce56032172a58f8f4ea22350d7c99ebefe8",
         "type": "github"
       },
       "original": {
