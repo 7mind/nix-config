@@ -45,6 +45,10 @@ let
   ) catalog
   ++ lib.optional cfg.classic-app-switcher.enable pkgs.gnome-shell-extension-classic-app-switcher
   ++ lib.optional cfg.touchpad-gesture-customization.enable pkgs.gnome-shell-extension-touchpad-gesture-customization-app-expose
+  ++ lib.optional cfg.refresh-extensions.enable (
+    assert lib.assertMsg (cfg.shellVersion == "51") "Refresh Extensions supports GNOME Shell 51 only";
+    pkgs.callPackage ../../pkg/gnome-extension-refresh { }
+  )
   ++ cfg.extraPackages;
 in
 {
@@ -109,6 +113,8 @@ in
       remap-3-to-4 = lib.mkEnableOption "remap GNOME's 3-finger gestures to 4-finger (frees 3-finger for drag)" // { default = defaults.touchpadGestures; };
     };
     run-or-raise.enable = lib.mkEnableOption "run-or-raise extension (D-Bus always enabled)" // { default = defaults.runOrRaise; };
+    refresh-extensions.enable = lib.mkEnableOption "the GNOME power-menu action for refreshing extensions"
+      // { default = cfg.shellVersion == "51"; };
   };
 
   config = {

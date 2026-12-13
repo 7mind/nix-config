@@ -212,6 +212,7 @@ in
             tsnet-forward = import ../tests/tsnet-forward.nix { inherit pkgs; home-manager = inputs.home-manager; };
             nix-access-tokens = import ../tests/nix-access-tokens.nix { inherit pkgs; home-manager = inputs.home-manager; };
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
+            gnome-extension-refresh = import ../tests/gnome-extension-refresh.nix { inherit pkgs; };
             nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
             nslaunch-wireguard = import ../tests/nslaunch-wireguard.nix { inherit pkgs; };
             nslaunch-permissions = import ../tests/nslaunch-permissions.nix { inherit pkgs; };
