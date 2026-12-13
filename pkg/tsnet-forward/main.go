@@ -9,23 +9,38 @@
 // not carry when they are private. ICMP is not relayed. The node answers
 // nothing else.
 //
+// -https-origin serves plain HTTP on a loopback port and sends each request
+// as HTTPS to a server name, over connections the node dials to a tailnet
+// address; only processes of the account running the node may connect, as
+// the node's identity is the credential. -allow-from limits an exposed TCP
+// port to the given tailnet source addresses.
+//
 // The node identity persists in -dir. On first start it is created from the
 // auth key in -auth-key-file; afterwards the key file is not needed. Without
 // either the program exits instead of waiting for an interactive login.
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,6 +70,14 @@ const stateFileName = "tailscaled.state"
 const udpIdleTimeout = 5 * time.Minute
 
 const maxUDPDatagram = 65535
+
+// readHeaderTimeout bounds how long an HTTPS-origin client may take to send
+// its request headers. Responses have no deadline: model streams run long.
+const readHeaderTimeout = 10 * time.Second
+
+// tcpTimeWait is the state code of a TIME_WAIT socket in /proc/net/tcp; such
+// a socket has no owner.
+const tcpTimeWait = "06"
 
 // dialer opens connections; *tsnet.Server dials the tailnet and hostDialer the
 // host's network.
@@ -91,25 +114,114 @@ func (f *forwardList) Set(v string) error {
 	if !ok {
 		return fmt.Errorf("%q: want [ADDR:]PORT=HOST:PORT", v)
 	}
+	addr, err := parseListen(listen, f.allowAddr)
+	if err != nil {
+		return fmt.Errorf("%q: %w", v, err)
+	}
+	if _, _, err := net.SplitHostPort(target); err != nil {
+		return fmt.Errorf("%q: bad target: %w", v, err)
+	}
+	f.items = append(f.items, forward{listen: addr, target: target})
+	return nil
+}
+
+// parseListen parses [ADDR:]PORT. ADDR must be a loopback address when
+// allowAddr is set, and is not accepted otherwise; it defaults to 127.0.0.1.
+func parseListen(listen string, allowAddr bool) (netip.AddrPort, error) {
 	addr, port := defaultLoopback, listen
 	if a, p, err := net.SplitHostPort(listen); err == nil {
-		if !f.allowAddr {
-			return fmt.Errorf("%q: only a port may be given", v)
+		if !allowAddr {
+			return netip.AddrPort{}, errors.New("only a port may be given")
 		}
 		parsed, err := netip.ParseAddr(a)
 		if err != nil || !parsed.IsLoopback() {
-			return fmt.Errorf("%q: listen address must be loopback", v)
+			return netip.AddrPort{}, errors.New("listen address must be loopback")
 		}
 		addr, port = parsed, p
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || n == 0 {
-		return fmt.Errorf("%q: bad listen port", v)
+		return netip.AddrPort{}, errors.New("bad listen port")
 	}
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		return fmt.Errorf("%q: bad target: %w", v, err)
+	return netip.AddrPortFrom(addr, uint16(n)), nil
+}
+
+// httpsOrigin serves plain HTTP on a loopback address and sends every request
+// as HTTPS to serverName, the certificate name and Host header, over TCP
+// connections dialed through the tailnet to via, which must lead to
+// serverName's HTTPS port.
+type httpsOrigin struct {
+	listen     netip.AddrPort
+	serverName string
+	via        string
+}
+
+// httpsOriginList parses [LOOPBACK:]PORT=SERVERNAME@TAILNETHOST:PORT.
+type httpsOriginList struct {
+	items []httpsOrigin
+}
+
+func (l *httpsOriginList) String() string { return fmt.Sprint(l.items) }
+
+func (l *httpsOriginList) Set(v string) error {
+	listen, rest, ok := strings.Cut(v, "=")
+	if !ok {
+		return fmt.Errorf("%q: want [LOOPBACK:]PORT=SERVERNAME@TAILNETHOST:PORT", v)
 	}
-	f.items = append(f.items, forward{listen: netip.AddrPortFrom(addr, uint16(n)), target: target})
+	addr, err := parseListen(listen, true)
+	if err != nil {
+		return fmt.Errorf("%q: %w", v, err)
+	}
+	serverName, via, ok := strings.Cut(rest, "@")
+	if !ok || !isHostName(serverName) {
+		return fmt.Errorf("%q: want a host name before @", v)
+	}
+	if _, _, err := net.SplitHostPort(via); err != nil {
+		return fmt.Errorf("%q: bad tailnet target: %w", v, err)
+	}
+	l.items = append(l.items, httpsOrigin{listen: addr, serverName: serverName, via: via})
+	return nil
+}
+
+// isHostName reports whether s is a DNS name: dot-separated labels of
+// letters, digits and hyphens.
+func isHostName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// allowFromList parses PORT=ADDR: a tailnet source address that an exposed
+// TCP port accepts. A port with entries refuses every other source.
+type allowFromList map[uint16][]netip.Addr
+
+func (a allowFromList) String() string { return fmt.Sprint(map[uint16][]netip.Addr(a)) }
+
+func (a allowFromList) Set(v string) error {
+	port, addr, ok := strings.Cut(v, "=")
+	if !ok {
+		return fmt.Errorf("%q: want PORT=ADDR", v)
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return fmt.Errorf("%q: bad port", v)
+	}
+	ip, err := netip.ParseAddr(addr)
+	if err != nil {
+		return fmt.Errorf("%q: bad address: %w", v, err)
+	}
+	a[uint16(n)] = append(a[uint16(n)], ip.Unmap())
 	return nil
 }
 
@@ -141,6 +253,8 @@ type config struct {
 	udp         forwardList
 	exposeTCP   forwardList
 	exposeUDP   forwardList
+	httpsOrigin httpsOriginList
+	allowFrom   allowFromList
 	exitNode    bool
 	exitPrivate bool
 	subnets     prefixList
@@ -148,7 +262,7 @@ type config struct {
 }
 
 func parseFlags() (config, error) {
-	c := config{tcp: forwardList{allowAddr: true}, udp: forwardList{allowAddr: true}}
+	c := config{tcp: forwardList{allowAddr: true}, udp: forwardList{allowAddr: true}, allowFrom: allowFromList{}}
 	flag.StringVar(&c.dir, "dir", "", "state directory (required)")
 	flag.StringVar(&c.hostname, "hostname", "", "node name in the tailnet (required)")
 	flag.StringVar(&c.authKeyFile, "auth-key-file", "", "auth key for the first login (required; may be absent once enrolled)")
@@ -156,21 +270,36 @@ func parseFlags() (config, error) {
 	flag.Var(&c.udp, "udp", "UDP forward [LOOPBACK:]PORT=TAILNETHOST:PORT (repeatable; default address 127.0.0.1)")
 	flag.Var(&c.exposeTCP, "expose-tcp", "expose tailnet TCP PORT=HOST:PORT (repeatable)")
 	flag.Var(&c.exposeUDP, "expose-udp", "expose tailnet UDP PORT=HOST:PORT (repeatable)")
+	flag.Var(&c.httpsOrigin, "https-origin", "serve HTTP on [LOOPBACK:]PORT, sent as HTTPS to SERVERNAME through TAILNETHOST:PORT, to this account only: [LOOPBACK:]PORT=SERVERNAME@TAILNETHOST:PORT (repeatable; Linux)")
+	flag.Var(c.allowFrom, "allow-from", "accept an exposed TCP PORT only from tailnet ADDR: PORT=ADDR (repeatable)")
 	flag.BoolVar(&c.exitNode, "exit-node", false, "offer this node as an exit node for TCP and UDP, to any address the host reaches")
 	flag.BoolVar(&c.exitPrivate, "exit-node-private-ranges", false, "with -exit-node, carry the IPv4 private ranges (RFC 1918) and the Tailscale ranges of other tailnets too, except the host's own LANs")
 	flag.Var(&c.subnets, "advertise-route", "advertise this subnet route and relay TCP and UDP to it (repeatable); exit nodes do not carry private ranges")
 	flag.BoolVar(&c.verbose, "verbose", false, "log tsnet backend messages")
 	flag.Parse()
-	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
-		return c, errors.New("-dir, -hostname and -auth-key-file are required")
-	}
-	if c.exitPrivate && !c.exitNode {
-		return c, errors.New("-exit-node-private-ranges needs -exit-node")
-	}
 	if flag.NArg() != 0 {
 		return c, fmt.Errorf("unexpected arguments: %v", flag.Args())
 	}
-	return c, nil
+	return c, c.validate()
+}
+
+// validate checks the flags against each other.
+func (c config) validate() error {
+	if c.dir == "" || c.hostname == "" || c.authKeyFile == "" {
+		return errors.New("-dir, -hostname and -auth-key-file are required")
+	}
+	if c.exitPrivate && !c.exitNode {
+		return errors.New("-exit-node-private-ranges needs -exit-node")
+	}
+	for port := range c.allowFrom {
+		if !slices.ContainsFunc(c.exposeTCP.items, func(f forward) bool { return f.listen.Port() == port }) {
+			return fmt.Errorf("-allow-from %d: not an exposed TCP port", port)
+		}
+	}
+	if len(c.httpsOrigin.items) > 0 && runtime.GOOS != "linux" {
+		return errors.New("-https-origin needs Linux: it reads the owner of each connection from /proc/net")
+	}
+	return nil
 }
 
 // readAuthKey returns the key from the file, or "" when the node is already
@@ -254,7 +383,7 @@ func run(c config) error {
 		log.Printf("advertising subnet routes %v (TCP and UDP); the tailnet admin must approve them", []netip.Prefix(c.subnets))
 	}
 
-	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs))
+	errc := make(chan error, len(c.tcp.items)+len(c.udp.items)+len(c.exposeTCP.items)+len(c.exposeUDP.items)*len(st.TailscaleIPs)+len(c.httpsOrigin.items))
 	for _, f := range c.tcp.items {
 		ln, err := net.Listen("tcp", f.listen.String())
 		if err != nil {
@@ -279,8 +408,25 @@ func run(c config) error {
 			return err
 		}
 		defer ln.Close()
-		log.Printf("tailnet tcp :%d -> host %s", f.listen.Port(), f.target)
-		go func() { errc <- serveTCP(ctx, hostDialer{}, ln, f.target) }()
+		var accepted net.Listener = ln
+		if allowed := c.allowFrom[f.listen.Port()]; len(allowed) > 0 {
+			accepted = sourceFilter{Listener: ln, allowed: allowed}
+			log.Printf("tailnet tcp :%d -> host %s, only from %v", f.listen.Port(), f.target, allowed)
+		} else {
+			log.Printf("tailnet tcp :%d -> host %s", f.listen.Port(), f.target)
+		}
+		go func() { errc <- serveTCP(ctx, hostDialer{}, accepted, f.target) }()
+	}
+	for _, o := range c.httpsOrigin.items {
+		ln, err := net.Listen("tcp", o.listen.String())
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		uid := uint32(os.Getuid())
+		log.Printf("https origin %s -> %s through tailnet %s, uid %d only", o.listen, o.serverName, o.via, uid)
+		owned := ownerFilter{Listener: ln, uid: uid, owner: procNetOwner}
+		go func() { errc <- serveHTTPSOrigin(ctx, owned, newHTTPSOrigin(srv, o.serverName, o.via, nil)) }()
 	}
 	for _, f := range c.exposeUDP.items {
 		for _, ip := range st.TailscaleIPs {
@@ -513,3 +659,187 @@ func relayReplies(send func([]byte) error, s *udpSession) {
 		}
 	}
 }
+
+// sourceFilter hands over connections from the allowed tailnet addresses only
+// and closes the others.
+type sourceFilter struct {
+	net.Listener
+	allowed []netip.Addr
+}
+
+func (l sourceFilter) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		src, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+		if err == nil && slices.Contains(l.allowed, src.Addr().Unmap()) {
+			return conn, nil
+		}
+		log.Printf("tailnet tcp %s: refused %s", conn.LocalAddr(), conn.RemoteAddr())
+		conn.Close()
+	}
+}
+
+// ownerFilter hands over a loopback connection only when the connecting
+// socket belongs to uid, as owner reports it, and closes the others.
+type ownerFilter struct {
+	net.Listener
+	uid   uint32
+	owner func(peer, local netip.AddrPort) (uint32, error)
+}
+
+func (l ownerFilter) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		uid, err := connOwner(conn, l.owner)
+		if err == nil && uid == l.uid {
+			return conn, nil
+		}
+		if err != nil {
+			log.Printf("tcp %s: refused %s: %v", conn.LocalAddr(), conn.RemoteAddr(), err)
+		} else {
+			log.Printf("tcp %s: refused %s: uid %d", conn.LocalAddr(), conn.RemoteAddr(), uid)
+		}
+		conn.Close()
+	}
+}
+
+// connOwner returns the owner of the socket at the other end of an accepted
+// loopback connection.
+func connOwner(conn net.Conn, owner func(peer, local netip.AddrPort) (uint32, error)) (uint32, error) {
+	peer, err := netip.ParseAddrPort(conn.RemoteAddr().String())
+	if err != nil {
+		return 0, err
+	}
+	local, err := netip.ParseAddrPort(conn.LocalAddr().String())
+	if err != nil {
+		return 0, err
+	}
+	return owner(netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port()), netip.AddrPortFrom(local.Addr().Unmap(), local.Port()))
+}
+
+// procNetOwner returns the owner of the TCP socket whose own address is peer
+// and whose remote address is local, from /proc/net/tcp or /proc/net/tcp6.
+func procNetOwner(peer, local netip.AddrPort) (uint32, error) {
+	table := "/proc/net/tcp6"
+	if peer.Addr().Is4() {
+		table = "/proc/net/tcp"
+	}
+	f, err := os.Open(table)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	return findSocketOwner(f, peer, local)
+}
+
+// findSocketOwner scans a table in the format of /proc/net/tcp for the socket
+// with the given own and remote addresses and returns its uid. Sockets in
+// TIME_WAIT have no owner and are skipped.
+func findSocketOwner(table io.Reader, self, remote netip.AddrPort) (uint32, error) {
+	wantSelf, wantRemote := procAddr(self), procAddr(remote)
+	sc := bufio.NewScanner(table)
+	for sc.Scan() {
+		// sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...
+		f := strings.Fields(sc.Text())
+		if len(f) < 8 || f[1] != wantSelf || f[2] != wantRemote || f[3] == tcpTimeWait {
+			continue
+		}
+		uid, err := strconv.ParseUint(f[7], 10, 32)
+		if err != nil {
+			return 0, fmt.Errorf("uid %q: %w", f[7], err)
+		}
+		return uint32(uid), nil
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, fmt.Errorf("no socket %s -> %s", self, remote)
+}
+
+// procAddr formats an address as /proc/net/tcp does: the address in 32-bit
+// words as the kernel stores them, printed in host byte order, and the port.
+func procAddr(ap netip.AddrPort) string {
+	b := ap.Addr().AsSlice()
+	var s strings.Builder
+	for i := 0; i < len(b); i += 4 {
+		fmt.Fprintf(&s, "%08X", binary.NativeEndian.Uint32(b[i:i+4]))
+	}
+	fmt.Fprintf(&s, ":%04X", ap.Port())
+	return s.String()
+}
+
+// newHTTPSOrigin returns a handler that sends each request as HTTPS to
+// serverName, over connections that d opens to via. Nil roots selects the
+// system's certificate authorities. Forwarded-for headers are not added.
+func newHTTPSOrigin(d dialer, serverName, via string, roots *x509.CertPool) http.Handler {
+	upstream := &url.URL{Scheme: "https", Host: serverName}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return d.Dial(ctx, "tcp", via)
+		},
+		TLSClientConfig:     &tls.Config{ServerName: serverName, RootCAs: roots, MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(upstream)
+			r.Out.Host = serverName
+		},
+		Transport:     transport,
+		FlushInterval: -1,
+	}
+	return logRequests(proxy)
+}
+
+func serveHTTPSOrigin(ctx context.Context, ln net.Listener, handler http.Handler) error {
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: readHeaderTimeout}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	err := srv.Serve(ln)
+	if ctx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// logRequests logs the method, path, status, size and duration of each
+// request; never headers or bodies.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		log.Printf("%s %s %d %dB %s", r.Method, r.URL.Path, rec.status, rec.bytes, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+// statusRecorder notes the status and size of a response. Unwrap lets the
+// proxy flush the underlying writer.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	n, err := r.ResponseWriter.Write(b)
+	r.bytes += int64(n)
+	return n, err
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

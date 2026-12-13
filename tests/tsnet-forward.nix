@@ -19,6 +19,16 @@ let
           exitNode = true;
           exitNodePrivateRanges = true;
           advertiseRoutes = [ "10.4.0.0/15" "10.224.1.100/32" ];
+          exposeTcp.relay = {
+            port = 8443;
+            target = "192.0.2.10:443";
+            allowFrom = [ "100.64.0.9" "fd7a:115c:a1e0::9" ];
+          };
+          httpsOrigin.api = {
+            listenPort = 28080;
+            serverName = "api.example.test";
+            via = "100.64.0.10:443";
+          };
           shellHosts = {
             alpha-ts = {
               address = "100.64.0.1";
@@ -92,6 +102,11 @@ pkgs.runCommand "tsnet-forward-module" { nativeBuildInputs = [ pkgs.openssh ]; }
   [ "$(grep -cx -- '-advertise-route' "$args")" = 2 ] || fail 'one flag per advertised route'
   [ "$(grep -cx -- '-udp' "$args")" = 40 ] || fail 'two hosts x 20 UDP ports'
   [ "$(grep -cx -- '-expose-udp' "$args")" = 20 ] || fail '20 exposed UDP ports'
+  has '8443=192.0.2.10:443' "$args" 'exposeTcp with allowFrom still exposes the port'
+  has '8443=100.64.0.9' "$args" 'allowFrom must reach the binary'
+  has '8443=fd7a:115c:a1e0::9' "$args" 'every allowed source must reach the binary'
+  [ "$(grep -cx -- '-allow-from' "$args")" = 2 ] || fail 'one flag per allowed source, none for ports without allowFrom'
+  has '127.0.0.1:28080=api.example.test@100.64.0.10:443' "$args" 'httpsOrigin must reach the binary'
 
   # The binary accepts every generated flag: it gets as far as the missing
   # identity, which it checks after parsing.

@@ -8,6 +8,12 @@
 # The node identity persists in stateDir and is created on first start from
 # the auth key in authKeyFile; delete the key file once the node is enrolled.
 #
+# httpsOrigin serves plain HTTP on a loopback port and sends each request as
+# HTTPS to a server name through a tailnet address that leads to it; only
+# processes of this account may connect, as the node's identity is the
+# credential (Linux only). exposeTcp.<name>.allowFrom limits an exposed port
+# to the given tailnet source addresses.
+#
 # Two presets build on the raw forwards for remote shells:
 # - shellHosts: reach tailnet hosts over SSH, Eternal Terminal, tssh (UDP)
 #   and mosh, each on its own loopback address with one port layout
@@ -37,15 +43,48 @@ let
     };
   };
 
-  exposeType = lib.types.submodule {
-    options = {
-      port = lib.mkOption {
-        type = lib.types.port;
-        description = "Port of the node on the tailnet.";
+  exposeOptions = {
+    port = lib.mkOption {
+      type = lib.types.port;
+      description = "Port of the node on the tailnet.";
+    };
+    target = lib.mkOption {
+      type = lib.types.str;
+      description = "HOST:PORT on the host's network to relay to.";
+    };
+  };
+
+  exposeType = lib.types.submodule { options = exposeOptions; };
+
+  exposeTcpType = lib.types.submodule {
+    options = exposeOptions // {
+      allowFrom = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "100.64.0.9" "fd7a:115c:a1e0::9" ];
+        description = "Tailnet addresses the port accepts connections from; empty accepts every node the tailnet policy lets through.";
       };
-      target = lib.mkOption {
+    };
+  };
+
+  httpsOriginType = lib.types.submodule {
+    options = {
+      listenAddress = lib.mkOption {
         type = lib.types.str;
-        description = "HOST:PORT on the host's network to relay to.";
+        default = "127.0.0.1";
+        description = "Loopback address to listen on for plain HTTP.";
+      };
+      listenPort = lib.mkOption {
+        type = lib.types.port;
+        description = "Port on listenAddress.";
+      };
+      serverName = lib.mkOption {
+        type = lib.types.str;
+        description = "Host name the requests go to over HTTPS: the certificate name and the Host header.";
+      };
+      via = lib.mkOption {
+        type = lib.types.str;
+        description = "Tailnet HOST:PORT that leads to serverName's HTTPS port.";
       };
     };
   };
@@ -94,6 +133,10 @@ let
     map (f: "-${flag} ${f.listenAddress}:${toString f.listenPort}=${f.target}") (lib.attrValues forwards);
   exposeArgs = flag: exposed:
     map (e: "-${flag} ${toString e.port}=${e.target}") (lib.attrValues exposed);
+  allowFromArgs = exposed:
+    lib.concatMap (e: map (address: "-allow-from ${toString e.port}=${address}") e.allowFrom) (lib.attrValues exposed);
+  httpsOriginArgs = origins:
+    map (o: "-https-origin ${o.listenAddress}:${toString o.listenPort}=${o.serverName}@${o.via}") (lib.attrValues origins);
 
   shellKnownHosts = pkgs.writeText "known_hosts_tsnet" (lib.concatStrings (lib.mapAttrsToList (alias: h: ''
     ${alias} ${h.hostKey}
@@ -128,9 +171,18 @@ in
       description = "UDP forwards.";
     };
     exposeTcp = lib.mkOption {
-      type = lib.types.attrsOf exposeType;
+      type = lib.types.attrsOf exposeTcpType;
       default = { };
       description = "TCP ports exposed to the tailnet.";
+    };
+    httpsOrigin = lib.mkOption {
+      type = lib.types.attrsOf httpsOriginType;
+      default = { };
+      description = ''
+        Loopback HTTP ports whose requests go as HTTPS to a server name
+        through the tailnet. Only processes of this account may connect.
+        Linux only.
+      '';
     };
     exposeUdp = lib.mkOption {
       type = lib.types.attrsOf exposeType;
@@ -238,7 +290,8 @@ in
             ++ lib.optional cfg.exitNodePrivateRanges "-exit-node-private-ranges"
             ++ map (route: "-advertise-route ${route}") cfg.advertiseRoutes
             ++ forwardArgs "tcp" cfg.tcp ++ forwardArgs "udp" cfg.udp
-            ++ exposeArgs "expose-tcp" cfg.exposeTcp ++ exposeArgs "expose-udp" cfg.exposeUdp);
+            ++ exposeArgs "expose-tcp" cfg.exposeTcp ++ exposeArgs "expose-udp" cfg.exposeUdp
+            ++ allowFromArgs cfg.exposeTcp ++ httpsOriginArgs cfg.httpsOrigin);
           Restart = "on-failure";
           RestartSec = 10;
           UMask = "0077";
