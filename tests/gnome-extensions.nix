@@ -8,6 +8,9 @@ let
     gnome-shell-extension-classic-app-switcher = final.callPackage ../pkg/classic-app-switcher {
       src = inputs.classic-app-switcher;
     };
+    gnome-shell-extension-dash-it = final.callPackage ../pkg/dash-it {
+      src = inputs.dash-it;
+    };
   });
   policyWithPackages = selectedPkgs: settings: (lib.evalModules {
     modules = [
@@ -29,6 +32,16 @@ let
     };
   })) { vicinae.enable = false; };
   current = policy { classic-app-switcher.enable = true; };
+  dashIt = extensionPkgs.gnome-shell-extension-dash-it;
+  incompatibleDash = policyWithPackages (extensionPkgs // {
+    gnome-shell-extension-dash-it = dashIt // { shellVersions = [ ]; };
+  }) { dash-it.enable = true; };
+  dashPath = "org/gnome/shell/extensions/dash-it";
+  dashPreset = withDock: policy {
+    dash-it = { enable = true; mac-like-config.enable = true; };
+    dash-to-dock.enable = withDock;
+  };
+  dashUnmanaged = policy { dash-it = { enable = true; mac-like-config.enable = false; }; };
   disabledCaffeine = policy { caffeine.enable = false; };
   gestures = policy {
     touchpad-gesture-customization = { enable = true; remap-3-to-4 = true; };
@@ -83,6 +96,7 @@ let
         enable = true;
         extensions = {
           classic-app-switcher.enable = true;
+          dash-it.enable = true;
           run-or-raise.enable = true;
           extraPackages = [ extra ];
           extraEnabledExtensions = [ "distribution-extension@example.org" ];
@@ -94,6 +108,9 @@ let
   hibernateCheck = import ./gnome-hibernate.nix { pkgs = extensionPkgs; };
   runtimeCheck = import ./gnome-extension-runtime.nix {
     inherit pkgs inputs;
+    dashIt = find selected dashIt.extensionUuid;
+    dashToDock = find dock extensionPkgs.gnomeExtensions.dash-to-dock.extensionUuid;
+    classicSwitcher = extensionPkgs.gnome-shell-extension-classic-app-switcher;
     touchpadGestures = extensionPkgs.gnome-shell-extension-touchpad-gesture-customization-app-expose;
   };
   disabledHome = (home { }).config;
@@ -140,6 +157,18 @@ assert lib.assertMsg (builtins.deepSeq (map (package: package.drvPath) disabledL
   "Disabled extension packages must remain unevaluated";
 assert lib.assertMsg (!(builtins.elem extensionPkgs.gnomeExtensions.caffeine.extensionUuid (uuids disabledCaffeine)))
   "Disabled extensions must not be enabled";
+assert lib.assertMsg (builtins.elem dashIt.extensionUuid (uuids selected) && !(builtins.elem dashIt.extensionUuid (uuids current)))
+  "Dash It! activation must be independent of Classic App Switcher";
+assert lib.assertMsg (!(builtins.tryEval (builtins.deepSeq (uuids incompatibleDash) true)).success)
+  "Dash It! must reject a Shell version not declared by the selected package";
+assert lib.assertMsg (!(builtins.hasAttr dashPath current.dconfSettings)
+  && !(builtins.hasAttr dashPath dashUnmanaged.dconfSettings)
+  && builtins.elem dashIt.extensionUuid (uuids dashUnmanaged))
+  "Disabling the Dash It! preset must leave preferences unmanaged without disabling the extension";
+assert lib.assertMsg ((dashPreset false).dconfSettings.${dashPath}.show-trash
+  && !(dashPreset true).dconfSettings.${dashPath}.show-trash
+  && !(dashPreset true).dconfSettings.${dashPath}.show-volumes)
+  "Dash It! must leave Trash and drive shortcuts to Dash to Dock when present";
 assert lib.assertMsg (gestures.dconfSettings."org/gnome/shell/extensions/touchpad-gesture-customization".vertical-swipe-3-fingers-gesture == "NONE")
   "Touchpad remapping must preserve the 3-finger drag setting";
 assert lib.assertMsg (dock.dconfSettings."org/gnome/shell/extensions/dash-to-dock".click-action == "focus-or-appspread")

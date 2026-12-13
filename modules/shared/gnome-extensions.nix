@@ -44,6 +44,11 @@ let
     lib.optional cfg.${extension.name}.enable (packageForShell extension.package)
   ) catalog
   ++ lib.optional cfg.classic-app-switcher.enable pkgs.gnome-shell-extension-classic-app-switcher
+  ++ lib.optional cfg.dash-it.enable (
+    assert lib.assertMsg (builtins.elem cfg.shellVersion pkgs.gnome-shell-extension-dash-it.shellVersions)
+      "Dash It! does not declare support for GNOME Shell ${cfg.shellVersion}";
+    pkgs.gnome-shell-extension-dash-it
+  )
   ++ lib.optional cfg.touchpad-gesture-customization.enable pkgs.gnome-shell-extension-touchpad-gesture-customization-app-expose
   ++ lib.optional cfg.refresh-extensions.enable (
     assert lib.assertMsg (cfg.shellVersion == "51") "Refresh Extensions supports GNOME Shell 51 only";
@@ -108,6 +113,10 @@ in
       mac-like-config.enable = lib.mkEnableOption "mac-like options for classic-app-switcher" // { default = true; };
       extra-hotkeys.enable = lib.mkEnableOption "hide-others / show-all-apps hotkeys for classic-app-switcher" // { default = true; };
     };
+    dash-it = {
+      enable = lib.mkEnableOption "Dash It! — move minimized windows from Overview to the Dash";
+      mac-like-config.enable = lib.mkEnableOption "mac-like shortcuts for Dash It!" // { default = true; };
+    };
     touchpad-gesture-customization = {
       enable = lib.mkEnableOption "Touchpad Gesture Customization — remap touchpad gestures" // { default = defaults.touchpadGestures; };
       remap-3-to-4 = lib.mkEnableOption "remap GNOME's 3-finger gestures to 4-finger (frees 3-finger for drag)" // { default = defaults.touchpadGestures; };
@@ -158,6 +167,13 @@ in
         transparency-mode = "FIXED";
         running-indicator-style = "DOTS";
         show-apps-always-in-the-edge = true;
+      };
+    } // lib.optionalAttrs (cfg.dash-it.enable && cfg.dash-it.mac-like-config.enable) {
+      "org/gnome/shell/extensions/dash-it" = {
+        show-folder = true;
+        show-trash = !cfg.dash-to-dock.enable;
+      } // lib.optionalAttrs cfg.dash-to-dock.enable {
+        show-volumes = false;
       };
     } // lib.optionalAttrs (cfg.classic-app-switcher.enable && cfg.classic-app-switcher.mac-like-config.enable) {
       "org/gnome/shell/extensions/classic-app-switcher" = import ../../lib/gnome-classic-app-switcher.nix {

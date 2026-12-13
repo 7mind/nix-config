@@ -1,4 +1,4 @@
-{ pkgs, inputs, touchpadGestures }:
+{ pkgs, inputs, touchpadGestures, classicSwitcher, dashIt, dashToDock }:
 let
   extensionPkgs = (pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
     .extend (import ../pkg/gsconnect/overlay.nix);
@@ -37,12 +37,21 @@ pkgs.runCommand "gnome-extension-runtime" {
     ${calendar}/share/gnome-shell/extensions/${calendar.extensionUuid}/extension.js \
     ${gsconnect}/share/gnome-shell/extensions/${gsconnect.extensionUuid}/shell/tooltip.js \
     ${waveform}/share/gnome-shell/extensions/${waveform.extensionUuid}/extension.js
-  # The Nix sandbox has no /run/opengl-driver for GLVND to discover.
-  __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json \
-    timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
-    bash ${./touchpad-gesture-startup.sh} ${pkgs.gnome-shell} \
-    ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
-    ${touchpadGestures}/share/gnome-shell/extensions/${touchpadGestures.extensionUuid}
+  dash=${dashIt}/share/gnome-shell/extensions/${dashIt.extensionUuid}
+  export dock=${dashToDock}/share/gnome-shell/extensions/${dashToDock.extensionUuid}
+  check_startup() {
+    # The Nix sandbox has no /run/opengl-driver for GLVND to discover.
+    __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json \
+      timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
+      bash ${./touchpad-gesture-startup.sh} ${pkgs.gnome-shell} \
+      ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
+      ${classicSwitcher}/share/gnome-shell/extensions/${classicSwitcher.extensionUuid} \
+      ${touchpadGestures}/share/gnome-shell/extensions/${touchpadGestures.extensionUuid} \
+      ${pkgs.gtk4.dev}/bin/gtk4-demo ${./dash-it-probe.js} "$@"
+  }
+  check_startup "$dash"
+  check_startup "$dock" "$dash"
+  check_startup "$dash" "$dock"
   cmp ${waveformLegacy}/share/gnome-shell/extensions/${waveformLegacy.extensionUuid}/extension.js \
     ${waveformLegacy.src}/extension.js
   echo "PASS Waveform Shell 49 artifact: upstream extension.js unchanged"

@@ -240,6 +240,22 @@
         "type": "github"
       }
     },
+    "dash-it": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797210175,
+        "narHash": "sha256-e1x5DCHlmz0B1aU2PryhaCe9aIYasSKDeJKZrk79yZg=",
+        "owner": "neko-kai",
+        "repo": "dash-it",
+        "rev": "ffe8dd50a642e01a90db5496dd36284634e89145",
+        "type": "github"
+      },
+      "original": {
+        "owner": "neko-kai",
+        "repo": "dash-it",
+        "type": "github"
+      }
+    },
     "devshell": {
       "inputs": {
         "nixpkgs": [
@@ -1242,6 +1258,7 @@
         "classic-app-switcher": "classic-app-switcher",
         "crane": "crane",
         "darwin": "darwin",
+        "dash-it": "dash-it",
         "f4": "f4",
         "flake-utils": "flake-utils_2",
         "fractal": "fractal",

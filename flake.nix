@@ -118,6 +118,11 @@
       flake = false;
     };
 
+    dash-it = {
+      url = "github:neko-kai/dash-it";
+      flake = false;
+    };
+
     touchpad-gesture-customization-app-expose = {
       url = "github:7mind/touchpad-gesture-customization-app-expose";
       inputs.nixpkgs.follows = "nixpkgs";

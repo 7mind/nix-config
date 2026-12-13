@@ -97,6 +97,12 @@
               src = inputs.classic-app-switcher;
             };
 
+        gnome-shell-extension-dash-it =
+          pkgs.callPackage "${cfg-meta.paths.pkg}/dash-it/default.nix"
+            {
+              src = inputs.dash-it;
+            };
+
         menlo = pkgs.callPackage "${cfg-meta.paths.pkg}/menlo/menlo.nix" { };
 
         extract-initrd = pkgs.callPackage "${cfg-meta.paths.pkg}/extract-initrd/default.nix" { };
