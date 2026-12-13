@@ -722,11 +722,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797099383,
-        "narHash": "sha256-NduO7oYX8k0P2qmbppB1VaEq73SkbtH4O4TMkk+c8+o=",
+        "lastModified": 1797163922,
+        "narHash": "sha256-J+I2xxR+vrjSlj9KS7LyXzNEFLrTWV6oXpiCI9V+QXg=",
         "owner": "pshirshov",
         "repo": "mqtt-controller",
-        "rev": "4dad991d852f09495ca42c3d1d10bed83ae55936",
+        "rev": "2b3cbd101280c2ad40acc984a3359aeab1c0d2ce",
         "type": "github"
       },
       "original": {
@@ -1102,11 +1102,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1797160097,
-        "narHash": "sha256-KXNQ/xC1Ld3+NzPYJodfP7f6UoX3yxXc+a3Mk8jbtVY=",
+        "lastModified": 1797162708,
+        "narHash": "sha256-cHuivOSBpUy9fsiOQctrZqyuF44fSNQHymUymI5sS1Y=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "db067f2f6425d48cea97e788f7dba7819b469615",
+        "rev": "a1aaf5e0092d6a8a52f76e9d60fdef9df51caf80",
         "type": "github"
       },
       "original": {
