@@ -722,11 +722,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797168440,
-        "narHash": "sha256-pytM+gLHGzxTl2T7MOhjUnCMGFfqYGft2pmuwgiG6F8=",
+        "lastModified": 1797183095,
+        "narHash": "sha256-VeGuV3zdQWEsFmloiH/O6ncbTPxutg3+T775Vu89bOI=",
         "owner": "pshirshov",
         "repo": "mqtt-controller",
-        "rev": "57fd539eb6fb25d079f2a1730580cac809b1a9a0",
+        "rev": "ecc1bda90670316d4bf9554bd6c19343f734e37a",
         "type": "github"
       },
       "original": {
