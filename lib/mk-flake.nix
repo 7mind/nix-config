@@ -216,6 +216,7 @@ in
             nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
             nslaunch-wireguard = import ../tests/nslaunch-wireguard.nix { inherit pkgs; };
             nslaunch-permissions = import ../tests/nslaunch-permissions.nix { inherit pkgs; };
+            nslaunch-dynamic = import ../tests/nslaunch-dynamic.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };
@@ -228,14 +229,20 @@ in
               cp ${../pkg/nslaunch/chromium-profile-migrate.py} pkg/nslaunch/chromium-profile-migrate.py
               cp ${../pkg/nslaunch/netbird-network-policy.py} pkg/nslaunch/netbird-network-policy.py
               cp ${../pkg/nslaunch/tailscale-control.py} pkg/nslaunch/tailscale-control.py
+              cp ${../pkg/nslaunch/dynamicd.py} pkg/nslaunch/dynamicd.py
+              cp ${../pkg/nslaunch/nslaunch_state.py} pkg/nslaunch/nslaunch_state.py
+              cp ${../pkg/nslaunch/nslaunch_status.py} pkg/nslaunch/nslaunch_status.py
+              cp ${../pkg/nslaunch/manager.py} pkg/nslaunch/manager.py
               cp ${../tests/brave-profile-ca-managed-test.py} tests/brave-profile-ca-managed-test.py
               cp ${../tests/brave-profile-migrate-test.py} tests/brave-profile-migrate-test.py
               cp ${../tests/netbird-network-policy-test.py} tests/netbird-network-policy-test.py
               cp ${../tests/nslaunch-tailscale-control-test.py} tests/nslaunch-tailscale-control-test.py
+              cp ${../tests/nslaunch-dynamic-test.py} tests/nslaunch-dynamic-test.py
               python3 tests/brave-profile-ca-managed-test.py
               python3 tests/brave-profile-migrate-test.py
               python3 tests/netbird-network-policy-test.py
               python3 tests/nslaunch-tailscale-control-test.py
+              python3 tests/nslaunch-dynamic-test.py
               touch "$out"
             '';
             brave-netbird = import ../tests/brave-netbird.nix { inherit pkgs; resolved = false; };

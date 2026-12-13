@@ -103,9 +103,43 @@ Use `sudo nsmaint nb PROFILE status|login|apply-exit` for NetBird. Open interact
 
 `nsmaint` targets the profile's daemon socket. In contrast, the network-only command `nslaunch ts work tailscale status` uses the Tailscale CLI's default socket and can query the host daemon. The configured exit is applied when no exit is selected; an enrolled profile's runtime selection persists until replaced, or until an administrator runs `apply-exit` to restore the declared default. The namespaced daemon may report a read-only DNS warning; applications use its Quad100 resolver instead.
 
-GNOME shows Brave and configured apps in the top panel while they run, one icon per app, profile, and VPN backend. Click to bring the app's window forward, minimize it if it's already in front, or restore it if it's minimized. An app with no window stays listed; clicking its icon reopens it only if `gnomeReopenHidden = true`. Enable that only for apps like Slack that reopen their running instance on repeat launch. App icons disappear when the apps quit. Set `trayColor = "#RRGGBB"` on a profile to add coloured backgrounds. For a declared app, set `gnomeRestoreIcon = false` to hide its panel icon, or `gnomeShowIconWhileVisible = false` to hide it while it has only unminimized windows.
+GNOME shows Brave and configured apps in the top panel while they run, one icon per app, profile, and VPN backend. Left-click to bring the app's window forward, minimize it if it's already in front, or restore it if it's minimized. Right-click an icon to open a context menu displaying the app name, sandbox name, and VPN backend, with **Show** (or **Reopen**), **Hide**, **Manage "<sandbox>"…**, and **Quit**. An app with no window stays listed; clicking its icon reopens it only if `gnomeReopenHidden = true`. Enable that only for apps like Slack that reopen their running instance on repeat launch. App icons disappear when the apps quit. Set `trayColor = "#RRGGBB"` on a profile (or choose a colour in the Sandbox Manager for dynamic sandboxes) to add coloured backgrounds. For a declared app, set `gnomeRestoreIcon = false` to hide its panel icon, or `gnomeShowIconWhileVisible = false` to hide it while it has only unminimized windows.
 
-Open **Quick Settings → Sandboxes** to launch a stopped app, bring a running app forward, or control each profile's Tailscale connection. **Reconnect** brings the sandbox’s Tailscale connection down and back up without changing its enrollment or exit selection. **Connect** is available if it is stopped. Apps stay open, with no fallback to the host uplink. The menu never changes the host Tailscale client. First-time enrollment still uses `nsmaint … login` or `enroll`.
+Click **Quick Settings → Sandboxes** to open or focus the standalone GTK4/Libadwaita **Sandboxes** manager (`nslaunch-manager`), or click its chevron arrow for a compact quick-launch menu listing running and stopped apps alongside **Open Sandbox Manager…** and **New Dynamic Sandbox…**. Inside the Sandbox Manager, monitor all declarative and dynamic sandboxes, launch or stop applications, control Tailscale (connect, reconnect, disconnect, interactive sign-in for dynamic sandboxes, searchable exit-node picker) and NordVPN WireGuard exits (searchable country picker + **Find Working Exit**), and create, configure, or destroy dynamic sandboxes.
+
+## Dynamic sandboxes
+
+Enable `smind.nslaunch.dynamic` and populate `smind.nslaunch.appCatalog` to let authorized desktop users create and destroy sandboxes dynamically without editing NixOS configuration:
+
+```nix
+smind.nslaunch.appCatalog.ghostty = {
+  package = pkgs.ghostty;
+  name = "Ghostty";
+  icon = "com.mitchellh.ghostty";
+};
+smind.nslaunch.dynamic = {
+  enable = true;
+  users = [ "desktop" ];
+  ts = { defaultExitNode = "work-exit"; }; # optional authKeyFile; otherwise sign in interactively in the UI
+  wg = {
+    privateKeyFile = "/run/agenix/nord-wireguard";
+    address = "10.5.0.2/32";
+    dns = "103.86.96.100";
+    peerPublicKey = "<base64 peer key>";
+    peerEndpoints = [ "192.0.2.1:51820" ];
+    nordvpn = true;
+  };
+};
+```
+
+Each dynamic sandbox receives its own network namespace, slot (default range `32`–`63`), and independent VPN tunnel (`tailscaled` via `nslaunch-dyn-tailscaled@<name>.service` or WireGuard via `nslaunch-dynamicd.service`). Root-owned VPN state persists in `/var/lib/nslaunch-dynamic/sandboxes.json` and is restored on boot; user-owned presentation and app settings (colour, enabled catalog apps, per-app permissions) live in `$XDG_CONFIG_HOME/nslaunch/sandboxes.json`, and generated `.desktop` launchers are synced to `$XDG_DATA_HOME/applications/`. Declarative NixOS profiles remain marked as static and cannot be destroyed from the desktop UI. Destroying a dynamic sandbox stops its running apps, tears down its network namespace and VPN (calling `tailscale logout` for Tailscale sandboxes), removes its `.desktop` files, and optionally deletes `$XDG_DATA_HOME/nslaunch/profiles/<name>` when requested.
+
+```bash
+nsmaint dynamic list
+nsmaint dynamic create --name research --backend wg --color '#9141AC' --apps-json '{"brave":{"enabled":true}}'
+nsmaint dynamic update --name research --color '#3584E4'
+nsmaint dynamic destroy --name research [--delete-data]
+```
 
 ### WireGuard exits
 

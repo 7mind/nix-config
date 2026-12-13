@@ -71,15 +71,13 @@ for ((try=0; try<60; try++)); do
                 if [[ -f "$NSLAUNCH_TEST_LOG.result" && -e $NSLAUNCH_TEST_RESTORED ]]; then
                     tail -n 40 "$NSLAUNCH_TEST_LOG.result"
                     grep -Fqx 'ok' "$NSLAUNCH_TEST_LOG.result" || break
-                    grep -Fqx 'ts work desktop status' "$NSLAUNCH_TEST_LOG"
                     grep -Fqx 'desktop-profiles' "$NSLAUNCH_TEST_LOG"
-                    if grep -Fq 'wg manual desktop' "$NSLAUNCH_TEST_LOG"; then
-                        echo 'Unexpected desktop backend call for plain WireGuard' >&2
-                        break
+                    grep -Fqx 'catalog' "$NSLAUNCH_TEST_LOG"
+                    grep -Fqx 'manager: open' "$NSLAUNCH_TEST_LOG"
+                    grep -Fqx 'manager: --new' "$NSLAUNCH_TEST_LOG"
+                    if [[ $NSLAUNCH_TEST_KEEP_ICON == true ]]; then
+                        grep -Fqx 'manager: --sandbox work' "$NSLAUNCH_TEST_LOG"
                     fi
-                    diff -u <(printf '%s\n' 'wg travel desktop select-working-exit fr'{,}) \
-                        <(grep 'desktop select-working-exit' "$NSLAUNCH_TEST_LOG")
-                    test "$(grep -Fxc 'ts work desktop reconnect' "$NSLAUNCH_TEST_LOG")" -eq 1
                     test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
                     test "$(grep -Fxc 'launch: wg travel brave' "$NSLAUNCH_TEST_LOG")" -eq 1
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
@@ -87,7 +85,7 @@ for ((try=0; try<60; try++)); do
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then
                         break
                     fi
-                    echo 'Panel focus/minimize/restore, Quick Settings app launch and NordVPN flag selection passed'
+                    echo 'Panel focus/minimize/restore, right-click menu, hybrid Quick Settings tile and compact launcher passed'
                     exit 0
                 fi ;;
             *"'state': <3.0>"*"'error': <''>"*) ;;

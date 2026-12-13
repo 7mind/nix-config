@@ -18,6 +18,18 @@ function checkColor(panel) {
         throw new Error('restore icon is missing its coloured circle');
 }
 
+function collectLabels(actor, out = []) {
+    if (actor instanceof St.Label && actor.text)
+        out.push(actor.text);
+    for (const child of actor.get_children?.() ?? [])
+        collectLabels(child, out);
+    return out;
+}
+
+function menuItemByLabel(menu, text) {
+    return menu._getMenuItems().find(item => item.label?.text === text) ?? null;
+}
+
 export default class RestoreFixture extends Extension {
     enable() {
         const persistent = GLib.getenv('NSLAUNCH_TEST_KEEP_ICON') === 'true';
@@ -55,9 +67,38 @@ export default class RestoreFixture extends Extension {
             } else if (phase === 'raising' && global.display.focus_window === matched) {
                 if (!icon || matched.minimized)
                     throw new Error('nslaunch lost its persistent icon while raising a visible window');
+                // Exercise right-click context menu: verify header, Hide, Show, Manage
+                icon.get_first_child().emit('clicked', Clutter.BUTTON_SECONDARY);
+                if (!icon.menu.isOpen)
+                    throw new Error('right-clicking the tray icon did not open its context menu');
+                const labels = collectLabels(icon.menu.box);
+                if (!labels.includes('Slack') || !labels.some(l => l.includes('work') && l.includes('Tailscale')))
+                    throw new Error(`context menu missing app/sandbox header: ${JSON.stringify(labels)}`);
+                const hideItem = menuItemByLabel(icon.menu, 'Hide');
+                const manageItem = menuItemByLabel(icon.menu, 'Manage "work"…');
+                if (!hideItem?.sensitive || !manageItem?.sensitive)
+                    throw new Error('Hide or Manage menu item missing/insensitive while window is visible');
+                manageItem.activate(null);
+                // Reopen right-click menu and trigger Hide
+                icon.get_first_child().emit('clicked', Clutter.BUTTON_SECONDARY);
+                menuItemByLabel(icon.menu, 'Hide').activate(null);
+                focusDeadline = GLib.get_monotonic_time() + 2 * GLib.USEC_PER_SEC;
+                phase = 'context-hiding';
+            } else if (phase === 'context-hiding' && matched.minimized) {
+                icon.get_first_child().emit('clicked', Clutter.BUTTON_SECONDARY);
+                const hideItem = menuItemByLabel(icon.menu, 'Hide');
+                const showItem = menuItemByLabel(icon.menu, 'Show');
+                if (hideItem.sensitive || !showItem?.sensitive)
+                    throw new Error('context menu Show/Hide sensitivity wrong while minimized');
+                showItem.activate(null);
+                focusDeadline = GLib.get_monotonic_time() + 2 * GLib.USEC_PER_SEC;
+                phase = 'context-showing';
+            } else if (phase === 'context-showing' && !matched.minimized && global.display.focus_window === matched) {
                 icon.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
                 focusDeadline = GLib.get_monotonic_time() + 2 * GLib.USEC_PER_SEC;
                 phase = 'minimizing';
+            } else if ((phase === 'context-hiding' || phase === 'context-showing') && GLib.get_monotonic_time() > focusDeadline) {
+                throw new Error(`context menu action timed out in phase ${phase}`);
             } else if (phase === 'minimizing' && matched.minimized) {
                 if (ordinary.minimized)
                     throw new Error('nslaunch minimized the unrelated window');

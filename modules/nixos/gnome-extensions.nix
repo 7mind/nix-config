@@ -19,9 +19,9 @@ let
   hibernateExtensionPatched = patchGnomeExtension (pkgs.callPackage ../../pkg/hibernate-status-button { });
 
   ghosttyCfg = config.smind.desktop.gnome.ghostty-toggle;
-  nslaunchEnabled = (config.smind.nslaunch.profiles or { }) != { };
+  nslaunchEnabled = (config.smind.nslaunch.profiles or { }) != { } || (config.smind.nslaunch.dynamic.enable or false);
   nslaunchExtension = pkgs.callPackage ../../pkg/nslaunch/gnome {
-    inherit (config.system.build) nsmaint nslaunch;
+    inherit (config.system.build) nsmaint nslaunch nslaunchManager;
   };
 
   extensions = extCfg.packages;

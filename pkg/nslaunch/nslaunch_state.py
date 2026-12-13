@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""User-side state, catalog, XDG persistence, and desktop launcher management for nslaunch."""
+
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import sys
+import tempfile
+
+
+COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
+BACKEND_LABELS = {"ts": "Tailscale", "wg": "WireGuard", "nb": "NetBird"}
+DEFAULT_PALETTE = [
+    "#3584E4",  # Blue
+    "#26A269",  # Green
+    "#E66100",  # Orange
+    "#9141AC",  # Purple
+    "#C01C28",  # Red
+    "#2EC27E",  # Teal
+    "#E5A50A",  # Yellow
+    "#63452C",  # Brown
+]
+
+
+def _load_sibling(module_name: str, filename: str):
+    path = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load sibling module {filename}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def xdg_dir(env_name: str, fallback_rel: str) -> Path:
+    raw = os.environ.get(env_name, "")
+    if raw.startswith("/"):
+        return Path(raw)
+    home = os.environ.get("HOME", "")
+    if not home.startswith("/"):
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    return Path(home) / fallback_rel
+
+
+def xdg_config_path() -> Path:
+    return xdg_dir("XDG_CONFIG_HOME", ".config") / "nslaunch" / "sandboxes.json"
+
+
+def xdg_data_root() -> Path:
+    return xdg_dir("XDG_DATA_HOME", ".local/share") / "nslaunch"
+
+
+def xdg_applications_dir() -> Path:
+    return xdg_dir("XDG_DATA_HOME", ".local/share") / "applications"
+
+
+def atomic_write_text(path: Path, text: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+            staging = Path(tmp.name)
+            os.chmod(tmp.fileno(), mode)
+            tmp.write(text)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        staging.replace(path)
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+
+
+def load_manifest(manifest_path: Path) -> dict:
+    return json.loads(manifest_path.read_text())
+
+
+def current_username() -> str:
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def load_xdg_state(path: Path | None = None) -> dict:
+    target = path or xdg_config_path()
+    try:
+        data = json.loads(target.read_text())
+    except FileNotFoundError:
+        return {"version": 1, "sandboxes": {}}
+    except (OSError, ValueError):
+        return {"version": 1, "sandboxes": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("sandboxes"), dict):
+        return {"version": 1, "sandboxes": {}}
+    return {"version": 1, "sandboxes": dict(data["sandboxes"])}
+
+
+def save_xdg_state(state: dict, path: Path | None = None) -> None:
+    target = path or xdg_config_path()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    atomic_write_text(target, json.dumps({"version": 1, "sandboxes": state.get("sandboxes", {})}, indent=2) + "\n", 0o600)
+
+
+def validate_color(color: str | None) -> str | None:
+    if color is None or color == "":
+        return None
+    if not isinstance(color, str) or not COLOR_PATTERN.fullmatch(color):
+        raise ValueError("Tray color must be #RRGGBB")
+    return color.upper()
+
+
+def normalize_permissions(raw: dict | None, defaults: dict) -> dict:
+    perms = raw if isinstance(raw, dict) else {}
+    downloads = perms.get("downloads", defaults.get("downloads"))
+    if downloads is not None:
+        if not isinstance(downloads, str) or not downloads.startswith("/"):
+            raise ValueError("Shared Downloads path must be an absolute path")
+    return {
+        "audio": bool(perms.get("audio", defaults.get("audio", False))),
+        "camera": bool(perms.get("camera", defaults.get("camera", False))),
+        "downloads": downloads,
+    }
+
+
+def normalize_apps_config(raw_apps: dict | None, catalog: dict) -> dict:
+    """Validate and normalize a dynamic sandbox's apps map against the host app catalog."""
+    if raw_apps is None:
+        brave_defaults = catalog.get("brave", {}).get("defaultPermissions", {})
+        return {
+            "brave": {
+                "enabled": True,
+                "permissions": normalize_permissions(None, brave_defaults),
+            }
+        }
+    if not isinstance(raw_apps, dict):
+        raise ValueError("apps configuration must be an object")
+    result = {}
+    for app_id, entry in raw_apps.items():
+        if app_id not in catalog:
+            raise ValueError(f"Unknown catalog application: {app_id!r}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid configuration for application {app_id!r}")
+        defaults = catalog[app_id].get("defaultPermissions", {})
+        result[app_id] = {
+            "enabled": bool(entry.get("enabled", True)),
+            "permissions": normalize_permissions(entry.get("permissions"), defaults),
+        }
+    return result
+
+
+def query_dynamicd(manifest: dict, request: dict, *, long_timeout: bool = False) -> dict:
+    dynamic_cfg = manifest.get("dynamic") or {}
+    if not dynamic_cfg.get("enabled"):
+        return {"error": "Dynamic sandboxes are not enabled on this host"}
+    socket_path = dynamic_cfg.get("socketPath")
+    if not socket_path:
+        return {"error": "Dynamic sandbox socket is not configured"}
+    dyn_mod = _load_sibling("nslaunch_dynamicd", "dynamicd.py")
+    timeout = dyn_mod.SEARCH_REPLY_TIMEOUT if long_timeout else dyn_mod.DEFAULT_REPLY_TIMEOUT
+    try:
+        return dyn_mod.exchange(socket_path, request, timeout=timeout)
+    except (OSError, ValueError, dyn_mod.DynamicError) as error:
+        return {"error": str(error) if isinstance(error, dyn_mod.DynamicError) else "Dynamic sandbox service is unavailable"}
+
+
+def list_live_dynamic(manifest: dict) -> list[dict]:
+    dynamic_cfg = manifest.get("dynamic") or {}
+    user = current_username()
+    if not dynamic_cfg.get("enabled") or user not in dynamic_cfg.get("users", []):
+        return []
+    reply = query_dynamicd(manifest, {"operation": "list"})
+    if "error" in reply:
+        return []
+    sandboxes = reply.get("sandboxes")
+    return sandboxes if isinstance(sandboxes, list) else []
+
+
+def desktop_file_name(backend: str, profile: str, app_id: str) -> str:
+    return f"nslaunch-dyn-{backend}-{profile}-{app_id}.desktop"
+
+
+def sync_desktop_files(manifest: dict, live_dynamic: list[dict], xdg_state: dict,
+                       apps_dir: Path | None = None) -> None:
+    target_dir = apps_dir or xdg_applications_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    catalog = manifest.get("appCatalog") or {}
+    launch_bin = manifest.get("launchBin") or "nslaunch"
+    expected: set[str] = set()
+
+    for record in live_dynamic:
+        name = record["name"]
+        backend = record["backend"]
+        backend_label = "NordVPN" if record.get("nordvpn") else BACKEND_LABELS.get(backend, backend.upper())
+        entry = (xdg_state.get("sandboxes") or {}).get(name) or {}
+        apps_cfg = entry.get("apps")
+        try:
+            normalized = normalize_apps_config(apps_cfg, catalog)
+        except ValueError:
+            normalized = normalize_apps_config(None, catalog)
+
+        for app_id, app_state in normalized.items():
+            if not app_state.get("enabled"):
+                continue
+            spec = catalog.get(app_id)
+            if not spec:
+                continue
+            filename = desktop_file_name(backend, name, app_id)
+            expected.add(filename)
+            lines = [
+                "[Desktop Entry]",
+                "Type=Application",
+                f"Name={spec['name']} — {name} ({backend_label})",
+                f"Exec={launch_bin} {backend} {name} {app_id} %U",
+                f"Icon={spec['icon']}",
+                "Terminal=false",
+            ]
+            if app_id == "brave":
+                wm_class = f"brave-{backend}-{name}"
+                lines.append("GenericName=Isolated web browser")
+                lines.append("Categories=Network;WebBrowser;")
+                lines.append(f"StartupWMClass={wm_class}")
+            if spec.get("mimeTypes"):
+                lines.append("MimeType=" + ";".join(spec["mimeTypes"]) + ";")
+            lines.append("X-Nslaunch-Source=dynamic")
+            lines.append(f"X-Nslaunch-Sandbox={name}")
+            atomic_write_text(target_dir / filename, "\n".join(lines) + "\n", 0o644)
+
+    for existing in target_dir.glob("nslaunch-dyn-*.desktop"):
+        if existing.name not in expected:
+            existing.unlink(missing_ok=True)
+
+
+def build_desktop_profiles(manifest: dict, live_dynamic: list[dict] | None = None,
+                           xdg_state: dict | None = None) -> list[dict]:
+    user = current_username()
+    catalog = manifest.get("appCatalog") or {}
+    profiles = []
+
+    for prof in manifest.get("declarativeProfiles") or []:
+        if prof.get("user") != user:
+            continue
+        item = dict(prof)
+        item["source"] = "declarative"
+        profiles.append(item)
+
+    dyn_list = live_dynamic if live_dynamic is not None else list_live_dynamic(manifest)
+    state = xdg_state if xdg_state is not None else load_xdg_state()
+    saved = state.get("sandboxes") or {}
+
+    for record in dyn_list:
+        name = record["name"]
+        backend = record["backend"]
+        meta = saved.get(name) or {}
+        try:
+            tray_color = validate_color(meta.get("trayColor"))
+        except ValueError:
+            tray_color = None
+        try:
+            apps_cfg = normalize_apps_config(meta.get("apps"), catalog)
+        except ValueError:
+            apps_cfg = normalize_apps_config(None, catalog)
+
+        apps_list = []
+        for app_id, app_state in apps_cfg.items():
+            if not app_state.get("enabled"):
+                continue
+            spec = catalog.get(app_id)
+            if not spec:
+                continue
+            apps_list.append({
+                "profile": name,
+                "backend": backend,
+                "appId": app_id,
+                "app": spec["name"],
+                "icon": spec["icon"],
+                "permissions": app_state["permissions"],
+                "trayColor": tray_color,
+            })
+        profiles.append({
+            "name": name,
+            "user": user,
+            "source": "dynamic",
+            "namespace": record["namespace"],
+            "slot": record["slot"],
+            "trayColor": tray_color,
+            "tailscale": backend == "ts",
+            "netbird": False,
+            "wireguard": backend == "wg",
+            "nordvpn": bool(record.get("nordvpn", False)),
+            "apps": apps_list,
+            "appConfig": apps_cfg,
+            "createdAt": record.get("createdAt", ""),
+        })
+    return profiles
+
+
+def build_restore_targets(manifest: dict, live_dynamic: list[dict] | None = None,
+                          xdg_state: dict | None = None) -> dict[str, dict[str, dict]]:
+    targets = {
+        profile: {app_id: dict(app) for app_id, app in apps.items()}
+        for profile, apps in (manifest.get("restoreApps") or {}).items()
+    }
+    catalog = manifest.get("appCatalog") or {}
+    dyn_list = live_dynamic if live_dynamic is not None else list_live_dynamic(manifest)
+    state = xdg_state if xdg_state is not None else load_xdg_state()
+    saved = state.get("sandboxes") or {}
+
+    for record in dyn_list:
+        name = record["name"]
+        meta = saved.get(name) or {}
+        try:
+            tray_color = validate_color(meta.get("trayColor"))
+        except ValueError:
+            tray_color = None
+        try:
+            apps_cfg = normalize_apps_config(meta.get("apps"), catalog)
+        except ValueError:
+            apps_cfg = normalize_apps_config(None, catalog)
+        profile_targets = {}
+        for app_id, spec in catalog.items():
+            if app_id in apps_cfg and not apps_cfg[app_id].get("enabled"):
+                continue
+            if app_id not in apps_cfg:
+                continue
+            profile_targets[app_id] = {
+                "app": spec["name"],
+                "icon": spec["icon"],
+                "trayColor": tray_color,
+                "panelIcon": bool(spec.get("panelIcon", True)),
+                "showWhileVisible": bool(spec.get("showWhileVisible", True)),
+                "reopenHidden": bool(spec.get("reopenHidden", False)),
+                "source": "dynamic",
+                "permissions": apps_cfg[app_id]["permissions"],
+            }
+        targets[name] = profile_targets
+    return targets
+
+
+def catalog_summary(manifest: dict) -> dict:
+    user = current_username()
+    dyn = manifest.get("dynamic") or {}
+    allowed = bool(dyn.get("enabled")) and user in dyn.get("users", [])
+    backends = []
+    if allowed:
+        if dyn.get("tsEnabled"):
+            backends.append({"id": "ts", "label": "Tailscale", "description": "Independent Tailscale node in its own network namespace"})
+        if dyn.get("wgEnabled"):
+            label = "NordVPN (WireGuard)" if dyn.get("nordvpn") else "WireGuard"
+            backends.append({"id": "wg", "label": label, "description": "Independent WireGuard tunnel with dedicated exit selection"})
+    apps = []
+    for app_id, spec in (manifest.get("appCatalog") or {}).items():
+        apps.append({
+            "id": app_id,
+            "name": spec["name"],
+            "icon": spec["icon"],
+            "defaultPermissions": spec.get("defaultPermissions", {"audio": False, "camera": False, "downloads": None}),
+            "defaultEnabled": app_id == "brave",
+        })
+    return {
+        "dynamicEnabled": allowed and bool(backends),
+        "backends": backends,
+        "palette": DEFAULT_PALETTE,
+        "apps": apps,
+    }
+
+
+def resolve_dynamic_launch(manifest: dict, backend: str, profile: str, command: str) -> dict | None:
+    live = list_live_dynamic(manifest)
+    match = next((item for item in live if item["name"] == profile and item["backend"] == backend), None)
+    if match is None:
+        return None
+    catalog = manifest.get("appCatalog") or {}
+    state = load_xdg_state()
+    meta = (state.get("sandboxes") or {}).get(profile) or {}
+    try:
+        apps_cfg = normalize_apps_config(meta.get("apps"), catalog)
+    except ValueError:
+        apps_cfg = normalize_apps_config(None, catalog)
+
+    app_entry = apps_cfg.get(command)
+    spec = catalog.get(command) if (app_entry and app_entry.get("enabled")) else None
+    slack_sign_in_enabled = bool(
+        apps_cfg.get("slack", {}).get("enabled")
+        and catalog.get("slack", {}).get("slackSignIn")
+        and apps_cfg.get("brave", {}).get("enabled")
+    )
+    if spec is None:
+        return {
+            "mode": "network-only",
+            "namespace": match["namespace"],
+            "backend": backend,
+            "profile": profile,
+        }
+    link_target = "none"
+    if command == "slack" and slack_sign_in_enabled:
+        link_target = "brave"
+    elif command == "brave" and slack_sign_in_enabled:
+        link_target = "slack"
+    return {
+        "mode": "app",
+        "namespace": match["namespace"],
+        "backend": backend,
+        "profile": profile,
+        "appId": command,
+        "appName": spec["name"],
+        "executable": spec["executable"],
+        "isBrave": command == "brave",
+        "desktopClass": f"brave-{backend}-{profile}",
+        "gnomeAppearance": bool(spec.get("gnomeAppearance", False)),
+        "linkTarget": link_target,
+        "permissions": app_entry["permissions"],
+        "readOnlyMounts": spec.get("readOnlyMounts") or [],
+    }
+
+
+def stop_running_apps(runtime: Path, profile: str, backend: str | None = None, app_id: str | None = None) -> int:
+    status_mod = _load_sibling("nslaunch_status", "nslaunch_status.py")
+    stopped = 0
+    for active in status_mod.active_apps(runtime):
+        if active.profile != profile:
+            continue
+        if backend is not None and active.backend != backend:
+            continue
+        if app_id is not None and active.app_id != app_id:
+            continue
+        try:
+            os.kill(active.pid, signal.SIGTERM)
+            stopped += 1
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+    return stopped
+
+
+def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, apps_raw: dict | None) -> dict:
+    if not NAME_PATTERN.fullmatch(name):
+        raise ValueError("Sandbox name must be 1–24 lowercase letters, digits, or hyphens")
+    catalog = manifest.get("appCatalog") or {}
+    clean_color = validate_color(color)
+    apps_cfg = normalize_apps_config(apps_raw, catalog)
+
+    reply = query_dynamicd(manifest, {"operation": "create", "name": name, "backend": backend})
+    if "error" in reply:
+        raise ValueError(reply["error"])
+
+    state = load_xdg_state()
+    state["sandboxes"][name] = {
+        "backend": backend,
+        "trayColor": clean_color,
+        "apps": apps_cfg,
+    }
+    save_xdg_state(state)
+    live = list_live_dynamic(manifest)
+    sync_desktop_files(manifest, live, state)
+    created = next((p for p in build_desktop_profiles(manifest, live, state) if p["name"] == name), None)
+    return {"sandbox": created or reply["sandbox"]}
+
+
+def dynamic_update(manifest: dict, name: str, color_provided: bool, color: str | None,
+                   apps_provided: bool, apps_raw: dict | None) -> dict:
+    live = list_live_dynamic(manifest)
+    match = next((item for item in live if item["name"] == name), None)
+    if match is None:
+        raise ValueError(f"Dynamic sandbox '{name}' not found")
+    catalog = manifest.get("appCatalog") or {}
+    state = load_xdg_state()
+    entry = dict((state.get("sandboxes") or {}).get(name) or {"backend": match["backend"]})
+    entry["backend"] = match["backend"]
+    if color_provided:
+        entry["trayColor"] = validate_color(color)
+    if apps_provided:
+        entry["apps"] = normalize_apps_config(apps_raw, catalog)
+    elif "apps" not in entry:
+        entry["apps"] = normalize_apps_config(None, catalog)
+    state["sandboxes"][name] = entry
+    save_xdg_state(state)
+    sync_desktop_files(manifest, live, state)
+    updated = next((p for p in build_desktop_profiles(manifest, live, state) if p["name"] == name), None)
+    return {"sandbox": updated}
+
+
+def dynamic_destroy(manifest: dict, name: str, delete_data: bool) -> dict:
+    runtime_env = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime_env.startswith("/"):
+        stop_running_apps(Path(runtime_env) / "nslaunch", name)
+    reply = query_dynamicd(manifest, {"operation": "destroy", "name": name})
+    if "error" in reply:
+        raise ValueError(reply["error"])
+
+    state = load_xdg_state()
+    state["sandboxes"].pop(name, None)
+    save_xdg_state(state)
+    live = list_live_dynamic(manifest)
+    sync_desktop_files(manifest, live, state)
+
+    deleted_data = False
+    if delete_data and NAME_PATTERN.fullmatch(name):
+        profile_root = xdg_data_root() / "profiles" / name
+        if profile_root.exists() and not profile_root.is_symlink():
+            shutil.rmtree(profile_root)
+            deleted_data = True
+        net_only = xdg_data_root() / "network-only"
+        for backend in ("ts", "wg"):
+            net_dir = net_only / backend / name
+            if net_dir.exists() and not net_dir.is_symlink():
+                shutil.rmtree(net_dir)
+    return {"destroyed": name, "deletedData": deleted_data}
+
+
+def dynamic_vpn_control(manifest: dict, backend: str, profile: str, args: list[str]) -> tuple[dict, int]:
+    if not args:
+        return {"error": "Missing VPN operation"}, 2
+    op = args[0]
+    req: dict = {"operation": "vpn", "name": profile, "backend": backend, "vpnOperation": op}
+    long_timeout = False
+    if backend == "ts":
+        if op == "select-exit":
+            if len(args) != 2:
+                return {"error": "select-exit requires an exit node ID"}, 2
+            req["id"] = args[1]
+        elif len(args) != 1:
+            return {"error": f"Unexpected arguments for {op}"}, 2
+    elif backend == "wg":
+        if op in ("exits", "select-working-exit"):
+            if len(args) != 2:
+                return {"error": f"{op} requires a country code"}, 2
+            req["country"] = args[1]
+            long_timeout = op == "select-working-exit"
+        elif op == "select-exit":
+            if len(args) != 3:
+                return {"error": "select-exit requires country and hostname"}, 2
+            req["country"] = args[1]
+            req["hostname"] = args[2]
+        elif len(args) != 1:
+            return {"error": f"Unexpected arguments for {op}"}, 2
+    else:
+        return {"error": "Unsupported backend"}, 2
+
+    reply = query_dynamicd(manifest, req, long_timeout=long_timeout)
+    return reply, (1 if "error" in reply else 0)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("desktop-profiles")
+    sub.add_parser("catalog")
+    sub.add_parser("restore-targets")
+
+    res = sub.add_parser("resolve-launch")
+    res.add_argument("backend")
+    res.add_argument("profile")
+    res.add_argument("target_command")
+
+    stop = sub.add_parser("stop-app")
+    stop.add_argument("runtime", type=Path)
+    stop.add_argument("profile")
+    stop.add_argument("backend")
+    stop.add_argument("app_id")
+
+    vpn = sub.add_parser("vpn")
+    vpn.add_argument("backend")
+    vpn.add_argument("profile")
+    vpn.add_argument("vpn_args", nargs="+")
+
+    dyn = sub.add_parser("dynamic")
+    dyn_sub = dyn.add_subparsers(dest="dyn_op", required=True)
+    dyn_sub.add_parser("list")
+    dc = dyn_sub.add_parser("create")
+    dc.add_argument("--name", required=True)
+    dc.add_argument("--backend", required=True, choices=("ts", "wg"))
+    dc.add_argument("--color", default=None)
+    dc.add_argument("--apps-json", default=None)
+
+    du = dyn_sub.add_parser("update")
+    du.add_argument("--name", required=True)
+    du.add_argument("--color", default=None)
+    du.add_argument("--clear-color", action="store_true")
+    du.add_argument("--apps-json", default=None)
+
+    dd = dyn_sub.add_parser("destroy")
+    dd.add_argument("--name", required=True)
+    dd.add_argument("--delete-data", action="store_true")
+
+    args = parser.parse_args()
+    manifest = load_manifest(args.manifest)
+
+    try:
+        if args.command == "desktop-profiles":
+            print(json.dumps(build_desktop_profiles(manifest)))
+            return 0
+        if args.command == "catalog":
+            print(json.dumps(catalog_summary(manifest)))
+            return 0
+        if args.command == "restore-targets":
+            print(json.dumps(build_restore_targets(manifest)))
+            return 0
+        if args.command == "resolve-launch":
+            result = resolve_dynamic_launch(manifest, args.backend, args.profile, args.target_command)
+            if result is None:
+                return 3
+            print(json.dumps(result))
+            return 0
+        if args.command == "stop-app":
+            count = stop_running_apps(args.runtime, args.profile, args.backend, args.app_id)
+            print(json.dumps({"stopped": count}))
+            return 0
+        if args.command == "vpn":
+            reply, rc = dynamic_vpn_control(manifest, args.backend, args.profile, args.vpn_args)
+            print(json.dumps(reply))
+            return rc
+        if args.command == "dynamic":
+            if args.dyn_op == "list":
+                live = list_live_dynamic(manifest)
+                profiles = [p for p in build_desktop_profiles(manifest, live) if p["source"] == "dynamic"]
+                print(json.dumps({"sandboxes": profiles}))
+                return 0
+            if args.dyn_op == "create":
+                apps_raw = json.loads(args.apps_json) if args.apps_json is not None else None
+                print(json.dumps(dynamic_create(manifest, args.name, args.backend, args.color, apps_raw)))
+                return 0
+            if args.dyn_op == "update":
+                color_provided = args.color is not None or args.clear_color
+                color_val = None if args.clear_color else args.color
+                apps_provided = args.apps_json is not None
+                apps_raw = json.loads(args.apps_json) if apps_provided else None
+                print(json.dumps(dynamic_update(manifest, args.name, color_provided, color_val, apps_provided, apps_raw)))
+                return 0
+            if args.dyn_op == "destroy":
+                print(json.dumps(dynamic_destroy(manifest, args.name, args.delete_data)))
+                return 0
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(json.dumps({"error": str(error)}))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

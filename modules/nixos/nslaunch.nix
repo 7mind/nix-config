@@ -3,6 +3,10 @@
 let
   inherit (lib) mkOption types;
   profiles = config.smind.nslaunch.profiles;
+  dynamicCfg = config.smind.nslaunch.dynamic;
+  appCatalogCfg = config.smind.nslaunch.appCatalog;
+  nslaunchEnabled = profiles != { } || dynamicCfg.enable;
+  dynamicSocketPath = "/run/nslaunch-dynamic/control.sock";
   desktopPermissions = {
     audio = lib.mkEnableOption "access to the session PulseAudio socket, including microphone and playback";
     camera = lib.mkEnableOption "access to direct V4L2 capture devices available to the desktop user";
@@ -42,7 +46,16 @@ let
   };
   sandboxSources = lib.fileset.toSource {
     root = ../../pkg/nslaunch;
-    fileset = lib.fileset.unions [ ../../pkg/nslaunch/app-sandbox.py ../../pkg/nslaunch/nslaunch_status.py ../../pkg/nslaunch/desktop_links.py ];
+    fileset = lib.fileset.unions [
+      ../../pkg/nslaunch/app-sandbox.py
+      ../../pkg/nslaunch/nslaunch_status.py
+      ../../pkg/nslaunch/desktop_links.py
+      ../../pkg/nslaunch/nslaunch_state.py
+      ../../pkg/nslaunch/dynamicd.py
+      ../../pkg/nslaunch/tailscale-control.py
+      ../../pkg/nslaunch/wireguard-control.py
+      ../../pkg/nslaunch/wireguard_desktop.py
+    ];
   };
   desktopLinks = "${lib.getExe pkgs.python3} ${sandboxSources}/desktop_links.py";
   linkOpener = pkgs.writeShellScript "nslaunch-link-opener" ''
@@ -108,7 +121,8 @@ let
 
   gnomeSchemas = pkgs.glib.makeSchemaPath pkgs.gsettings-desktop-schemas
     "gsettings-desktop-schemas-${pkgs.gsettings-desktop-schemas.version}";
-  braveIcon = profile: "${profile.brave.package}/share/icons/hicolor/128x128/apps/brave-browser.png";
+  braveIconFor = pkg: "${pkg}/share/icons/hicolor/128x128/apps/brave-browser.png";
+  braveIcon = profile: braveIconFor profile.brave.package;
   desktopApps = lib.mapAttrs (_: profile: {
     brave = {
       app = "Brave";
@@ -117,16 +131,99 @@ let
       panelIcon = true;
       showWhileVisible = true;
       reopenHidden = false;
+      source = "declarative";
+      permissions = profile.brave.permissions;
     };
   } // lib.mapAttrs (_: app: {
     app = app.name;
-    inherit (app) icon;
+    inherit (app) icon permissions;
     inherit (profile) trayColor;
     panelIcon = app.gnomeRestoreIcon;
     showWhileVisible = app.gnomeShowIconWhileVisible;
     reopenHidden = app.gnomeReopenHidden;
+    source = "declarative";
   }) profile.apps) profiles;
-  restoreApps = pkgs.writeText "nslaunch-restore-apps.json" (builtins.toJSON desktopApps);
+  appCatalogData = {
+    brave = {
+      name = "Brave";
+      icon = braveIconFor dynamicCfg.brave.package;
+      executable = lib.getExe dynamicCfg.brave.package;
+      defaultPermissions = dynamicCfg.brave.permissions;
+      readOnlyMounts = [ ];
+      slackSignIn = false;
+      gnomeAppearance = true;
+      panelIcon = true;
+      showWhileVisible = true;
+      reopenHidden = false;
+      mimeTypes = [ ];
+    };
+  } // lib.mapAttrs (_: app: {
+    inherit (app) name icon slackSignIn gnomeAppearance mimeTypes;
+    executable = lib.getExe app.package;
+    defaultPermissions = app.permissions;
+    readOnlyMounts = app.mounts.readOnly;
+    panelIcon = app.gnomeRestoreIcon;
+    showWhileVisible = app.gnomeShowIconWhileVisible;
+    reopenHidden = app.gnomeReopenHidden;
+  }) appCatalogCfg;
+  declarativeProfileSummaries = lib.mapAttrsToList (name: profile: {
+    inherit name;
+    inherit (profile) user trayColor;
+    source = "declarative";
+    tailscale = profile.ts != null;
+    netbird = profile.nb != null;
+    wireguard = profile.wg != null;
+    nordvpn = profile.wg != null && profile.wg.nordvpn;
+    apps = lib.concatMap ({ layout, ... }: lib.mapAttrsToList (appId: app: {
+      profile = name;
+      inherit (layout) backend;
+      inherit appId;
+      inherit (app) app icon trayColor;
+      permissions = if appId == "brave" then profile.brave.permissions else profile.apps.${appId}.permissions;
+    }) desktopApps.${name}) (lib.filter ({ layout, ... }: layout.profileName == name) entries);
+  }) profiles;
+  manifest = pkgs.writeText "nslaunch-manifest.json" (builtins.toJSON {
+    declarativeProfiles = declarativeProfileSummaries;
+    restoreApps = desktopApps;
+    appCatalog = appCatalogData;
+    dynamic = {
+      inherit (dynamicCfg) enable users;
+      enabled = dynamicCfg.enable;
+      socketPath = dynamicSocketPath;
+      tsEnabled = dynamicCfg.ts != null;
+      wgEnabled = dynamicCfg.wg != null;
+      nordvpn = dynamicCfg.wg != null && dynamicCfg.wg.nordvpn;
+    };
+    launchBin = "/run/current-system/sw/bin/nslaunch";
+  });
+  dynamicdConfig = pkgs.writeText "nslaunch-dynamicd.json" (builtins.toJSON {
+    socketPath = dynamicSocketPath;
+    stateDir = "/var/lib/nslaunch-dynamic";
+    runtimeDir = "/run/nslaunch-dynamic";
+    netnsEtcDir = "/etc/netns";
+    hostName = config.networking.hostName;
+    allowedUsers = dynamicCfg.users;
+    declarativeNames = lib.attrNames profiles;
+    slotMin = dynamicCfg.slotRange.min;
+    slotMax = dynamicCfg.slotRange.max;
+    maxPerUser = dynamicCfg.maxSandboxesPerUser;
+    tailscaleBin = lib.getExe pkgs.tailscale;
+    tailscaledUnitPrefix = "nslaunch-dyn-tailscaled@";
+    ts = if dynamicCfg.ts == null then null else {
+      inherit (dynamicCfg.ts) authKeyFile defaultExitNode;
+      bootstrapResolver = "1.1.1.1";
+    };
+    wg = dynamicCfg.wg;
+  });
+  dynTailscaledRunner = pkgs.writeShellScript "nslaunch-dyn-tailscaled" ''
+    set -euo pipefail
+    name=$1
+    # shellcheck disable=SC1090
+    source "/run/nslaunch-dynamic/ts-''${name}/daemon.env"
+    exec ${pkgs.tailscale}/bin/tailscaled \
+      --statedir="$STATE_DIR" --state="$STATE_DIR/tailscaled.state" \
+      --socket="$SOCKET" --tun="$TUN" --port="$PORT"
+  '';
   braveRelativeDir = ".config/BraveSoftware/Brave-Browser";
   guestBraveDir = "/home/sandbox/${braveRelativeDir}";
   guestArchive = "/run/nslaunch/brave-ca-archive";
@@ -268,7 +365,7 @@ let
     '';
   launch = pkgs.writeShellApplication {
     name = "nslaunch";
-    runtimeInputs = [ pkgs.coreutils pkgs.systemd pkgs.util-linux pkgs.openssl ];
+    runtimeInputs = [ pkgs.coreutils pkgs.systemd pkgs.util-linux pkgs.openssl pkgs.jq ];
     text = ''
       ${storageFunctions}
         gnome_setting() {
@@ -356,7 +453,73 @@ let
       fi
       case "$1/$2" in
         ${lib.concatMapStrings launchCase entries}
-        *) printf 'nslaunch: no namespace for %q %q\n' "$1" "$2" >&2; exit 2 ;;
+        *)
+          ${lib.optionalString dynamicCfg.enable ''
+            dyn_backend=$1
+            dyn_profile=$2
+            dyn_cmd=$3
+            if dyn_json=$(${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} resolve-launch "$dyn_backend" "$dyn_profile" "$dyn_cmd"); then
+              shift 2
+              if [[ $network_only == true && ''${#invocation_mounts[@]} -ne 0 ]]; then
+                echo 'nslaunch: mount flags require filesystem isolation' >&2
+                exit 2
+              fi
+              dyn_ns=$(jq -r .namespace <<< "$dyn_json")
+              if [[ ! -e "/run/netns/$dyn_ns" ]]; then
+                printf 'The dynamic namespace %s is not active\n' "$dyn_ns" >&2
+                exit 1
+              fi
+              jail=(/run/wrappers/bin/firejail --quiet --noprofile --netns="$dyn_ns"
+                --blacklist=/run/nscd --blacklist=/run/systemd/resolve/io.systemd.Resolve
+                --blacklist=/run/dbus/system_bus_socket --)
+              dyn_mode=$(jq -r .mode <<< "$dyn_json")
+              if [[ $dyn_mode == app ]]; then
+                shift
+                dyn_app_id=$(jq -r .appId <<< "$dyn_json")
+                dyn_app_name=$(jq -r .appName <<< "$dyn_json")
+                dyn_exe=$(jq -r .executable <<< "$dyn_json")
+                dyn_is_brave=$(jq -r .isBrave <<< "$dyn_json")
+                dyn_desktop=$(jq -r .desktopClass <<< "$dyn_json")
+                dyn_appearance=$(jq -r .gnomeAppearance <<< "$dyn_json")
+                dyn_link=$(jq -r .linkTarget <<< "$dyn_json")
+                if [[ $network_only == true ]]; then
+                  if [[ $dyn_is_brave == true ]]; then
+                    browser_profile="$(nslaunch_data_dir)/network-only/$dyn_backend/$dyn_profile/brave"
+                    install -d -m 0700 -- "$browser_profile"
+                    run_network_app "$dyn_profile" "$dyn_backend" brave Brave \
+                      "$dyn_exe" --user-data-dir="$browser_profile" --profile-directory=Default \
+                      --class="$dyn_desktop" --name="$dyn_desktop" "$@"
+                  fi
+                  run_network_app "$dyn_profile" "$dyn_backend" "$dyn_app_id" "$dyn_app_name" "$dyn_exe" "$@"
+                fi
+                dyn_extra=()
+                if [[ $(jq -r '.permissions.audio // false' <<< "$dyn_json") == true ]]; then dyn_extra+=(--audio); fi
+                if [[ $(jq -r '.permissions.camera // false' <<< "$dyn_json") == true ]]; then dyn_extra+=(--camera); fi
+                dyn_dl=$(jq -r '.permissions.downloads // empty' <<< "$dyn_json")
+                if [[ -n $dyn_dl ]]; then dyn_extra+=(--downloads "$dyn_dl"); fi
+                while IFS=$'\t' read -r m_src m_tgt; do
+                  [[ -n $m_src ]] && dyn_extra+=(--ro-mount "$m_src" "$m_tgt")
+                done < <(jq -r '.readOnlyMounts[]? | "\(.source)\t\(.target)"' <<< "$dyn_json")
+                if [[ $dyn_is_brave == true ]]; then
+                  run_app "$dyn_profile" "$dyn_backend" "$dyn_ns" brave Brave true "$dyn_link" \
+                    "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- \
+                    "$dyn_exe" --user-data-dir=${guestBraveDir} --profile-directory=Default \
+                    --class="$dyn_desktop" --name="$dyn_desktop" "$@"
+                else
+                  run_app "$dyn_profile" "$dyn_backend" "$dyn_ns" "$dyn_app_id" "$dyn_app_name" \
+                    "$dyn_appearance" "$dyn_link" "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- "$dyn_exe" "$@"
+                fi
+                exit 0
+              fi
+              if (( ''${#invocation_mounts[@]} )); then
+                echo 'nslaunch: mount flags require Brave or a declared application' >&2
+                exit 2
+              fi
+              run_network "''${jail[@]}" "$@"
+            fi
+          ''}
+          printf 'nslaunch: no namespace for %q %q\n' "$1" "$2" >&2; exit 2
+          ;;
       esac
     '';
   };
@@ -376,27 +539,22 @@ let
         exec ${lib.getExe pkgs.python3} ${../../pkg/nslaunch/chromium-profile-migrate.py} "$source" "$destination"
       }
       if [[ $# == 1 && $1 == desktop-profiles ]]; then
-        case "$(id -un)" in
-          ${lib.concatMapStrings ({ user, ownedProfiles }: ''
-            ${lib.escapeShellArg user}) printf '%s\n' ${lib.escapeShellArg (builtins.toJSON ownedProfiles)} ;;
-          '') (lib.mapAttrsToList (user: ownedProfiles: { inherit user ownedProfiles; }) (lib.groupBy (profile: profile.user)
-            (lib.mapAttrsToList (name: profile: {
-              inherit name;
-              inherit (profile) user;
-              tailscale = profile.ts != null;
-              netbird = profile.nb != null;
-              wireguard = profile.wg != null;
-              nordvpn = profile.wg != null && profile.wg.nordvpn;
-              apps = lib.concatMap ({ layout, ... }: lib.mapAttrsToList (appId: app: {
-                profile = name;
-                inherit (layout) backend;
-                inherit appId;
-                inherit (app) app icon;
-              }) desktopApps.${name}) (lib.filter ({ layout, ... }: layout.profileName == name) entries);
-            }) profiles)))}
-          *) echo '[]' ;;
-        esac
-        exit 0
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} desktop-profiles
+      fi
+      if [[ $# == 1 && $1 == catalog ]]; then
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} catalog
+      fi
+      if [[ $# -ge 1 && $1 == dynamic ]]; then
+        shift
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} dynamic "$@"
+      fi
+      if [[ $# == 4 && $1 == stop-app ]]; then
+        if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
+          echo '{"error":"an absolute XDG_RUNTIME_DIR is required"}'
+          exit 1
+        fi
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} stop-app \
+          "$XDG_RUNTIME_DIR/nslaunch" "$2" "$3" "$4"
       fi
       if [[ $# -ge 1 && ( $1 == desktop-apps || $1 == desktop-restorable || $1 == desktop-restore-state ) ]]; then
         if [[ ''${XDG_RUNTIME_DIR:-} != /* ]]; then
@@ -408,11 +566,11 @@ let
         fi
         if [[ $1 == desktop-restorable && $# -ge 2 ]]; then
           shift
-          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restorable "$XDG_RUNTIME_DIR/nslaunch" ${restoreApps} -- "$@"
+          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restorable "$XDG_RUNTIME_DIR/nslaunch" ${manifest} -- "$@"
         fi
         if [[ $1 == desktop-restore-state ]]; then
           shift
-          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restore-state "$XDG_RUNTIME_DIR/nslaunch" ${restoreApps} -- "$@"
+          exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py restore-state "$XDG_RUNTIME_DIR/nslaunch" ${manifest} -- "$@"
         fi
         echo 'Usage: nsmaint desktop-apps | desktop-restorable PID [PID...] | desktop-restore-state [PID...]' >&2
         exit 2
@@ -451,7 +609,15 @@ let
               ${backend.desktopControl}
               ;;
           '') (lib.filter ({ backend, ... }: (backend.desktopControl or "") != "") entries)}
-          *) echo '{"error":"Desktop VPN controls are not enabled for this profile"}'; exit 2 ;;
+          *)
+            ${lib.optionalString dynamicCfg.enable ''
+              backend_arg=$1
+              profile_arg=$2
+              shift 3
+              exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} vpn "$backend_arg" "$profile_arg" "$@"
+            ''}
+            echo '{"error":"Desktop VPN controls are not enabled for this profile"}'; exit 2
+            ;;
         esac
       fi
       if [[ $# -lt 3 || -z $3 ]]; then
@@ -491,10 +657,145 @@ let
     inherit (app) icon mimeTypes;
     terminal = false;
   }) profile.apps;
+  manager = pkgs.callPackage ../../pkg/nslaunch/manager {
+    nsmaint = maintain;
+    nslaunch = launch;
+  };
   slots = lib.mapAttrsToList (_: profile: profile.slot) profiles;
+  dynamicSlots = lib.range dynamicCfg.slotRange.min dynamicCfg.slotRange.max;
   mergeEntries = select: lib.mkMerge (map ({ backend, ... }: select backend) entries);
+  appSubmodule = types.submodule {
+    options = {
+      package = mkOption {
+        type = types.package;
+        description = "Application package; its main program is launched in the sandbox.";
+      };
+      name = mkOption {
+        type = types.nonEmptyStr;
+        description = "Application name shown in the desktop launcher.";
+      };
+      icon = mkOption {
+        type = types.nonEmptyStr;
+        description = "Desktop icon name or absolute icon path.";
+      };
+      permissions = desktopPermissions;
+      mounts.readOnly = mkOption {
+        type = mountList;
+        default = [ ];
+        description = "Read-only mounts granted only to this application in the profile.";
+      };
+      slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
+      gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
+      gnomeRestoreIcon = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Show this application’s icon in the GNOME panel while it is running.";
+      };
+      gnomeShowIconWhileVisible = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Keep the GNOME panel icon visible even when the application has an unminimized window.";
+      };
+      gnomeReopenHidden = lib.mkEnableOption "reopening a running instance without a window by launching it again from GNOME";
+      mimeTypes = mkOption {
+        type = types.listOf types.nonEmptyStr;
+        default = [ ];
+        description = "Desktop MIME types and URI schemes this launcher handles.";
+      };
+      legacyConfigDir = mkOption {
+        type = types.nullOr (types.strMatching "[A-Za-z0-9][A-Za-z0-9.-]*");
+        default = null;
+        description = "Chromium/Electron profile directory basename under XDG_CONFIG_HOME to copy with nsmaint migrate-app.";
+      };
+    };
+  };
 in
 {
+  options.smind.nslaunch.appCatalog = mkOption {
+    default = { };
+    description = "Curated sandbox-ready applications that dynamic sandboxes can enable (brave is always built in).";
+    type = types.attrsOf appSubmodule;
+  };
+
+  options.smind.nslaunch.dynamic = {
+    enable = lib.mkEnableOption "creating and destroying dynamic nslaunch sandboxes with independent VPN namespaces";
+    users = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = "Normal desktop users authorized to create and manage dynamic sandboxes.";
+    };
+    slotRange = {
+      min = mkOption {
+        type = types.ints.between 1 63;
+        default = 32;
+        description = "Lowest slot number reserved for dynamic sandboxes.";
+      };
+      max = mkOption {
+        type = types.ints.between 1 63;
+        default = 63;
+        description = "Highest slot number reserved for dynamic sandboxes.";
+      };
+    };
+    maxSandboxesPerUser = mkOption {
+      type = types.ints.between 1 32;
+      default = 16;
+      description = "Maximum number of concurrent dynamic sandboxes per authorized user.";
+    };
+    brave.package = lib.mkPackageOption pkgs "brave" { };
+    brave.permissions = desktopPermissions;
+    ts = mkOption {
+      default = null;
+      description = "Tailscale template for dynamic sandboxes; null disables dynamic Tailscale sandboxes.";
+      type = types.nullOr (types.submodule {
+        options = {
+          authKeyFile = mkOption {
+            type = types.nullOr (types.strMatching "/.*");
+            default = null;
+            description = "Optional runtime path to a reusable preauth key; when null or absent, sandboxes enroll interactively via the Manager UI.";
+          };
+          defaultExitNode = mkOption {
+            type = types.nullOr types.nonEmptyStr;
+            default = null;
+            description = "Optional default Tailscale exit node name or address.";
+          };
+        };
+      });
+    };
+    wg = mkOption {
+      default = null;
+      description = "WireGuard/NordVPN template for dynamic sandboxes; null disables dynamic WireGuard sandboxes.";
+      type = types.nullOr (types.submodule {
+        options = {
+          privateKeyFile = mkOption {
+            type = types.strMatching "/.*";
+            description = "Absolute runtime private key file; never copied to the store.";
+          };
+          address = mkOption {
+            type = types.nonEmptyStr;
+            description = "IPv4 address of the WireGuard interface, including its prefix length.";
+          };
+          dns = mkOption {
+            type = types.strMatching "[0-9.]+";
+            description = "IPv4 DNS resolver reachable over the tunnel.";
+          };
+          peerPublicKey = mkOption {
+            type = types.nonEmptyStr;
+            description = "Base64 public key for the configured default peer.";
+          };
+          peerEndpoints = mkOption {
+            type = types.nonEmptyListOf types.nonEmptyStr;
+            description = "Default numeric IP:port endpoints sharing one peer key.";
+          };
+          nordvpn = mkOption {
+            type = types.bool;
+            default = true;
+            description = "Enable NordVPN exit discovery for dynamic WireGuard sandboxes.";
+          };
+        };
+      });
+    };
+  };
+
   options.smind.nslaunch.profiles = mkOption {
     default = { };
     description = "Named fail-closed network profiles with independent Tailscale, WireGuard or NetBird identities.";
@@ -588,51 +889,7 @@ in
         apps = mkOption {
           default = { };
           description = "Applications to run in the profile's network namespace, with generated desktop launchers.";
-          type = types.attrsOf (types.submodule {
-            options = {
-              package = mkOption {
-                type = types.package;
-                description = "Application package; its main program is launched in the sandbox.";
-              };
-              name = mkOption {
-                type = types.nonEmptyStr;
-                description = "Application name shown in the desktop launcher.";
-              };
-              icon = mkOption {
-                type = types.nonEmptyStr;
-                description = "Desktop icon name or absolute icon path.";
-              };
-              permissions = desktopPermissions;
-              mounts.readOnly = mkOption {
-                type = mountList;
-                default = [ ];
-                description = "Read-only mounts granted only to this application in the profile.";
-              };
-              slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
-              gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
-              gnomeRestoreIcon = mkOption {
-                type = types.bool;
-                default = true;
-                description = "Show this application’s icon in the GNOME panel while it is running.";
-              };
-              gnomeShowIconWhileVisible = mkOption {
-                type = types.bool;
-                default = true;
-                description = "Keep the GNOME panel icon visible even when the application has an unminimized window.";
-              };
-              gnomeReopenHidden = lib.mkEnableOption "reopening a running instance without a window by launching it again from GNOME";
-              mimeTypes = mkOption {
-                type = types.listOf types.nonEmptyStr;
-                default = [ ];
-                description = "Desktop MIME types and URI schemes this launcher handles.";
-              };
-              legacyConfigDir = mkOption {
-                type = types.nullOr (types.strMatching "[A-Za-z0-9][A-Za-z0-9.-]*");
-                default = null;
-                description = "Chromium/Electron profile directory basename under XDG_CONFIG_HOME to copy with nsmaint migrate-app.";
-              };
-            };
-          });
+          type = types.attrsOf appSubmodule;
         };
         brave.package = lib.mkPackageOption pkgs "brave" { };
         brave.permissions = desktopPermissions;
@@ -656,10 +913,23 @@ in
     });
   };
 
-  config = lib.mkIf (profiles != { }) {
+  config = lib.mkIf nslaunchEnabled {
     assertions = [ {
       assertion = lib.length slots == lib.length (lib.unique slots);
       message = "nslaunch profile slots must be unique on each host.";
+    } {
+      assertion = !dynamicCfg.enable || (
+        dynamicCfg.users != [ ]
+        && lib.all (u: config.users.users.${u}.isNormalUser or false) dynamicCfg.users
+        && (dynamicCfg.ts != null || dynamicCfg.wg != null)
+        && dynamicCfg.slotRange.min <= dynamicCfg.slotRange.max
+        && lib.all (s: s < dynamicCfg.slotRange.min || s > dynamicCfg.slotRange.max) slots
+      );
+      message = "smind.nslaunch.dynamic requires at least one normal user, at least one backend (ts or wg), and a slotRange disjoint from declarative profile slots.";
+    } {
+      assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames appCatalogCfg)
+        && lib.all (app: !appCatalogCfg.${app}.slackSignIn || app == "slack") (lib.attrNames appCatalogCfg);
+      message = "smind.nslaunch.appCatalog entries need valid identifiers (not 'brave'); slackSignIn is only valid for 'slack'.";
     } ] ++ lib.mapAttrsToList (name: profile: {
       assertion = builtins.match "[a-z0-9][a-z0-9-]{0,23}" name != null
         && (profile.ts != null || profile.nb != null || profile.wg != null)
@@ -686,11 +956,29 @@ in
       group = "root";
       capabilities = "cap_sys_admin+ep";
     };
-    environment.systemPackages = [ launch maintain ] ++ map desktopItem entries ++ lib.concatMap appDesktopItems entries;
+    environment.systemPackages = [ launch maintain manager ] ++ map desktopItem entries ++ lib.concatMap appDesktopItems entries;
     environment.etc = mergeEntries (backend: backend.namespaceConfig.environment.etc);
-    networking = mergeEntries (backend: backend.namespaceConfig.networking);
+    networking = lib.mkMerge [
+      (mergeEntries (backend: backend.namespaceConfig.networking))
+      (lib.mkIf (dynamicCfg.enable && dynamicCfg.ts != null) {
+        nat = {
+          enable = true;
+          internalIPs = map (slot: "10.206.0.${toString (slot * 4 + 2)}/32") dynamicSlots;
+        };
+        dhcpcd.denyInterfaces = [ "veth-ts-*" ];
+        networkmanager.unmanaged = [ "interface-name:veth-ts-*" ];
+      })
+    ];
     services.netbird.clients = mergeEntries (backend: backend.config.services.netbird.clients or { });
-    systemd.network.networks = mergeEntries (backend: backend.namespaceConfig.systemd.network.networks);
+    systemd.network.networks = lib.mkMerge [
+      (mergeEntries (backend: backend.namespaceConfig.systemd.network.networks))
+      (lib.mkIf (dynamicCfg.enable && dynamicCfg.ts != null) {
+        "05-nslaunch-dynamic-unmanaged" = {
+          matchConfig.Name = "veth-ts-*";
+          linkConfig.Unmanaged = true;
+        };
+      })
+    ];
     systemd.services = lib.mkMerge [
       (mergeEntries (backend: backend.namespaceConfig.systemd.services // backend.config.systemd.services))
       (lib.mkIf (nbLayouts != { }) {
@@ -707,10 +995,54 @@ in
           };
         };
       })
+      (lib.mkIf dynamicCfg.enable {
+        nslaunch-dynamicd = {
+          description = "Dynamic nslaunch sandbox network namespace and VPN manager";
+          wantedBy = [ "multi-user.target" ];
+          after = [ "network.target" "agenix.service" ];
+          path = [ pkgs.iproute2 pkgs.nftables pkgs.wireguard-tools pkgs.curl pkgs.dnsutils pkgs.procps pkgs.systemd pkgs.tailscale ];
+          environment = {
+            PYTHONPATH = "${../../pkg/nordvpn-wireguard-extractor}";
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+          };
+          serviceConfig = {
+            Type = "notify";
+            ExecStart = "${lib.getExe pkgs.python3} -s ${sandboxSources}/dynamicd.py serve ${dynamicdConfig}";
+            StateDirectory = "nslaunch-dynamic";
+            StateDirectoryMode = "0700";
+            RuntimeDirectory = "nslaunch-dynamic";
+            RuntimeDirectoryMode = "0755";
+            RuntimeDirectoryPreserve = "yes";
+            Restart = "on-failure";
+            RestartSec = "2s";
+          };
+        };
+      })
+      (lib.mkIf (dynamicCfg.enable && dynamicCfg.ts != null) {
+        "nslaunch-dyn-tailscaled@" = {
+          description = "Dynamic Tailscale daemon for nslaunch sandbox %i";
+          serviceConfig = {
+            NetworkNamespacePath = "/run/netns/ts-%i";
+            ExecStart = "${dynTailscaledRunner} %i";
+            Restart = "on-failure";
+            ProtectSystem = "strict";
+            ProtectHome = true;
+            PrivateTmp = true;
+            ReadWritePaths = [ "/var/lib/nslaunch-dynamic" "/run/nslaunch-dynamic" ];
+            TemporaryFileSystem = lib.optional config.services.resolved.enable "/run/systemd/resolve:ro";
+            BindReadOnlyPaths = [
+              "/run/nslaunch-dynamic/ts-%i/bootstrap-resolv.conf:/etc/resolv.conf"
+              "/etc/netns/ts-%i/nsswitch.conf:/etc/nsswitch.conf"
+            ];
+            InaccessiblePaths = [ "-/run/nscd" "-/run/systemd/resolve/io.systemd.Resolve" "-/run/dbus" ];
+          };
+        };
+      })
     ];
     systemd.sockets = mergeEntries (backend: backend.config.systemd.sockets or { });
     systemd.timers = mergeEntries (backend: backend.config.systemd.timers);
     system.build.nslaunch = launch;
     system.build.nsmaint = maintain;
+    system.build.nslaunchManager = manager;
   };
 }

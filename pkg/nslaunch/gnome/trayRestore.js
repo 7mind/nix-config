@@ -1,12 +1,22 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+const TrayAppButton = GObject.registerClass(
+class TrayAppButton extends PanelMenu.Button {
+    vfunc_event(_event) {
+        return Clutter.EVENT_PROPAGATE;
+    }
+});
 
 const ACTIVITY_REFRESH_SECONDS = 2;
+const BACKEND_NAMES = {ts: 'Tailscale', wg: 'WireGuard', nb: 'NetBird'};
 
 export function appKey(target) {
     return `${target.profile}/${target.backend}/${target.appId}`;
@@ -19,12 +29,24 @@ export function appIcon(target, styleClass) {
     return new St.Icon({gicon, style_class: styleClass});
 }
 
+function applyTrayColor(icon, trayColor) {
+    if (/^#[0-9a-f]{6}$/i.test(trayColor ?? '')) {
+        icon.set_style(`background-color: ${trayColor}; border-radius: 999px; padding: 2px;`);
+        icon.set_x_align(Clutter.ActorAlign.CENTER);
+        icon.set_y_align(Clutter.ActorAlign.CENTER);
+    } else {
+        icon.set_style('');
+    }
+}
+
 export class SandboxApps {
-    constructor(lifetime, query, launch, onActivity) {
+    constructor(lifetime, query, launch, onActivity, options = {}) {
         this._lifetime = lifetime;
         this._query = query;
         this._launch = launch;
         this._onActivity = onActivity;
+        this._onManage = options.onManage ?? null;
+        this._onStopApp = options.onStopApp ?? null;
         this._windows = new Map();
         this._icons = new Map();
         this._activating = new Set();
@@ -143,7 +165,16 @@ export class SandboxApps {
         }
         for (const [key, {target, windows}] of shown) {
             const item = this._icons.get(key) ?? this._addIcon(key, target);
-            item.button.reactive = item.button.can_focus = windows.length > 0 || target.reopenHidden;
+            item.target = target;
+            item.windows = windows;
+            if (item.trayColor !== target.trayColor) {
+                item.trayColor = target.trayColor;
+                applyTrayColor(item.icon, target.trayColor);
+            }
+            item.button.reactive = item.button.can_focus = true;
+            item.canToggle = windows.length > 0 || target.reopenHidden;
+            if (item.panel.menu?.isOpen)
+                this._syncMenuItems(item);
         }
         this._onActivity(new Map([...apps].map(([key, {target, windows}]) =>
             [key, windows.length > 0 || target.reopenHidden])));
@@ -151,20 +182,174 @@ export class SandboxApps {
 
     _addIcon(key, target) {
         const name = `${target.app} · ${target.profile} (${target.backend.toUpperCase()})`;
-        const panel = new PanelMenu.Button(0.0, name, true);
+        const panel = new TrayAppButton(0.0, name, false);
         const icon = appIcon(target, 'system-status-icon');
-        if (/^#[0-9a-f]{6}$/i.test(target.trayColor)) {
-            icon.set_style(`background-color: ${target.trayColor}; border-radius: 999px; padding: 2px;`);
-            icon.set_x_align(Clutter.ActorAlign.CENTER);
-            icon.set_y_align(Clutter.ActorAlign.CENTER);
-        }
-        const button = new St.Button({accessible_name: name, child: icon});
+        applyTrayColor(icon, target.trayColor);
+        const button = new St.Button({
+            accessible_name: name,
+            child: icon,
+            button_mask: St.ButtonMask.PRIMARY | St.ButtonMask.SECONDARY,
+        });
         panel.add_child(button);
-        const item = {panel, button};
+
+        const item = {
+            panel,
+            button,
+            icon,
+            target,
+            windows: [],
+            trayColor: target.trayColor,
+            canToggle: true,
+        };
+        this._buildIconMenu(item);
         this._icons.set(key, item);
-        button.connect('clicked', () => this.activate(target, global.get_current_time(), {toggle: true, launchIfStopped: false}));
+
+        button.connect('clicked', (_btn, clickedButton) => {
+            if (clickedButton === Clutter.BUTTON_SECONDARY) {
+                this._syncMenuItems(item);
+                panel.menu.toggle();
+                return;
+            }
+            if (panel.menu.isOpen)
+                panel.menu.close();
+            if (item.canToggle)
+                this.activate(item.target, global.get_current_time(), {toggle: true, launchIfStopped: false});
+        });
+        button.connect('key-press-event', (_actor, event) => {
+            const sym = event.get_key_symbol();
+            if (sym === Clutter.KEY_Menu ||
+                (sym === Clutter.KEY_F10 && (event.get_state() & Clutter.ModifierType.SHIFT_MASK))) {
+                this._syncMenuItems(item);
+                panel.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+
         Main.panel.addToStatusArea(`nslaunch-restore/${key}`, panel, 0, 'right');
         return item;
+    }
+
+    _buildIconMenu(item) {
+        const menu = item.panel.menu;
+        const header = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const headerBox = new St.BoxLayout({
+            orientation: Clutter.Orientation.HORIZONTAL,
+            x_expand: true,
+            style: 'spacing: 10px;',
+        });
+        const headerIcon = appIcon(item.target, 'popup-menu-icon');
+        applyTrayColor(headerIcon, item.target.trayColor);
+        const textBox = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            style: 'spacing: 2px;',
+        });
+        const titleLabel = new St.Label({text: item.target.app, style: 'font-weight: bold;'});
+        const subLabel = new St.Label({text: '', style: 'font-size: 0.85em; opacity: 0.78;'});
+        textBox.add_child(titleLabel);
+        textBox.add_child(subLabel);
+        headerBox.add_child(headerIcon);
+        headerBox.add_child(textBox);
+        header.add_child(headerBox);
+        menu.addMenuItem(header);
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const showItem = new PopupMenu.PopupMenuItem('Show');
+        showItem.connect('activate', () => {
+            this.activate(item.target, global.get_current_time(), {toggle: false, launchIfStopped: false});
+        });
+        menu.addMenuItem(showItem);
+
+        const hideItem = new PopupMenu.PopupMenuItem('Hide');
+        hideItem.connect('activate', () => {
+            this.hide(item.target);
+        });
+        menu.addMenuItem(hideItem);
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        let manageItem = null;
+        if (this._onManage) {
+            manageItem = new PopupMenu.PopupMenuItem(`Manage "${item.target.profile}"…`);
+            manageItem.connect('activate', () => {
+                this._onManage(item.target.profile);
+            });
+            menu.addMenuItem(manageItem);
+        }
+
+        const quitItem = new PopupMenu.PopupMenuItem(`Quit ${item.target.app}`);
+        quitItem.connect('activate', () => {
+            this.quit(item.target);
+        });
+        menu.addMenuItem(quitItem);
+
+        item.menuParts = {headerIcon, titleLabel, subLabel, showItem, hideItem, manageItem, quitItem};
+        this._syncMenuItems(item);
+    }
+
+    _syncMenuItems(item) {
+        const {target, windows, menuParts} = item;
+        if (!menuParts)
+            return;
+        const backendLabel = BACKEND_NAMES[target.backend] ?? target.backend.toUpperCase();
+        const sourceTag = target.source === 'dynamic' ? ' · Dynamic' : '';
+        menuParts.titleLabel.text = target.app;
+        menuParts.subLabel.text = `${target.profile} · ${backendLabel}${sourceTag}`;
+        applyTrayColor(menuParts.headerIcon, target.trayColor);
+
+        const hasWindows = windows.length > 0;
+        const hasVisibleWindow = windows.some(w => !w.minimized && w.can_minimize());
+        menuParts.showItem.label.text = !hasWindows && target.reopenHidden ? 'Reopen' : 'Show';
+        menuParts.showItem.setSensitive(hasWindows || Boolean(target.reopenHidden));
+        menuParts.hideItem.setSensitive(hasVisibleWindow);
+        if (menuParts.manageItem)
+            menuParts.manageItem.label.text = `Manage "${target.profile}"…`;
+        menuParts.quitItem.label.text = `Quit ${target.app}`;
+    }
+
+    async hide(target) {
+        const key = appKey(target);
+        try {
+            const state = await this._queryWindows();
+            if (this._lifetime.is_cancelled())
+                return;
+            const running = this._runningApps(state).get(key);
+            if (!running)
+                return;
+            for (const window of running.windows) {
+                if (!window.minimized && window.can_minimize())
+                    window.minimize();
+            }
+        } catch (_error) {
+            this._notifyFailure(target);
+        } finally {
+            if (!this._lifetime.is_cancelled())
+                this._schedule();
+        }
+    }
+
+    async quit(target) {
+        const key = appKey(target);
+        const timestamp = global.get_current_time();
+        try {
+            const state = await this._queryWindows();
+            if (this._lifetime.is_cancelled())
+                return;
+            const running = this._runningApps(state).get(key);
+            if (running && running.windows.length > 0) {
+                for (const window of running.windows)
+                    window.delete(timestamp);
+            } else if (this._onStopApp) {
+                await this._onStopApp(target);
+            }
+        } catch (_error) {
+            this._notifyFailure(target);
+        } finally {
+            if (!this._lifetime.is_cancelled())
+                this._schedule();
+        }
     }
 
     async activate(target, timestamp, {toggle, launchIfStopped}) {

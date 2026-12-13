@@ -299,6 +299,10 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 desktop += ["--args", str(uri_fd)]
                 command = [sys.executable, str(Path(__file__).with_name("desktop_links.py")), "exec", "--", *command]
         shared_files = shared_mounts(mounts, mount_cwd, stack, pass_fds)
+        if app_tag is not None:
+            args += ["--setenv", "NSLAUNCH_PROFILE", app_tag[0],
+                     "--setenv", "NSLAUNCH_BACKEND", app_tag[1],
+                     "--setenv", "NSLAUNCH_APP_ID", app_tag[2]]
         work_dir = CWD_MOUNT if mount_cwd else GUEST_HOME
         child = subprocess.Popen([*args, *desktop, *shared_files, "--chdir", str(work_dir), "--", *command], pass_fds=pass_fds)
         try:

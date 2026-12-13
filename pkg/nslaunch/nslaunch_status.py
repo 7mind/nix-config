@@ -102,11 +102,15 @@ def restore_state(runtime: Path, targets: dict[str, dict[str, dict]], pids: list
     running = {}
     for app in by_pid.values():
         if app.app_id is not None and (target := targets.get(app.profile, {}).get(app.app_id)):
-            running[app.pid] = dict(profile=app.profile, backend=app.backend, appId=app.app_id,
-                                    app=target["app"], icon=target["icon"], reopenHidden=target["reopenHidden"],
-                                    panelIcon=target["panelIcon"], showWhileVisible=target["showWhileVisible"],
-                                    trayColor=target["trayColor"],
-                                    instance=f"{app.pid}:{app.start}")
+            entry = dict(profile=app.profile, backend=app.backend, appId=app.app_id,
+                         app=target["app"], icon=target["icon"], reopenHidden=target["reopenHidden"],
+                         panelIcon=target["panelIcon"], showWhileVisible=target["showWhileVisible"],
+                         trayColor=target["trayColor"],
+                         source=target.get("source", "declarative"),
+                         instance=f"{app.pid}:{app.start}")
+            if "permissions" in target:
+                entry["permissions"] = target["permissions"]
+            running[app.pid] = entry
     windows = []
     for window_pid in pids:
         pid = window_pid
@@ -151,7 +155,13 @@ def main() -> None:
     if args.command == "running":
         result = running(args.runtime)
     else:
-        state = restore_state(args.runtime, json.loads(args.configured_apps.read_text()), args.pid)
+        raw_targets = json.loads(args.configured_apps.read_text())
+        if isinstance(raw_targets, dict) and "restoreApps" in raw_targets:
+            import nslaunch_state
+            targets = nslaunch_state.build_restore_targets(raw_targets)
+        else:
+            targets = raw_targets
+        state = restore_state(args.runtime, targets, args.pid)
         if args.command == "restorable":
             result = [{k: window[k] for k in ("pid", "profile", "backend", "appId", "app", "icon")}
                       for window in state["windows"] if window["panelIcon"]]
