@@ -2,9 +2,11 @@
 """Privileged host daemon managing dynamic nslaunch network namespaces and VPN backends."""
 
 import argparse
+import array
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import fcntl
 import importlib.util
 import json
 import os
@@ -30,6 +32,10 @@ SEARCH_REPLY_TIMEOUT = 25 * 60
 DEFAULT_REPLY_TIMEOUT = 90
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 URL_PATTERN = re.compile(r"https://[^\s\"'<>]+")
+SSH_PORT_BASE = 42000
+TUNSETIFF = 0x400454CA
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
 
 NSSWITCH_CONTENT = """passwd: files
 group: files
@@ -462,8 +468,139 @@ table inet nslaunch_ts {{
             raise DynamicError(str(error)) from error
 
 
+class SshDriver:
+    def __init__(self, template: dict, state_dir: Path, runtime_dir: Path, netns_etc_dir: Path):
+        self.template = template
+        self.state_dir = state_dir
+        self.runtime_dir = runtime_dir
+        self.netns_etc_dir = netns_etc_dir
+
+    def local_port(self, record: SandboxRecord) -> int:
+        return SSH_PORT_BASE + record.slot
+
+    def tun_name(self, record: SandboxRecord) -> str:
+        return f"ssh-{record.slot}"
+
+    def start(self, record: SandboxRecord) -> None:
+        ns = record.namespace
+        tun = self.tun_name(record)
+        ns_addr = f"10.208.0.{record.slot * 4 + 2}/30"
+        write_resolver_files(self.netns_etc_dir, ns, "127.0.0.53")
+
+        ns_path = Path("/run/netns", ns)
+        if ns_path.exists():
+            check = run_cmd("ip", "-n", ns, "link", "show", "dev", tun, check=False)
+            if check.returncode == 0:
+                return
+            run_cmd("ip", "netns", "del", ns, check=False)
+
+        run_cmd("ip", "netns", "add", ns)
+        run_cmd("ip", "-n", ns, "link", "set", "lo", "up")
+        run_cmd("ip", "-n", ns, "tuntap", "add", "dev", tun, "mode", "tun")
+        run_cmd("ip", "-n", ns, "addr", "add", ns_addr, "dev", tun)
+        run_cmd("ip", "-n", ns, "link", "set", tun, "mtu", "1500", "up")
+        run_cmd("ip", "-n", ns, "route", "add", "default", "dev", tun)
+        nft_rules = f"""
+table inet nslaunch_ssh {{
+  chain output {{
+    type filter hook output priority 100; policy drop;
+    oifname "lo" accept
+    oifname "{tun}" meta l4proto tcp accept
+    counter reject with icmpx type admin-prohibited
+  }}
+  chain forward {{
+    type filter hook forward priority 100; policy drop;
+  }}
+}}
+"""
+        run_cmd("ip", "netns", "exec", ns, "nft", "-f", "-", input_text=nft_rules)
+
+    def stop(self, record: SandboxRecord, purge: bool) -> None:
+        run_cmd("ip", "netns", "del", record.namespace, check=False)
+        remove_tree(self.netns_etc_dir / record.namespace)
+
+    def sync_host_firewall(self, ssh_records: list[SandboxRecord]) -> None:
+        if not ssh_records:
+            run_cmd("nft", "delete", "table", "inet", "nslaunch_ssh_host", check=False)
+            return
+        rules = []
+        for rec in ssh_records:
+            try:
+                uid = pwd.getpwnam(rec.owner).pw_uid
+            except KeyError:
+                continue
+            port = self.local_port(rec)
+            rules.append(f'    oifname "lo" tcp dport {port} meta skuid != {uid} reject with tcp reset')
+        script = (
+            "table inet nslaunch_ssh_host {\n"
+            "  chain output {\n"
+            "    type filter hook output priority 100; policy accept;\n"
+            "  }\n"
+            "}\n"
+            "flush table inet nslaunch_ssh_host\n"
+            "table inet nslaunch_ssh_host {\n"
+            "  chain output {\n"
+            "    type filter hook output priority 100; policy accept;\n"
+            + "\n".join(rules)
+            + ("\n" if rules else "")
+            + "  }\n"
+            "}\n"
+        )
+        run_cmd("nft", "-f", "-", input_text=script, check=False)
+
+    def open_fds(self, record: SandboxRecord) -> tuple[dict, list[int]]:
+        tun = self.tun_name(record)
+        last_error = "Could not attach to SSH sandbox interface"
+        for attempt in range(10):
+            parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-s", str(Path(__file__).resolve()), "open-ssh-fds",
+                     record.namespace, tun, str(child_sock.fileno())],
+                    pass_fds=(child_sock.fileno(),),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                child_sock.close()
+                parent_sock.settimeout(5)
+                fds = array.array("i")
+                msg, ancdata, _flags, _addr = parent_sock.recvmsg(1024, socket.CMSG_LEN(3 * fds.itemsize))
+                out, err = proc.communicate(timeout=5)
+                for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                    if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                        fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+                if proc.returncode == 0 and msg.strip() == b"ok" and len(fds) == 3:
+                    info = {
+                        "namespace": record.namespace,
+                        "slot": record.slot,
+                        "tun": tun,
+                        "localPort": self.local_port(record),
+                        "defaultDns": self.template.get("defaultDns", "1.1.1.1"),
+                    }
+                    return info, list(fds)
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                last_error = (err or out or last_error).strip()
+                if "Device or resource busy" in last_error and attempt < 9:
+                    time.sleep(0.2)
+                    continue
+                break
+            finally:
+                parent_sock.close()
+                try:
+                    child_sock.close()
+                except OSError:
+                    pass
+        raise DynamicError(last_error)
+
+
 class DynamicManager:
-    def __init__(self, config: dict, *, wg_driver=None, ts_driver=None):
+    def __init__(self, config: dict, *, wg_driver=None, ts_driver=None, ssh_driver=None):
         self.config = config
         self.state_dir = Path(config["stateDir"])
         self.runtime_dir = Path(config["runtimeDir"])
@@ -495,6 +632,10 @@ class DynamicManager:
                 config.get("tailscaledUnitPrefix", "nslaunch-dyn-tailscaled@"),
             )
 
+        self.ssh_driver = ssh_driver
+        if self.ssh_driver is None and config.get("ssh") is not None:
+            self.ssh_driver = SshDriver(config["ssh"], self.state_dir, self.runtime_dir, self.netns_etc_dir)
+
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.runtime_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
@@ -514,7 +655,16 @@ class DynamicManager:
             return self.wg_driver
         if backend == "ts" and self.ts_driver is not None:
             return self.ts_driver
+        if backend == "ssh" and self.ssh_driver is not None:
+            return self.ssh_driver
         raise DynamicError(f"Backend {backend!r} is not enabled for dynamic sandboxes")
+
+    def _sync_ssh_firewall(self) -> None:
+        if self.ssh_driver is None or not hasattr(self.ssh_driver, "sync_host_firewall"):
+            return
+        with self._registry_lock:
+            ssh_records = [rec for rec in self._records.values() if rec.backend == "ssh"]
+        self.ssh_driver.sync_host_firewall(ssh_records)
 
     def _load_registry(self) -> None:
         if not self.registry_file.exists():
@@ -543,9 +693,13 @@ class DynamicManager:
     def _serialize_for_user(self, record: SandboxRecord) -> dict:
         item = record.to_dict()
         item["nordvpn"] = record.backend == "wg" and bool((self.config.get("wg") or {}).get("nordvpn", False))
-        item["dns"] = (
-            "100.100.100.100" if record.backend == "ts" else (self.config.get("wg") or {}).get("dns", "")
-        )
+        if record.backend == "ts":
+            item["dns"] = "100.100.100.100"
+        elif record.backend == "ssh":
+            item["dns"] = "127.0.0.53"
+            item["localPort"] = SSH_PORT_BASE + record.slot
+        else:
+            item["dns"] = (self.config.get("wg") or {}).get("dns", "")
         return item
 
     def reconcile(self) -> None:
@@ -558,6 +712,7 @@ class DynamicManager:
                 driver.start(record)
             except Exception as error:
                 print(f"nslaunch-dynamicd: failed to restore {record.name}: {error}", file=sys.stderr, flush=True)
+        self._sync_ssh_firewall()
 
     def shutdown(self) -> None:
         with self._registry_lock:
@@ -588,8 +743,8 @@ class DynamicManager:
     def create_sandbox(self, owner: str, name: str, backend: str) -> dict:
         if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
             raise DynamicError("Sandbox name must be 1–24 lowercase letters, digits, or hyphens")
-        if backend not in ("ts", "wg"):
-            raise DynamicError("Backend must be 'ts' or 'wg'")
+        if backend not in ("ts", "wg", "ssh"):
+            raise DynamicError("Backend must be 'ts', 'wg', or 'ssh'")
         driver = self._driver_for(backend)
 
         with self._registry_lock:
@@ -627,6 +782,8 @@ class DynamicManager:
                 if isinstance(error, DynamicError):
                     raise
                 raise DynamicError(f"Could not start dynamic sandbox '{name}': {error}") from error
+        if backend == "ssh":
+            self._sync_ssh_firewall()
         return {"sandbox": self._serialize_for_user(record)}
 
     def destroy_sandbox(self, owner: str, name: str) -> dict:
@@ -646,7 +803,23 @@ class DynamicManager:
                 self._records.pop(name, None)
                 self._save_registry()
             driver.stop(record, purge=True)
+        if record.backend == "ssh":
+            self._sync_ssh_firewall()
         return {"destroyed": name}
+
+    def ssh_attach(self, owner: str, name: str) -> tuple[dict, list[int]]:
+        if owner not in self.allowed_users:
+            raise DynamicError("Dynamic sandboxes are not enabled for this user")
+        if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
+            raise DynamicError("Invalid sandbox name")
+        with self._registry_lock:
+            record = self._records.get(name)
+            if record is None or record.owner != owner or record.backend != "ssh":
+                raise DynamicError(f"Dynamic SSH sandbox '{name}' not found")
+        driver = self._driver_for("ssh")
+        with self._sandbox_lock(name):
+            driver.start(record)
+            return driver.open_fds(record)
 
     def vpn_request(self, owner: str, request: dict) -> dict:
         name = request.get("name")
@@ -696,6 +869,11 @@ def send_message(connection: socket.socket, message: dict) -> None:
     connection.sendall(json.dumps(message, ensure_ascii=True).encode() + b"\n")
 
 
+def send_message_with_fds(connection: socket.socket, message: dict, fds: list[int]) -> None:
+    payload = json.dumps(message, ensure_ascii=True).encode() + b"\n"
+    connection.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+
+
 class DynamicUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -718,6 +896,17 @@ class DynamicHandler(socketserver.BaseRequestHandler):
             except KeyError as error:
                 raise DynamicError("Unknown desktop user") from error
             request = read_message(conn, REQUEST_LIMIT)
+            if request.get("operation") == "ssh-attach":
+                reply, fds = self.server.manager.ssh_attach(owner, request.get("name"))
+                try:
+                    send_message_with_fds(conn, reply, fds)
+                finally:
+                    for fd in fds:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                return
             reply = self.server.manager.handle_request(owner, request)
             send_message(conn, reply)
         except DynamicError as error:
@@ -739,6 +928,71 @@ def exchange(socket_path: str, request: dict, timeout: int = DEFAULT_REPLY_TIMEO
         conn.connect(socket_path)
         send_message(conn, request)
         return read_message(conn, REPLY_LIMIT)
+
+
+def exchange_with_fds(socket_path: str, request: dict, expected_fds: int = 3,
+                      timeout: int = DEFAULT_REPLY_TIMEOUT) -> tuple[dict, list[int]]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(socket_path)
+        send_message(conn, request)
+        fds = array.array("i")
+        chunks = []
+        while True:
+            data, ancdata, _flags, _addr = conn.recvmsg(4096, socket.CMSG_LEN(expected_fds * fds.itemsize))
+            for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                    fds.frombytes(cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks)
+        if not raw.endswith(b"\n"):
+            for fd in fds:
+                os.close(fd)
+            raise DynamicError("Invalid dynamic control response")
+        reply = json.loads(raw)
+        if not isinstance(reply, dict):
+            for fd in fds:
+                os.close(fd)
+            raise DynamicError("Invalid dynamic control response")
+        if "error" in reply:
+            for fd in fds:
+                os.close(fd)
+            raise DynamicError(str(reply["error"]))
+        return reply, list(fds)
+
+
+def open_ssh_fds_helper(namespace: str, tun_ifname: str, sock_fd: int) -> int:
+    ns_fd = os.open(f"/run/netns/{namespace}", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        os.setns(ns_fd, os.CLONE_NEWNET)
+    finally:
+        os.close(ns_fd)
+
+    tun_fd = os.open("/dev/net/tun", os.O_RDWR)
+    dns_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    dns_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        ifr = struct.pack("16sH22x", tun_ifname.encode("ascii"), IFF_TUN | IFF_NO_PI)
+        fcntl.ioctl(tun_fd, TUNSETIFF, ifr)
+        dns_udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        dns_udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        dns_udp.bind(("127.0.0.53", 53))
+        dns_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        dns_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        dns_tcp.bind(("127.0.0.53", 53))
+        dns_tcp.listen(64)
+        with socket.fromfd(sock_fd, socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+            fds = array.array("i", [tun_fd, dns_udp.fileno(), dns_tcp.fileno()])
+            channel.sendmsg([b"ok\n"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fds)])
+        return 0
+    finally:
+        os.close(tun_fd)
+        dns_udp.close()
+        dns_tcp.close()
 
 
 def _sd_notify(state: str) -> None:
@@ -786,6 +1040,10 @@ def main() -> int:
     sub = parser.add_subparsers(dest="mode", required=True)
     srv = sub.add_parser("serve")
     srv.add_argument("config", type=Path)
+    ofds = sub.add_parser("open-ssh-fds")
+    ofds.add_argument("namespace")
+    ofds.add_argument("tun_ifname")
+    ofds.add_argument("sock_fd", type=int)
     req = sub.add_parser("request")
     req.add_argument("socket")
     req.add_argument("payload")
@@ -794,6 +1052,8 @@ def main() -> int:
 
     if args.mode == "serve":
         return serve_daemon(args.config)
+    if args.mode == "open-ssh-fds":
+        return open_ssh_fds_helper(args.namespace, args.tun_ifname, args.sock_fd)
     try:
         payload = json.loads(args.payload)
         timeout = SEARCH_REPLY_TIMEOUT if args.long_timeout else DEFAULT_REPLY_TIMEOUT

@@ -10,13 +10,15 @@ import pwd
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
+import time
 
 
 COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
-BACKEND_LABELS = {"ts": "Tailscale", "wg": "WireGuard", "nb": "NetBird"}
+BACKEND_LABELS = {"ts": "Tailscale", "wg": "WireGuard", "nb": "NetBird", "ssh": "SSH Proxy"}
 DEFAULT_PALETTE = [
     "#3584E4",  # Blue
     "#26A269",  # Green
@@ -291,6 +293,9 @@ def build_desktop_profiles(manifest: dict, live_dynamic: list[dict] | None = Non
             "netbird": False,
             "wireguard": backend == "wg",
             "nordvpn": bool(record.get("nordvpn", False)),
+            "ssh": backend == "ssh",
+            "sshHost": meta.get("sshHost", "") if backend == "ssh" else None,
+            "sshDns": meta.get("sshDns", (manifest.get("dynamic") or {}).get("sshDefaultDns", "1.1.1.1")) if backend == "ssh" else None,
             "apps": apps_list,
             "appConfig": apps_cfg,
             "createdAt": record.get("createdAt", ""),
@@ -351,6 +356,8 @@ def catalog_summary(manifest: dict) -> dict:
         if dyn.get("wgEnabled"):
             label = "NordVPN (WireGuard)" if dyn.get("nordvpn") else "WireGuard"
             backends.append({"id": "wg", "label": label, "description": "Independent WireGuard tunnel with dedicated exit selection"})
+        if dyn.get("sshEnabled"):
+            backends.append({"id": "ssh", "label": "SSH Proxy", "description": "Independent tunnel over an existing SSH host (TCP + DNS, no remote software)"})
     apps = []
     for app_id, spec in (manifest.get("appCatalog") or {}).items():
         apps.append({
@@ -364,6 +371,7 @@ def catalog_summary(manifest: dict) -> dict:
         "dynamicEnabled": allowed and bool(backends),
         "backends": backends,
         "palette": DEFAULT_PALETTE,
+        "sshDefaultDns": dyn.get("sshDefaultDns", "1.1.1.1"),
         "apps": apps,
     }
 
@@ -437,12 +445,89 @@ def stop_running_apps(runtime: Path, profile: str, backend: str | None = None, a
     return stopped
 
 
-def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, apps_raw: dict | None) -> dict:
+def _systemctl_user(*args: str, check: bool = False) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=check,
+    )
+
+
+def _import_ssh_agent_env() -> None:
+    if os.environ.get("SSH_AUTH_SOCK"):
+        _systemctl_user("import-environment", "SSH_AUTH_SOCK", check=False)
+
+
+def _ssh_unit(name: str) -> str:
+    return f"nslaunch-ssh@{name}.service"
+
+
+def _ssh_status_dict(manifest: dict, name: str) -> dict:
+    ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
+    state = load_xdg_state()
+    meta = (state.get("sandboxes") or {}).get(name) or {}
+    default_dns = (manifest.get("dynamic") or {}).get("sshDefaultDns", "1.1.1.1")
+    host = meta.get("sshHost", "")
+    dns = meta.get("sshDns", default_dns)
+    active_proc = _systemctl_user("is-active", _ssh_unit(name), check=False)
+    service_active = active_proc.returncode == 0
+    file_data = {}
+    try:
+        st_file = ssh_mod.status_file_path(name)
+        if st_file.exists():
+            raw = json.loads(st_file.read_text())
+            if isinstance(raw, dict):
+                file_data = raw
+    except (OSError, ValueError):
+        file_data = {}
+
+    if not service_active:
+        return {
+            "state": "Disconnected",
+            "host": host,
+            "dns": dns,
+            "connectedSince": None,
+            "lastError": file_data.get("lastError"),
+            "reconnectCount": int(file_data.get("reconnectCount") or 0),
+            "serviceActive": False,
+        }
+    return {
+        "state": file_data.get("state") or "Connecting",
+        "host": file_data.get("host") or host,
+        "dns": file_data.get("dns") or dns,
+        "connectedSince": file_data.get("connectedSince"),
+        "lastError": file_data.get("lastError"),
+        "reconnectCount": int(file_data.get("reconnectCount") or 0),
+        "serviceActive": True,
+    }
+
+
+def _wait_ssh_status(manifest: dict, name: str, timeout_s: float = 1.5) -> dict:
+    deadline = time.monotonic() + timeout_s
+    st = _ssh_status_dict(manifest, name)
+    while time.monotonic() < deadline and st.get("state") == "Connecting":
+        time.sleep(0.15)
+        st = _ssh_status_dict(manifest, name)
+    return st
+
+
+def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, apps_raw: dict | None,
+                   *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
     if not NAME_PATTERN.fullmatch(name):
         raise ValueError("Sandbox name must be 1–24 lowercase letters, digits, or hyphens")
     catalog = manifest.get("appCatalog") or {}
     clean_color = validate_color(color)
     apps_cfg = normalize_apps_config(apps_raw, catalog)
+
+    ssh_extra: dict = {}
+    if backend == "ssh":
+        ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
+        default_dns = (manifest.get("dynamic") or {}).get("sshDefaultDns", "1.1.1.1")
+        ssh_extra["sshHost"] = ssh_mod.validate_ssh_host(ssh_host or "")
+        ssh_extra["sshDns"] = ssh_mod.validate_dns_ip(ssh_dns, default=default_dns)
 
     reply = query_dynamicd(manifest, {"operation": "create", "name": name, "backend": backend})
     if "error" in reply:
@@ -453,16 +538,21 @@ def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, a
         "backend": backend,
         "trayColor": clean_color,
         "apps": apps_cfg,
+        **ssh_extra,
     }
     save_xdg_state(state)
     live = list_live_dynamic(manifest)
     sync_desktop_files(manifest, live, state)
+    if backend == "ssh":
+        _import_ssh_agent_env()
+        _systemctl_user("enable", "--now", _ssh_unit(name), check=False)
     created = next((p for p in build_desktop_profiles(manifest, live, state) if p["name"] == name), None)
     return {"sandbox": created or reply["sandbox"]}
 
 
 def dynamic_update(manifest: dict, name: str, color_provided: bool, color: str | None,
-                   apps_provided: bool, apps_raw: dict | None) -> dict:
+                   apps_provided: bool, apps_raw: dict | None,
+                   *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
     live = list_live_dynamic(manifest)
     match = next((item for item in live if item["name"] == name), None)
     if match is None:
@@ -477,9 +567,22 @@ def dynamic_update(manifest: dict, name: str, color_provided: bool, color: str |
         entry["apps"] = normalize_apps_config(apps_raw, catalog)
     elif "apps" not in entry:
         entry["apps"] = normalize_apps_config(None, catalog)
+    ssh_changed = False
+    if match["backend"] == "ssh":
+        ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
+        default_dns = (manifest.get("dynamic") or {}).get("sshDefaultDns", "1.1.1.1")
+        if ssh_host is not None:
+            entry["sshHost"] = ssh_mod.validate_ssh_host(ssh_host)
+            ssh_changed = True
+        if ssh_dns is not None:
+            entry["sshDns"] = ssh_mod.validate_dns_ip(ssh_dns, default=default_dns)
+            ssh_changed = True
     state["sandboxes"][name] = entry
     save_xdg_state(state)
     sync_desktop_files(manifest, live, state)
+    if ssh_changed:
+        _import_ssh_agent_env()
+        _systemctl_user("reload-or-restart", _ssh_unit(name), check=False)
     updated = next((p for p in build_desktop_profiles(manifest, live, state) if p["name"] == name), None)
     return {"sandbox": updated}
 
@@ -488,6 +591,12 @@ def dynamic_destroy(manifest: dict, name: str, delete_data: bool) -> dict:
     runtime_env = os.environ.get("XDG_RUNTIME_DIR", "")
     if runtime_env.startswith("/"):
         stop_running_apps(Path(runtime_env) / "nslaunch", name)
+    live_before = list_live_dynamic(manifest)
+    match = next((item for item in live_before if item["name"] == name), None)
+    if match is not None and match.get("backend") == "ssh":
+        _systemctl_user("disable", "--now", _ssh_unit(name), check=False)
+        if runtime_env.startswith("/"):
+            (Path(runtime_env) / "nslaunch" / f"ssh-{name}.status.json").unlink(missing_ok=True)
     reply = query_dynamicd(manifest, {"operation": "destroy", "name": name})
     if "error" in reply:
         raise ValueError(reply["error"])
@@ -505,16 +614,74 @@ def dynamic_destroy(manifest: dict, name: str, delete_data: bool) -> dict:
             shutil.rmtree(profile_root)
             deleted_data = True
         net_only = xdg_data_root() / "network-only"
-        for backend in ("ts", "wg"):
+        for backend in ("ts", "wg", "ssh"):
             net_dir = net_only / backend / name
             if net_dir.exists() and not net_dir.is_symlink():
                 shutil.rmtree(net_dir)
     return {"destroyed": name, "deletedData": deleted_data}
 
 
+def ssh_desktop_control(manifest: dict, profile: str, args: list[str]) -> tuple[dict, int]:
+    if not args:
+        return {"error": "Missing SSH operation"}, 2
+    op = args[0]
+    ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
+    dyn = manifest.get("dynamic") or {}
+    ssh_bin = dyn.get("sshBin", "ssh")
+    keyscan_bin = dyn.get("sshKeyscanBin", "ssh-keyscan")
+    keygen_bin = dyn.get("sshKeygenBin", "ssh-keygen")
+
+    if op == "hosts":
+        return {"hosts": ssh_mod.parse_ssh_config()}, 0
+
+    live = list_live_dynamic(manifest)
+    if not any(item["name"] == profile and item["backend"] == "ssh" for item in live):
+        return {"error": f"Dynamic SSH sandbox '{profile}' not found"}, 1
+
+    if op == "status":
+        return {"status": _ssh_status_dict(manifest, profile)}, 0
+    if op == "connect":
+        _import_ssh_agent_env()
+        res = _systemctl_user("start", _ssh_unit(profile), check=False)
+        if res.returncode != 0:
+            return {"error": (res.stderr or "Could not start SSH tunnel user service").strip()}, 1
+        return {"status": _wait_ssh_status(manifest, profile)}, 0
+    if op == "disconnect":
+        res = _systemctl_user("stop", _ssh_unit(profile), check=False)
+        if res.returncode != 0:
+            return {"error": (res.stderr or "Could not stop SSH tunnel user service").strip()}, 1
+        return {"status": _ssh_status_dict(manifest, profile)}, 0
+    if op == "reconnect":
+        _import_ssh_agent_env()
+        res = _systemctl_user("reload-or-restart", _ssh_unit(profile), check=False)
+        if res.returncode != 0:
+            return {"error": (res.stderr or "Could not restart SSH tunnel user service").strip()}, 1
+        return {"status": _wait_ssh_status(manifest, profile)}, 0
+    if op == "set-host":
+        if len(args) not in (2, 3):
+            return {"error": "set-host requires HOST [DNS]"}, 2
+        host = args[1]
+        dns = args[2] if len(args) == 3 else None
+        dynamic_update(manifest, profile, False, None, False, None, ssh_host=host, ssh_dns=dns)
+        return {"status": _wait_ssh_status(manifest, profile)}, 0
+    if op in ("inspect-host-key", "trust-host-key"):
+        target_host = args[1] if len(args) >= 2 else ((load_xdg_state().get("sandboxes") or {}).get(profile) or {}).get("sshHost", "")
+        if not target_host:
+            return {"error": "No SSH host configured for this sandbox"}, 2
+        if op == "inspect-host-key":
+            return ssh_mod.inspect_host_key(ssh_bin, keyscan_bin, keygen_bin, target_host), 0
+        trusted = ssh_mod.trust_host_key(ssh_bin, keyscan_bin, keygen_bin, target_host)
+        _import_ssh_agent_env()
+        _systemctl_user("reload-or-restart", _ssh_unit(profile), check=False)
+        return {**trusted, "status": _wait_ssh_status(manifest, profile)}, 0
+    return {"error": f"Unsupported SSH operation: {op}"}, 2
+
+
 def dynamic_vpn_control(manifest: dict, backend: str, profile: str, args: list[str]) -> tuple[dict, int]:
     if not args:
         return {"error": "Missing VPN operation"}, 2
+    if backend == "ssh":
+        return ssh_desktop_control(manifest, profile, args)
     op = args[0]
     req: dict = {"operation": "vpn", "name": profile, "backend": backend, "vpnOperation": op}
     long_timeout = False
@@ -552,6 +719,7 @@ def main() -> int:
 
     sub.add_parser("desktop-profiles")
     sub.add_parser("catalog")
+    sub.add_parser("ssh-hosts")
     sub.add_parser("restore-targets")
 
     res = sub.add_parser("resolve-launch")
@@ -575,15 +743,19 @@ def main() -> int:
     dyn_sub.add_parser("list")
     dc = dyn_sub.add_parser("create")
     dc.add_argument("--name", required=True)
-    dc.add_argument("--backend", required=True, choices=("ts", "wg"))
+    dc.add_argument("--backend", required=True, choices=("ts", "wg", "ssh"))
     dc.add_argument("--color", default=None)
     dc.add_argument("--apps-json", default=None)
+    dc.add_argument("--ssh-host", default=None)
+    dc.add_argument("--ssh-dns", default=None)
 
     du = dyn_sub.add_parser("update")
     du.add_argument("--name", required=True)
     du.add_argument("--color", default=None)
     du.add_argument("--clear-color", action="store_true")
     du.add_argument("--apps-json", default=None)
+    du.add_argument("--ssh-host", default=None)
+    du.add_argument("--ssh-dns", default=None)
 
     dd = dyn_sub.add_parser("destroy")
     dd.add_argument("--name", required=True)
@@ -598,6 +770,10 @@ def main() -> int:
             return 0
         if args.command == "catalog":
             print(json.dumps(catalog_summary(manifest)))
+            return 0
+        if args.command == "ssh-hosts":
+            ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
+            print(json.dumps({"hosts": ssh_mod.parse_ssh_config()}))
             return 0
         if args.command == "restore-targets":
             print(json.dumps(build_restore_targets(manifest)))
@@ -624,14 +800,20 @@ def main() -> int:
                 return 0
             if args.dyn_op == "create":
                 apps_raw = json.loads(args.apps_json) if args.apps_json is not None else None
-                print(json.dumps(dynamic_create(manifest, args.name, args.backend, args.color, apps_raw)))
+                print(json.dumps(dynamic_create(
+                    manifest, args.name, args.backend, args.color, apps_raw,
+                    ssh_host=args.ssh_host, ssh_dns=args.ssh_dns,
+                )))
                 return 0
             if args.dyn_op == "update":
                 color_provided = args.color is not None or args.clear_color
                 color_val = None if args.clear_color else args.color
                 apps_provided = args.apps_json is not None
                 apps_raw = json.loads(args.apps_json) if apps_provided else None
-                print(json.dumps(dynamic_update(manifest, args.name, color_provided, color_val, apps_provided, apps_raw)))
+                print(json.dumps(dynamic_update(
+                    manifest, args.name, color_provided, color_val, apps_provided, apps_raw,
+                    ssh_host=args.ssh_host, ssh_dns=args.ssh_dns,
+                )))
                 return 0
             if args.dyn_op == "destroy":
                 print(json.dumps(dynamic_destroy(manifest, args.name, args.delete_data)))

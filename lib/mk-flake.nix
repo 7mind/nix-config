@@ -230,6 +230,7 @@ in
               cp ${../pkg/nslaunch/netbird-network-policy.py} pkg/nslaunch/netbird-network-policy.py
               cp ${../pkg/nslaunch/tailscale-control.py} pkg/nslaunch/tailscale-control.py
               cp ${../pkg/nslaunch/dynamicd.py} pkg/nslaunch/dynamicd.py
+              cp ${../pkg/nslaunch/ssh_tunnel.py} pkg/nslaunch/ssh_tunnel.py
               cp ${../pkg/nslaunch/nslaunch_state.py} pkg/nslaunch/nslaunch_state.py
               cp ${../pkg/nslaunch/nslaunch_status.py} pkg/nslaunch/nslaunch_status.py
               cp ${../pkg/nslaunch/manager.py} pkg/nslaunch/manager.py

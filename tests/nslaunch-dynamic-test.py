@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for dynamicd.py, nslaunch_state.py, and manager.py helpers."""
 
+import asyncio
 import importlib.util
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -25,6 +27,7 @@ def load_module(name: str, filename: str):
 
 dynamicd = load_module("nslaunch_test_dynamicd", "dynamicd.py")
 nslaunch_state = load_module("nslaunch_test_state", "nslaunch_state.py")
+ssh_tunnel = load_module("nslaunch_test_ssh_tunnel", "ssh_tunnel.py")
 manager = load_module("nslaunch_test_manager", "manager.py")
 
 
@@ -59,6 +62,7 @@ class DynamicManagerTest(unittest.TestCase):
         root = Path(tmp.name)
         self.wg = FakeDriver("wg")
         self.ts = FakeDriver("ts")
+        self.ssh = FakeDriver("ssh")
         self.config = {
             "socketPath": str(root / "run/control.sock"),
             "stateDir": str(root / "state"),
@@ -69,12 +73,13 @@ class DynamicManagerTest(unittest.TestCase):
             "declarativeNames": ["nebi", "nord"],
             "slotMin": 32,
             "slotMax": 34,
-            "maxPerUser": 2,
+            "maxPerUser": 3,
             "tailscaleBin": "/bin/false",
             "ts": {"authKeyFile": None, "defaultExitNode": "exit-a"},
             "wg": {"dns": "103.86.96.100", "nordvpn": True},
+            "ssh": {"defaultDns": "1.1.1.1"},
         }
-        self.mgr = dynamicd.DynamicManager(self.config, wg_driver=self.wg, ts_driver=self.ts)
+        self.mgr = dynamicd.DynamicManager(self.config, wg_driver=self.wg, ts_driver=self.ts, ssh_driver=self.ssh)
 
     def test_create_list_allowlist_and_destroy(self):
         created = self.mgr.handle_request("alice", {"operation": "create", "name": "research", "backend": "wg"})
@@ -101,15 +106,22 @@ class DynamicManagerTest(unittest.TestCase):
         })
         self.assertEqual(login_res["authUrl"], "https://login.tailscale.com/a/test123")
 
+        # Alice creates an SSH sandbox too
+        created_ssh = self.mgr.handle_request("alice", {"operation": "create", "name": "jump", "backend": "ssh"})
+        self.assertEqual(created_ssh["sandbox"]["slot"], 34)
+        self.assertEqual(created_ssh["sandbox"]["namespace"], "ssh-jump")
+        self.assertEqual(created_ssh["sandbox"]["localPort"], 42034)
+        self.assertEqual(self.ssh.started, ["jump"])
+
         # Max per user enforced
         with self.assertRaisesRegex(dynamicd.DynamicError, "Maximum number"):
-            self.mgr.handle_request("alice", {"operation": "create", "name": "third", "backend": "wg"})
+            self.mgr.handle_request("alice", {"operation": "create", "name": "fourth", "backend": "wg"})
 
         # Destroy cleans up registry and allowlist
         self.mgr.handle_request("alice", {"operation": "destroy", "name": "research"})
         self.assertEqual(self.wg.stopped, [("research", True)])
         allowlist = (Path(self.config["runtimeDir"]) / "enter-netns.tsv").read_text()
-        self.assertEqual(allowlist, "ts-work-ts\talice\n")
+        self.assertEqual(allowlist, "ssh-jump\talice\nts-work-ts\talice\n")
 
     def test_rejects_reserved_invalid_and_rolls_back_failed_start(self):
         with self.assertRaisesRegex(dynamicd.DynamicError, "reserved"):
@@ -231,6 +243,72 @@ class UserStateTest(unittest.TestCase):
         self.assertFalse(slack_desktop.exists())
 
 
+class SshTunnelHelpersTest(unittest.TestCase):
+    def test_parse_ssh_config_with_includes_and_wildcards(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ssh_dir = root / ".ssh"
+            conf_d = ssh_dir / "config.d"
+            conf_d.mkdir(parents=True)
+            (conf_d / "work.conf").write_text(
+                "Host prod-jump\n  HostName 203.0.113.10\n  User ops\n  Port 2222\n"
+            )
+            (ssh_dir / "config").write_text(
+                "Include config.d/*.conf\n"
+                "Host *.internal *\n  User ignored\n"
+                "Match host foo\n  User matchignored\n"
+                "Host home-box lab\n  HostName 198.51.100.5\n  User pavel\n"
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(root)}):
+                hosts = ssh_tunnel.parse_ssh_config()
+            by_alias = {h["alias"]: h for h in hosts}
+            self.assertEqual([h["alias"] for h in hosts], ["prod-jump", "home-box", "lab"])
+            self.assertEqual(by_alias["prod-jump"]["port"], "2222")
+            self.assertEqual(by_alias["home-box"]["hostname"], "198.51.100.5")
+            self.assertEqual(by_alias["lab"]["user"], "pavel")
+
+    def test_error_classification_and_validation(self):
+        self.assertEqual(ssh_tunnel.classify_ssh_error("Host key verification failed.\n")[0], "HostKeyUnknown")
+        self.assertEqual(ssh_tunnel.classify_ssh_error("REMOTE HOST IDENTIFICATION HAS CHANGED!\n")[0], "HostKeyChanged")
+        self.assertEqual(ssh_tunnel.classify_ssh_error("Permission denied (publickey).\n")[0], "AuthFailed")
+        state, _, retry = ssh_tunnel.classify_ssh_error("Connection reset by peer\n")
+        self.assertEqual((state, retry), ("Reconnecting", True))
+        self.assertEqual(ssh_tunnel.validate_ssh_host("  my-vps  "), "my-vps")
+        with self.assertRaises(ValueError):
+            ssh_tunnel.validate_ssh_host("-oProxyCommand=evil")
+        self.assertEqual(ssh_tunnel.validate_dns_ip("9.9.9.9"), "9.9.9.9")
+
+    def test_dns_over_socks5_roundtrip(self):
+        expected_reply = b"\xab\xcd\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00"
+        sample_query = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+
+        async def _run():
+            async def _fake_socks(reader, writer):
+                greeting = await reader.readexactly(3)
+                assert greeting == b"\x05\x01\x00"
+                writer.write(b"\x05\x00")
+                await writer.drain()
+                req = await reader.readexactly(10)
+                assert req[:4] == b"\x05\x01\x00\x01"
+                assert struct.unpack("!H", req[8:10])[0] == 53
+                writer.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                await writer.drain()
+                qlen = struct.unpack("!H", await reader.readexactly(2))[0]
+                q = await reader.readexactly(qlen)
+                assert q == sample_query
+                writer.write(struct.pack("!H", len(expected_reply)) + expected_reply)
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            srv = await asyncio.start_server(_fake_socks, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            async with srv:
+                return await ssh_tunnel.forward_dns_over_socks5(port, "1.1.1.1", sample_query)
+
+        self.assertEqual(asyncio.run(_run()), expected_reply)
+
+
 class ManagerHelpersTest(unittest.TestCase):
     def test_helpers(self):
         self.assertEqual(manager.flag_emoji("nl"), "🇳🇱")
@@ -244,6 +322,13 @@ class ManagerHelpersTest(unittest.TestCase):
         label, cls = manager.summarize_vpn({"tailscale": True}, {"state": "NeedsLogin"}, None)
         self.assertEqual(label, "Sign-in required")
         self.assertEqual(cls, "badge-warning")
+        label, cls = manager.summarize_vpn({"ssh": True, "sshHost": "vps"}, None, None, {"state": "Connected", "host": "vps"})
+        self.assertEqual((label, cls), ("Connected · vps", "badge-running"))
+        label, cls = manager.summarize_vpn({"ssh": True}, None, None, {"state": "HostKeyUnknown"})
+        self.assertEqual((label, cls), ("Host key untrusted", "badge-warning"))
+        self.assertFalse(manager.validate_ssh_host_input("-bad")[0])
+        self.assertTrue(manager.validate_dns_input("1.1.1.1")[0])
+        self.assertFalse(manager.validate_dns_input("not-an-ip")[0])
 
 
 if __name__ == "__main__":

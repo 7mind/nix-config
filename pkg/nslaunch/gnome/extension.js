@@ -64,6 +64,8 @@ function profileSubtitle(profile) {
         backends.push('Tailscale');
     if (profile.wireguard)
         backends.push(profile.nordvpn ? 'NordVPN' : 'WireGuard');
+    if (profile.ssh)
+        backends.push(profile.sshHost ? `SSH · ${profile.sshHost}` : 'SSH Proxy');
     if (profile.netbird)
         backends.push('NetBird');
     const source = profile.source === 'dynamic' ? ' · Dynamic' : '';

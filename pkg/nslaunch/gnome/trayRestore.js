@@ -16,7 +16,7 @@ class TrayAppButton extends PanelMenu.Button {
 });
 
 const ACTIVITY_REFRESH_SECONDS = 2;
-const BACKEND_NAMES = {ts: 'Tailscale', wg: 'WireGuard', nb: 'NetBird'};
+const BACKEND_NAMES = {ts: 'Tailscale', wg: 'WireGuard', nb: 'NetBird', ssh: 'SSH Proxy'};
 
 export function appKey(target) {
     return `${target.profile}/${target.backend}/${target.appId}`;

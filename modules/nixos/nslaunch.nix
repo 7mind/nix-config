@@ -52,6 +52,7 @@ let
       ../../pkg/nslaunch/desktop_links.py
       ../../pkg/nslaunch/nslaunch_state.py
       ../../pkg/nslaunch/dynamicd.py
+      ../../pkg/nslaunch/ssh_tunnel.py
       ../../pkg/nslaunch/tailscale-control.py
       ../../pkg/nslaunch/wireguard-control.py
       ../../pkg/nslaunch/wireguard_desktop.py
@@ -193,6 +194,11 @@ let
       tsEnabled = dynamicCfg.ts != null;
       wgEnabled = dynamicCfg.wg != null;
       nordvpn = dynamicCfg.wg != null && dynamicCfg.wg.nordvpn;
+      sshEnabled = dynamicCfg.ssh != null;
+      sshDefaultDns = if dynamicCfg.ssh != null then dynamicCfg.ssh.defaultDns else "1.1.1.1";
+      sshBin = lib.getExe' pkgs.openssh "ssh";
+      sshKeyscanBin = lib.getExe' pkgs.openssh "ssh-keyscan";
+      sshKeygenBin = lib.getExe' pkgs.openssh "ssh-keygen";
     };
     launchBin = "/run/current-system/sw/bin/nslaunch";
   });
@@ -214,6 +220,7 @@ let
       bootstrapResolver = "1.1.1.1";
     };
     wg = dynamicCfg.wg;
+    ssh = dynamicCfg.ssh;
   });
   dynTailscaledRunner = pkgs.writeShellScript "nslaunch-dyn-tailscaled" ''
     set -euo pipefail
@@ -421,7 +428,7 @@ let
             --bin-path ${sandboxTools}/bin --app-tag "$profile" "$backend" "$app_id" "$app" "''${desktop_args[@]}" "$@"
         )
       usage() {
-        printf '%s\n' 'Usage: nslaunch [OPTIONS] ts|wg|nb PROFILE COMMAND [ARGS...]' \
+        printf '%s\n' 'Usage: nslaunch [OPTIONS] ts|wg|nb|ssh PROFILE COMMAND [ARGS...]' \
           '  --unsandboxed               Use the VPN namespace and host filesystem' \
           '  --ro-mount SOURCE TARGET    Share a host path read-only under /mnt' \
           '  --rw-mount SOURCE TARGET    Share a host path read-write under /mnt' \
@@ -544,6 +551,9 @@ let
       if [[ $# == 1 && $1 == catalog ]]; then
         exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} catalog
       fi
+      if [[ $# == 1 && $1 == ssh-hosts ]]; then
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} ssh-hosts
+      fi
       if [[ $# -ge 1 && $1 == dynamic ]]; then
         shift
         exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} dynamic "$@"
@@ -601,7 +611,7 @@ let
           *) echo 'nsmaint: unknown app migration' >&2; exit 2 ;;
         esac
       fi
-      if [[ $# -ge 3 && ( $1 == ts || $1 == wg ) && $3 == desktop ]]; then
+      if [[ $# -ge 3 && ( $1 == ts || $1 == wg || $1 == ssh ) && $3 == desktop ]]; then
         case "$1/$2" in
           ${lib.concatMapStrings ({ layout, backend, ... }: ''
             ${lib.escapeShellArg "${layout.backend}/${layout.profileName}"})
@@ -625,7 +635,8 @@ let
           '       nsmaint migrate-brave PROFILE (without sudo)' \
           '       nsmaint migrate-app PROFILE APP (without sudo)' \
           '       nsmaint ts PROFILE desktop status|connect|disconnect|select-exit [ID]' \
-          '       nsmaint wg PROFILE desktop status|countries|exits COUNTRY|select-exit COUNTRY HOSTNAME' >&2
+          '       nsmaint wg PROFILE desktop status|countries|exits COUNTRY|select-exit COUNTRY HOSTNAME' \
+          '       nsmaint ssh PROFILE desktop status|hosts|connect|disconnect|reconnect|set-host HOST [DNS]|inspect-host-key [HOST]|trust-host-key [HOST]' >&2
         exit 2
       fi
       if [[ $EUID -ne 0 ]]; then echo 'Run nsmaint with sudo' >&2; exit 1; fi
@@ -794,6 +805,19 @@ in
         };
       });
     };
+    ssh = mkOption {
+      default = null;
+      description = "SSH SOCKS5 proxy tunnel template for dynamic sandboxes; null disables dynamic SSH sandboxes.";
+      type = types.nullOr (types.submodule {
+        options = {
+          defaultDns = mkOption {
+            type = types.strMatching "[0-9.]+";
+            default = "1.1.1.1";
+            description = "Default IPv4 DNS resolver queried over TCP through the SSH tunnel.";
+          };
+        };
+      });
+    };
   };
 
   options.smind.nslaunch.profiles = mkOption {
@@ -921,11 +945,11 @@ in
       assertion = !dynamicCfg.enable || (
         dynamicCfg.users != [ ]
         && lib.all (u: config.users.users.${u}.isNormalUser or false) dynamicCfg.users
-        && (dynamicCfg.ts != null || dynamicCfg.wg != null)
+        && (dynamicCfg.ts != null || dynamicCfg.wg != null || dynamicCfg.ssh != null)
         && dynamicCfg.slotRange.min <= dynamicCfg.slotRange.max
         && lib.all (s: s < dynamicCfg.slotRange.min || s > dynamicCfg.slotRange.max) slots
       );
-      message = "smind.nslaunch.dynamic requires at least one normal user, at least one backend (ts or wg), and a slotRange disjoint from declarative profile slots.";
+      message = "smind.nslaunch.dynamic requires at least one normal user, at least one backend (ts, wg or ssh), and a slotRange disjoint from declarative profile slots.";
     } {
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames appCatalogCfg)
         && lib.all (app: !appCatalogCfg.${app}.slackSignIn || app == "slack") (lib.attrNames appCatalogCfg);
@@ -1039,6 +1063,18 @@ in
         };
       })
     ];
+    systemd.user.services."nslaunch-ssh@" = lib.mkIf (dynamicCfg.enable && dynamicCfg.ssh != null) {
+      description = "SSH proxy tunnel for dynamic nslaunch sandbox %i";
+      after = [ "network-online.target" ];
+      wantedBy = [ ];
+      serviceConfig = {
+        Type = "simple";
+        ExecStart = "${lib.getExe pkgs.python3} -s ${sandboxSources}/ssh_tunnel.py run %i --socket ${dynamicSocketPath} --ssh ${lib.getExe' pkgs.openssh "ssh"} --tun2socks ${lib.getExe pkgs.tun2socks}";
+        ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
+        Restart = "on-failure";
+        RestartSec = "2s";
+      };
+    };
     systemd.sockets = mergeEntries (backend: backend.config.systemd.sockets or { });
     systemd.timers = mergeEntries (backend: backend.config.systemd.timers);
     system.build.nslaunch = launch;

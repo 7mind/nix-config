@@ -3,6 +3,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -140,18 +141,41 @@ def hex_to_rgb(color: str | None) -> tuple[float, float, float]:
     )
 
 
+def validate_ssh_host_input(host: str) -> tuple[bool, str]:
+    cleaned = (host or "").strip()
+    if not cleaned:
+        return False, "Enter an SSH host alias or hostname"
+    if len(cleaned) > 255 or cleaned.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return False, "SSH host must not start with '-' or contain whitespace"
+    return True, ""
+
+
+def validate_dns_input(dns: str) -> tuple[bool, str]:
+    cleaned = (dns or "").strip()
+    if not cleaned:
+        return True, ""
+    try:
+        IPv4Address(cleaned)
+    except ValueError:
+        return False, "DNS resolver must be a valid IPv4 address (e.g. 1.1.1.1)"
+    return True, ""
+
+
 def backend_summary_label(profile: dict) -> str:
     parts = []
     if profile.get("tailscale"):
         parts.append("Tailscale")
     if profile.get("wireguard"):
         parts.append("NordVPN" if profile.get("nordvpn") else "WireGuard")
+    if profile.get("ssh"):
+        parts.append("SSH Proxy")
     if profile.get("netbird"):
         parts.append("NetBird")
     return " · ".join(parts) if parts else "Sandbox"
 
 
-def summarize_vpn(profile: dict, ts_status: dict | None, wg_status: dict | None) -> tuple[str, str]:
+def summarize_vpn(profile: dict, ts_status: dict | None, wg_status: dict | None,
+                  ssh_status: dict | None = None) -> tuple[str, str]:
     if profile.get("tailscale"):
         state = (ts_status or {}).get("state")
         if state == "Running":
@@ -181,6 +205,22 @@ def summarize_vpn(profile: dict, ts_status: dict | None, wg_status: dict | None)
             peer_label = kernel_peer.get("endpoint") or "No peer"
         hs = wg_status.get("lastHandshakeUnix") or 0
         return (peer_label, "badge-running" if hs > 0 else "badge-static")
+    if profile.get("ssh"):
+        st = (ssh_status or {}).get("state") or "Disconnected"
+        host = (ssh_status or {}).get("host") or profile.get("sshHost") or ""
+        if st == "Connected":
+            return (f"Connected · {host}" if host else "Connected"), "badge-running"
+        if st in ("Connecting", "Reconnecting"):
+            return (f"{st}… · {host}" if host else f"{st}…"), "badge-warning"
+        if st == "HostKeyUnknown":
+            return "Host key untrusted", "badge-warning"
+        if st == "HostKeyChanged":
+            return "Host key changed", "badge-offline"
+        if st == "AuthFailed":
+            return "Auth failed", "badge-offline"
+        if st == "Error":
+            return "Error", "badge-offline"
+        return "Disconnected", "badge-offline"
     if profile.get("netbird"):
         return "NetBird configured", "badge-static"
     return "Unknown", "badge-static"
@@ -236,6 +276,8 @@ class BackendClient:
 
         ts_status: dict[str, dict | None] = {}
         wg_status: dict[str, dict | None] = {}
+        ssh_status: dict[str, dict | None] = {}
+        ssh_hosts: list[dict] = []
 
         def _query_ts(name: str):
             try:
@@ -251,15 +293,36 @@ class BackendClient:
             except RuntimeError:
                 return name, None
 
+        def _query_ssh(name: str):
+            try:
+                reply = self._run_maint("ssh", name, "desktop", "status", timeout=10)
+                return name, reply.get("status") if isinstance(reply, dict) else None
+            except RuntimeError:
+                return name, None
+
+        def _query_ssh_hosts():
+            try:
+                reply = self._run_maint("ssh-hosts", timeout=10)
+                return reply.get("hosts") if isinstance(reply, dict) and isinstance(reply.get("hosts"), list) else []
+            except RuntimeError:
+                return []
+
         with ThreadPoolExecutor(max_workers=6) as pool:
             ts_futs = [pool.submit(_query_ts, p["name"]) for p in profiles if p.get("tailscale")]
             wg_futs = [pool.submit(_query_wg, p["name"]) for p in profiles if p.get("wireguard") and p.get("nordvpn")]
+            ssh_futs = [pool.submit(_query_ssh, p["name"]) for p in profiles if p.get("ssh")]
+            hosts_fut = pool.submit(_query_ssh_hosts) if any(b.get("id") == "ssh" for b in catalog.get("backends") or []) or any(p.get("ssh") for p in profiles) else None
             for fut in ts_futs:
                 name, st = fut.result()
                 ts_status[name] = st
             for fut in wg_futs:
                 name, st = fut.result()
                 wg_status[name] = st
+            for fut in ssh_futs:
+                name, st = fut.result()
+                ssh_status[name] = st
+            if hosts_fut is not None:
+                ssh_hosts = hosts_fut.result()
 
         return {
             "profiles": profiles,
@@ -267,6 +330,8 @@ class BackendClient:
             "running": running_set,
             "tsStatus": ts_status,
             "wgStatus": wg_status,
+            "sshStatus": ssh_status,
+            "sshHosts": ssh_hosts,
         }
 
     def launch_app(self, backend: str, profile: str, app_id: str) -> None:
@@ -303,10 +368,20 @@ class BackendClient:
         res = self._run_maint("wg", profile, "desktop", "apply-exit", timeout=30)
         return res if isinstance(res, dict) else {}
 
-    def create_sandbox(self, name: str, backend: str, color: str | None, apps_cfg: dict) -> dict:
+    def ssh_action(self, profile: str, op: str, *extra: str) -> dict:
+        res = self._run_maint("ssh", profile, "desktop", op, *extra, timeout=30)
+        return res if isinstance(res, dict) else {}
+
+    def create_sandbox(self, name: str, backend: str, color: str | None, apps_cfg: dict,
+                       *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
         args = ["dynamic", "create", "--name", name, "--backend", backend, "--apps-json", json.dumps(apps_cfg)]
         if color:
             args += ["--color", color]
+        if backend == "ssh":
+            if ssh_host:
+                args += ["--ssh-host", ssh_host]
+            if ssh_dns:
+                args += ["--ssh-dns", ssh_dns]
         res = self._run_maint(*args, timeout=60)
         return res if isinstance(res, dict) else {}
 
@@ -443,11 +518,13 @@ def run_gui(argv: list[str]) -> int:
             self._select(rgba_to_hex(btn.get_rgba()), notify=True)
 
     class CreateSandboxDialog(Adw.Dialog):
-        def __init__(self, parent_win: "ManagerWindow", catalog: dict, existing_names: set[str], used_colors: set[str]):
-            super().__init__(title="New Sandbox", content_width=520, content_height=620)
+        def __init__(self, parent_win: "ManagerWindow", catalog: dict, existing_names: set[str],
+                     used_colors: set[str], ssh_hosts: list[dict]):
+            super().__init__(title="New Sandbox", content_width=540, content_height=660)
             self._parent_win = parent_win
             self._catalog = catalog
             self._existing_names = existing_names
+            self._ssh_hosts = ssh_hosts
             self._backends = catalog.get("backends") or []
             self._selected_backend = self._backends[0]["id"] if self._backends else "wg"
             self._app_widgets: dict[str, dict] = {}
@@ -514,6 +591,61 @@ def run_gui(argv: list[str]) -> int:
                 vpn_group.add(row)
             body.append(vpn_group)
 
+            # SSH Proxy target group (shown only when backend == 'ssh')
+            self._ssh_group = Adw.PreferencesGroup(
+                title="SSH Proxy Host",
+                description="Pick a host from ~/.ssh/config or enter any [user@]hostname. Uses your ssh-agent and known_hosts; no remote software needed.",
+            )
+            self._ssh_host_row = Adw.EntryRow(title="SSH Host or Alias")
+            self._ssh_host_row.connect("changed", lambda _r: self._validate())
+            self._ssh_group.add(self._ssh_host_row)
+
+            self._ssh_dns_row = Adw.EntryRow(title="DNS Resolver (IPv4 over SSH)")
+            self._ssh_dns_row.set_text(str(catalog.get("sshDefaultDns") or "1.1.1.1"))
+            self._ssh_dns_row.connect("changed", lambda _r: self._validate())
+            self._ssh_group.add(self._ssh_dns_row)
+
+            if self._ssh_hosts:
+                hosts_exp = Adw.ExpanderRow(
+                    title="Choose from ~/.ssh/config",
+                    subtitle=f"{len(self._ssh_hosts)} configured host{'s' if len(self._ssh_hosts) != 1 else ''}",
+                )
+                search = Gtk.SearchEntry(placeholder_text="Filter SSH hosts…", margin_top=6, margin_bottom=6, margin_start=12, margin_end=12)
+                host_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_bottom=8, margin_start=12, margin_end=12)
+
+                def _render_ssh_hosts():
+                    q = search.get_text().strip().lower()
+                    while (ch := host_list.get_first_child()) is not None:
+                        host_list.remove(ch)
+                    for item in self._ssh_hosts:
+                        alias = item["alias"]
+                        detail_parts = []
+                        if item.get("user"):
+                            detail_parts.append(f"{item['user']}@")
+                        if item.get("hostname"):
+                            detail_parts.append(item["hostname"])
+                        if item.get("port") and str(item["port"]) != "22":
+                            detail_parts.append(f":{item['port']}")
+                        detail = "".join(detail_parts)
+                        if q and q not in alias.lower() and q not in detail.lower():
+                            continue
+                        hrow = Adw.ActionRow(title=alias, subtitle=detail)
+                        pick_btn = Gtk.Button(label="Use", valign=Gtk.Align.CENTER)
+                        pick_btn.connect("clicked", lambda _b, a=alias: self._ssh_host_row.set_text(a))
+                        hrow.add_suffix(pick_btn)
+                        host_list.append(hrow)
+
+                search.connect("search-changed", lambda _e: _render_ssh_hosts())
+                _render_ssh_hosts()
+                hwrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                hwrap.append(search)
+                hwrap.append(host_list)
+                hosts_exp.add_row(hwrap)
+                self._ssh_group.add(hosts_exp)
+
+            self._ssh_group.set_visible(self._selected_backend == "ssh")
+            body.append(self._ssh_group)
+
             # Applications group
             apps_group = Adw.PreferencesGroup(
                 title="Available Applications",
@@ -563,6 +695,8 @@ def run_gui(argv: list[str]) -> int:
         def _on_backend_toggled(self, radio: Gtk.CheckButton, backend_id: str) -> None:
             if radio.get_active():
                 self._selected_backend = backend_id
+                self._ssh_group.set_visible(backend_id == "ssh")
+                self._validate()
 
         def _collect_apps(self) -> dict:
             result = {}
@@ -593,6 +727,12 @@ def run_gui(argv: list[str]) -> int:
             if not ok:
                 self._validation_label.set_text(msg)
                 self._create_btn.set_sensitive(False)
+            elif self._selected_backend == "ssh" and not validate_ssh_host_input(self._ssh_host_row.get_text())[0]:
+                self._validation_label.set_text(validate_ssh_host_input(self._ssh_host_row.get_text())[1])
+                self._create_btn.set_sensitive(False)
+            elif self._selected_backend == "ssh" and not validate_dns_input(self._ssh_dns_row.get_text())[0]:
+                self._validation_label.set_text(validate_dns_input(self._ssh_dns_row.get_text())[1])
+                self._create_btn.set_sensitive(False)
             elif dl_err:
                 self._validation_label.set_text(dl_err)
                 self._create_btn.set_sensitive(False)
@@ -610,16 +750,20 @@ def run_gui(argv: list[str]) -> int:
             backend = self._selected_backend
             color = self._color_strip.color
             apps_cfg = self._collect_apps()
+            ssh_host = self._ssh_host_row.get_text().strip() if backend == "ssh" else None
+            ssh_dns = self._ssh_dns_row.get_text().strip() if backend == "ssh" else None
 
             self._busy = True
             self._create_btn.set_sensitive(False)
             self._status_box.set_visible(True)
             self._spinner.start()
-            self._status_label.set_text(f"Creating sandbox '{name}' and starting VPN namespace…")
+            self._status_label.set_text(f"Creating sandbox '{name}' and starting network namespace…")
 
             def _worker():
                 try:
-                    self._parent_win.client.create_sandbox(name, backend, color, apps_cfg)
+                    self._parent_win.client.create_sandbox(
+                        name, backend, color, apps_cfg, ssh_host=ssh_host, ssh_dns=ssh_dns
+                    )
                     GLib.idle_add(self._on_created, name, None)
                 except Exception as error:
                     GLib.idle_add(self._on_created, name, str(error))
@@ -647,6 +791,8 @@ def run_gui(argv: list[str]) -> int:
                 "running": set(),
                 "tsStatus": {},
                 "wgStatus": {},
+                "sshStatus": {},
+                "sshHosts": [],
             }
             self._selected_name: str | None = None
             self._pending_select: str | None = None
@@ -752,7 +898,8 @@ def run_gui(argv: list[str]) -> int:
             profiles = self._snapshot.get("profiles") or []
             existing = {p["name"] for p in profiles}
             used_colors = {p.get("trayColor") for p in profiles if p.get("trayColor")}
-            dialog = CreateSandboxDialog(self, catalog, existing, used_colors)
+            ssh_hosts = self._snapshot.get("sshHosts") or []
+            dialog = CreateSandboxDialog(self, catalog, existing, used_colors, ssh_hosts)
             dialog.present(self)
 
         def on_sandbox_created(self, name: str) -> None:
@@ -822,6 +969,7 @@ def run_gui(argv: list[str]) -> int:
             running = self._snapshot.get("running") or set()
             ts_map = self._snapshot.get("tsStatus") or {}
             wg_map = self._snapshot.get("wgStatus") or {}
+            ssh_map = self._snapshot.get("sshStatus") or {}
 
             selected_row = None
             for prof in profiles:
@@ -850,7 +998,7 @@ def run_gui(argv: list[str]) -> int:
                     top.append(make_badge(f"{run_count} running", "badge-running"))
                 col.append(top)
 
-                vpn_text, _ = summarize_vpn(prof, ts_map.get(name), wg_map.get(name))
+                vpn_text, _ = summarize_vpn(prof, ts_map.get(name), wg_map.get(name), ssh_map.get(name))
                 sub = Gtk.Label(label=f"{backend_summary_label(prof)} · {vpn_text}", xalign=0)
                 sub.add_css_class("dim-label")
                 sub.add_css_class("caption")
@@ -892,9 +1040,10 @@ def run_gui(argv: list[str]) -> int:
             running = sorted(item for item in (self._snapshot.get("running") or set()) if item[0] == name)
             ts_status = (self._snapshot.get("tsStatus") or {}).get(name)
             wg_status = (self._snapshot.get("wgStatus") or {}).get(name)
+            ssh_status = (self._snapshot.get("sshStatus") or {}).get(name)
             busy = name in self._busy_profiles
             sig = json.dumps(
-                [prof, running, ts_status, wg_status, busy,
+                [prof, running, ts_status, wg_status, ssh_status, busy,
                  self._ts_auth_urls.get(name), self._status_messages.get(name),
                  self._selected_country.get(name), self._countries_cache is not None],
                 sort_keys=True,
@@ -911,12 +1060,14 @@ def run_gui(argv: list[str]) -> int:
             self._detail_stack.set_visible_child_name("detail")
 
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
-            box.append(self._build_overview_group(prof, ts_status, wg_status))
+            box.append(self._build_overview_group(prof, ts_status, wg_status, ssh_status))
             box.append(self._build_apps_group(prof))
             if prof.get("tailscale"):
                 box.append(self._build_tailscale_group(prof, ts_status, busy))
             if prof.get("wireguard"):
                 box.append(self._build_wireguard_group(prof, wg_status, busy))
+            if prof.get("ssh"):
+                box.append(self._build_ssh_group(prof, ssh_status, busy))
             if prof.get("netbird"):
                 nb_group = Adw.PreferencesGroup(title="NetBird")
                 nb_group.add(Adw.ActionRow(
@@ -939,10 +1090,11 @@ def run_gui(argv: list[str]) -> int:
 
             self._detail_clamp.set_child(box)
 
-        def _build_overview_group(self, prof: dict, ts_status: dict | None, wg_status: dict | None) -> Adw.PreferencesGroup:
+        def _build_overview_group(self, prof: dict, ts_status: dict | None, wg_status: dict | None,
+                                  ssh_status: dict | None = None) -> Adw.PreferencesGroup:
             name = prof["name"]
             group = Adw.PreferencesGroup(title="Overview")
-            vpn_label, vpn_cls = summarize_vpn(prof, ts_status, wg_status)
+            vpn_label, vpn_cls = summarize_vpn(prof, ts_status, wg_status, ssh_status)
             home_path = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share")) / "nslaunch/profiles" / name / "home"
 
             row = Adw.ActionRow(title=name, subtitle=f"Sandbox home: {home_path}")
@@ -1214,6 +1366,124 @@ def run_gui(argv: list[str]) -> int:
             group.add(picker_card)
             return group
 
+        def _build_ssh_group(self, prof: dict, status: dict | None, busy: bool) -> Adw.PreferencesGroup:
+            name = prof["name"]
+            st = (status or {}).get("state") or "Disconnected"
+            host = (status or {}).get("host") or prof.get("sshHost") or ""
+            dns = (status or {}).get("dns") or prof.get("sshDns") or "1.1.1.1"
+            last_error = (status or {}).get("lastError")
+            connected_since = (status or {}).get("connectedSince")
+            reconnects = int((status or {}).get("reconnectCount") or 0)
+
+            group = Adw.PreferencesGroup(
+                title="SSH Proxy Tunnel",
+                description="All TCP and DNS traffic exits through the SSH host; non-DNS UDP is rejected for instant QUIC→TCP fallback.",
+            )
+
+            sub_parts = [f"Host: {host or 'Not set'}", f"DNS: {dns}"]
+            if st == "Connected" and connected_since:
+                sub_parts.append(f"Connected {format_relative_time(connected_since)}")
+            elif reconnects > 0 and st == "Reconnecting":
+                sub_parts.append(f"Reconnect attempts: {reconnects}")
+            status_row = Adw.ActionRow(title=st, subtitle=" · ".join(sub_parts))
+
+            btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            if busy:
+                btn_box.append(Gtk.Spinner(spinning=True))
+            if st == "Disconnected":
+                conn_btn = Gtk.Button(label="Connect", sensitive=not busy)
+                conn_btn.add_css_class("suggested-action")
+                conn_btn.connect("clicked", lambda _b: self._ssh_action(name, "connect"))
+                btn_box.append(conn_btn)
+            else:
+                reconn_btn = Gtk.Button(label="Reconnect", sensitive=not busy)
+                reconn_btn.connect("clicked", lambda _b: self._ssh_action(name, "reconnect"))
+                btn_box.append(reconn_btn)
+                disc_btn = Gtk.Button(label="Disconnect", sensitive=not busy)
+                disc_btn.connect("clicked", lambda _b: self._ssh_action(name, "disconnect"))
+                btn_box.append(disc_btn)
+            status_row.add_suffix(btn_box)
+            group.add(status_row)
+
+            if st == "HostKeyUnknown":
+                key_row = Adw.ActionRow(
+                    title="Host Key Not Yet Trusted",
+                    subtitle=f"Inspect {host}'s SSH fingerprint before adding it to ~/.ssh/known_hosts.",
+                )
+                trust_btn = Gtk.Button(label="Inspect & Trust…", valign=Gtk.Align.CENTER, sensitive=not busy)
+                trust_btn.add_css_class("suggested-action")
+                trust_btn.connect("clicked", lambda _b: self._ssh_inspect_and_trust(name, host))
+                key_row.add_suffix(trust_btn)
+                group.add(key_row)
+
+            if last_error:
+                err_row = Adw.ActionRow(title="Last SSH Error", subtitle=last_error)
+                group.add(err_row)
+
+            # Switch host / DNS live without closing apps
+            switch_exp = Adw.ExpanderRow(title="Switch SSH Host / DNS", subtitle=f"Current: {host} (DNS {dns})")
+            host_entry = Adw.EntryRow(title="SSH Host or Alias")
+            host_entry.set_text(host)
+            dns_entry = Adw.EntryRow(title="DNS Resolver (IPv4)")
+            dns_entry.set_text(dns)
+            apply_row = Adw.ActionRow(title="Apply Changes", subtitle="Reconnects tunnel live while keeping sandbox apps open")
+            apply_btn = Gtk.Button(label="Switch & Reconnect", valign=Gtk.Align.CENTER, sensitive=not busy)
+            apply_btn.add_css_class("suggested-action")
+
+            def _apply_host(_b):
+                new_host = host_entry.get_text().strip()
+                new_dns = dns_entry.get_text().strip()
+                ok_h, msg_h = validate_ssh_host_input(new_host)
+                ok_d, msg_d = validate_dns_input(new_dns)
+                if not ok_h:
+                    self.show_toast(msg_h)
+                    return
+                if not ok_d:
+                    self.show_toast(msg_d)
+                    return
+                args = [new_host] + ([new_dns] if new_dns else [])
+                self._ssh_action(name, "set-host", *args)
+
+            apply_btn.connect("clicked", _apply_host)
+            apply_row.add_suffix(apply_btn)
+            switch_exp.add_row(host_entry)
+            switch_exp.add_row(dns_entry)
+            switch_exp.add_row(apply_row)
+
+            ssh_hosts = self._snapshot.get("sshHosts") or []
+            if ssh_hosts:
+                search = Gtk.SearchEntry(placeholder_text="Filter ~/.ssh/config hosts…", margin_top=6, margin_bottom=6, margin_start=12, margin_end=12)
+                hlist = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_bottom=8, margin_start=12, margin_end=12)
+
+                def _render_hosts():
+                    q = search.get_text().strip().lower()
+                    while (ch := hlist.get_first_child()) is not None:
+                        hlist.remove(ch)
+                    for item in ssh_hosts:
+                        alias = item["alias"]
+                        detail = "".join([
+                            f"{item['user']}@" if item.get("user") else "",
+                            item.get("hostname") or "",
+                            f":{item['port']}" if item.get("port") and str(item["port"]) != "22" else "",
+                        ])
+                        if q and q not in alias.lower() and q not in detail.lower():
+                            continue
+                        row = Adw.ActionRow(title=alias, subtitle=detail)
+                        use_btn = Gtk.Button(label="Use", valign=Gtk.Align.CENTER, sensitive=not busy)
+                        use_btn.connect("clicked", lambda _b, a=alias: host_entry.set_text(a))
+                        row.add_suffix(use_btn)
+                        hlist.append(row)
+
+                search.connect("search-changed", lambda _e: _render_hosts())
+                _render_hosts()
+                hwrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                hwrap.append(search)
+                hwrap.append(hlist)
+                switch_exp.add_row(hwrap)
+
+            group.add(switch_exp)
+            return group
+
         def _build_dynamic_config_group(self, prof: dict, busy: bool) -> Adw.PreferencesGroup:
             name = prof["name"]
             catalog = self._snapshot.get("catalog") or {}
@@ -1459,6 +1729,70 @@ def run_gui(argv: list[str]) -> int:
             self._render_sidebar()
             self._render_detail(force=True)
             self.trigger_refresh()
+            return GLib.SOURCE_REMOVE
+
+        def _ssh_action(self, profile: str, op: str, *extra: str) -> None:
+            self._busy_profiles.add(profile)
+            self._render_detail(force=True)
+
+            def _worker():
+                try:
+                    res = self.client.ssh_action(profile, op, *extra)
+                    GLib.idle_add(self._on_ssh_done, profile, op, res, None)
+                except Exception as error:
+                    GLib.idle_add(self._on_ssh_done, profile, op, None, str(error))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _on_ssh_done(self, profile: str, op: str, res: dict | None, error: str | None) -> bool:
+            self._busy_profiles.discard(profile)
+            if error:
+                self.show_toast(error)
+            else:
+                if res and res.get("status"):
+                    self._snapshot.setdefault("sshStatus", {})[profile] = res["status"]
+                self.show_toast(f"SSH {op} completed for '{profile}'")
+            self._render_sidebar()
+            self._render_detail(force=True)
+            self.trigger_refresh()
+            return GLib.SOURCE_REMOVE
+
+        def _ssh_inspect_and_trust(self, profile: str, host: str) -> None:
+            self._busy_profiles.add(profile)
+            self._render_detail(force=True)
+
+            def _worker():
+                try:
+                    info = self.client.ssh_action(profile, "inspect-host-key", host)
+                    GLib.idle_add(self._show_trust_host_dialog, profile, host, info, None)
+                except Exception as error:
+                    GLib.idle_add(self._show_trust_host_dialog, profile, host, None, str(error))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _show_trust_host_dialog(self, profile: str, host: str, info: dict | None, error: str | None) -> bool:
+            self._busy_profiles.discard(profile)
+            self._render_detail(force=True)
+            if error or not info:
+                self.show_toast(error or "Could not inspect SSH host key")
+                return GLib.SOURCE_REMOVE
+            fps = "\n".join(info.get("fingerprints") or [])
+            dialog = Adw.AlertDialog(
+                heading=f"Trust SSH host key for {info.get('hostname')}:{info.get('port')}?",
+                body=f"Verify these fingerprints before adding to ~/.ssh/known_hosts:\n\n{fps}",
+            )
+            dialog.add_response("cancel", "Cancel")
+            dialog.add_response("trust", "Trust & Connect")
+            dialog.set_response_appearance("trust", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+
+            def _on_response(_dlg, response: str):
+                if response == "trust":
+                    self._ssh_action(profile, "trust-host-key", host)
+
+            dialog.connect("response", _on_response)
+            dialog.present(self)
             return GLib.SOURCE_REMOVE
 
         def _update_dynamic_color(self, profile: str, color: str) -> None:

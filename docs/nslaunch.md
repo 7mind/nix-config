@@ -129,14 +129,17 @@ smind.nslaunch.dynamic = {
     peerEndpoints = [ "192.0.2.1:51820" ];
     nordvpn = true;
   };
+  ssh = { defaultDns = "1.1.1.1"; }; # Optional SSH SOCKS5 proxy backend (no remote software required)
 };
 ```
 
-Each dynamic sandbox receives its own network namespace, slot (default range `32`–`63`), and independent VPN tunnel (`tailscaled` via `nslaunch-dyn-tailscaled@<name>.service` or WireGuard via `nslaunch-dynamicd.service`). Root-owned VPN state persists in `/var/lib/nslaunch-dynamic/sandboxes.json` and is restored on boot; user-owned presentation and app settings (colour, enabled catalog apps, per-app permissions) live in `$XDG_CONFIG_HOME/nslaunch/sandboxes.json`, and generated `.desktop` launchers are synced to `$XDG_DATA_HOME/applications/`. Declarative NixOS profiles remain marked as static and cannot be destroyed from the desktop UI. Destroying a dynamic sandbox stops its running apps, tears down its network namespace and VPN (calling `tailscale logout` for Tailscale sandboxes), removes its `.desktop` files, and optionally deletes `$XDG_DATA_HOME/nslaunch/profiles/<name>` when requested.
+Each dynamic sandbox receives its own network namespace, slot (default range `32`–`63`), and independent VPN or SSH tunnel (`tailscaled` via `nslaunch-dyn-tailscaled@<name>.service`, WireGuard via `nslaunch-dynamicd.service`, or an OpenSSH + `tun2socks` + TCP-over-SOCKS5 DNS bridge via user unit `nslaunch-ssh@<name>.service`). For SSH sandboxes, `nslaunch-dynamicd` creates the fail-closed `ssh-<name>` namespace and `ssh-<slot>` TUN interface (rejecting non-DNS UDP with ICMP `admin-prohibited` so browsers fall back from QUIC to TCP immediately) and passes the TUN and `127.0.0.53:53` DNS file descriptors to the unprivileged user service via `SCM_RIGHTS`, so `~/.ssh/config`, `ssh-agent`, and keys never touch root and no software is required on the remote SSH server. Root-owned network state persists in `/var/lib/nslaunch-dynamic/sandboxes.json` and is restored on boot; user-owned presentation and app settings (colour, SSH host/DNS, enabled catalog apps, per-app permissions) live in `$XDG_CONFIG_HOME/nslaunch/sandboxes.json`, and generated `.desktop` launchers are synced to `$XDG_DATA_HOME/applications/`. Declarative NixOS profiles remain marked as static and cannot be destroyed from the desktop UI. Destroying a dynamic sandbox stops its running apps, tears down its network namespace and tunnel (calling `tailscale logout` for Tailscale or stopping `nslaunch-ssh@<name>.service` for SSH), removes its `.desktop` files, and optionally deletes `$XDG_DATA_HOME/nslaunch/profiles/<name>` when requested.
 
 ```bash
 nsmaint dynamic list
 nsmaint dynamic create --name research --backend wg --color '#9141AC' --apps-json '{"brave":{"enabled":true}}'
+nsmaint dynamic create --name jump --backend ssh --ssh-host my-vps --color '#E66100' --apps-json '{"brave":{"enabled":true}}'
+nsmaint ssh jump desktop status|connect|disconnect|reconnect|set-host HOST [DNS]|inspect-host-key|trust-host-key
 nsmaint dynamic update --name research --color '#3584E4'
 nsmaint dynamic destroy --name research [--delete-data]
 ```
