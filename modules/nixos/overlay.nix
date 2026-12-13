@@ -44,14 +44,6 @@
         unwrapped = llvm-prev.unwrapped.override { enableManpages = false; };
       });
 
-      # Pi's 16 KiB jemalloc forces an Arrow rebuild, where the Azure tests
-      # failed on ARM builders. Leave amd64 on the stock cacheable derivation.
-      arrow-cpp =
-        if prev.stdenv.hostPlatform.isAarch64 then
-          prev.arrow-cpp.override { enableAzure = false; }
-        else
-          prev.arrow-cpp;
-
       # KDE's released Plasma Camera still references the pre-0.8 libcamera enums.
       kdePackages = prev.kdePackages.overrideScope (_: kdePrev: {
         plasma-camera =
