@@ -220,8 +220,8 @@ def sync_desktop_files(manifest: dict, live_dynamic: list[dict], xdg_state: dict
                 f"Icon={spec['icon']}",
                 "Terminal=false",
             ]
-            if app_id == "brave":
-                wm_class = f"brave-{backend}-{name}"
+            if app_id in ("brave", "firefox", "chromium"):
+                wm_class = f"{app_id}-{backend}-{name}"
                 lines.append("GenericName=Isolated web browser")
                 lines.append("Categories=Network;WebBrowser;")
                 lines.append(f"StartupWMClass={wm_class}")
