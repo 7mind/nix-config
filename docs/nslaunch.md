@@ -107,6 +107,8 @@ GNOME shows Brave and configured apps in the top panel while they run, one icon 
 
 Click **Quick Settings → Sandboxes** to open or focus the standalone GTK4/Libadwaita **Sandboxes** manager (`nslaunch-manager`), or click its chevron arrow for a compact quick-launch menu listing running and stopped apps alongside **Open Sandbox Manager…** and **New Dynamic Sandbox…**. Inside the Sandbox Manager, monitor all declarative and dynamic sandboxes, launch or stop applications, control Tailscale (connect, reconnect, disconnect, interactive sign-in for dynamic sandboxes, searchable exit-node picker) and NordVPN WireGuard exits (searchable country picker + **Find Working Exit**), and create, configure, or destroy dynamic sandboxes.
 
+With the GNOME extension active, the Manager remembers its window size and position. On reopening, it fits the window within the saved display’s usable area. If that display is gone, it centers the window on the display GNOME chooses and shrinks it as needed. Without the extension, window placement is left to the compositor.
+
 ## Dynamic sandboxes
 
 Enable `smind.nslaunch.dynamic` and populate `smind.nslaunch.appCatalog` to let authorized desktop users create and destroy sandboxes dynamically without editing NixOS configuration:

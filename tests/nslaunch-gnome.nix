@@ -54,18 +54,24 @@ let
     fi
   '';
   extension = pkgs.callPackage ../pkg/nslaunch/gnome { inherit nsmaint nslaunch nslaunchManager; };
+  realManager = pkgs.callPackage ../pkg/nslaunch/manager { inherit nsmaint nslaunch; };
 in
 pkgs.runCommand "nslaunch-gnome-runtime" {
   nativeBuildInputs = [ pkgs.dbus pkgs.glib.bin pkgs.jq ];
   FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts-color-emoji ]; };
+  NSLAUNCH_TEST_MANAGER = pkgs.lib.getExe realManager;
 } ''
   export __EGL_VENDOR_LIBRARY_FILENAMES=${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json
-  for keep_icon in false true; do
-    NSLAUNCH_TEST_KEEP_ICON="$keep_icon" timeout 45s dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
+  run_test() {
+    NSLAUNCH_TEST_MODE="$1" NSLAUNCH_TEST_KEEP_ICON="$2" timeout 45s \
+      dbus-run-session --config-file=${pkgs.dbus}/share/dbus-1/session.conf -- \
       bash ${./nslaunch-gnome-startup.sh} ${pkgs.gnome-shell} \
       ${pkgs.glib.makeSchemaPath pkgs.gnome-shell "gnome-shell-${pkgs.gnome-shell.version}"} \
       ${extension}/share/gnome-shell/extensions/${extension.extensionUuid} \
       ${pkgs.foot}/bin ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
-  done
+  }
+  run_test panel false
+  run_test panel true
+  run_test placement false
   touch "$out"
 ''

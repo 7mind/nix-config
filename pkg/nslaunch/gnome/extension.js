@@ -7,6 +7,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import {ManagerPlacement} from './managerPlacement.js';
 import {appIcon, appKey, SandboxApps} from './trayRestore.js';
 
 const MAINT = '@nsmaint@';
@@ -84,6 +85,13 @@ export default class SandboxExtension extends Extension {
     enable() {
         this._lifetime = new Gio.Cancellable();
         const lifetime = this._lifetime;
+        this._managerPlacement = new ManagerPlacement({
+            settings: this.getSettings(),
+            windowManager: global.window_manager,
+            monitorManager: global.backend.get_monitor_manager(),
+            display: global.display,
+            existingActors: global.get_window_actors(),
+        });
         this._appControls = new SandboxApps(lifetime,
             pids => command(lifetime, 'desktop-restore-state', ...pids.map(String)),
             target => launch(lifetime, target),
@@ -172,6 +180,8 @@ export default class SandboxExtension extends Extension {
         this._lifetime = null;
         this._appControls.destroy();
         this._appControls = null;
+        this._managerPlacement.destroy();
+        this._managerPlacement = null;
         this._tile.destroy();
         this._indicator.destroy();
         this._tile = this._indicator = this._section = this._scroller = null;

@@ -20,7 +20,7 @@ export NSLAUNCH_TEST_BROWSER_PID="$XDG_RUNTIME_DIR/nslaunch/running/browser.json
 unset DISPLAY WAYLAND_DISPLAY
 staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
 mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$staged_extension"
-ln -s "$extension/metadata.json" "$extension/trayRestore.js" "$staged_extension/"
+ln -s "$extension/metadata.json" "$extension/trayRestore.js" "$extension/managerPlacement.js" "$extension/schemas" "$staged_extension/"
 ln -s "$extension/extension.js" "$staged_extension/implementation.js"
 cp "$picker_fixture" "$staged_extension/extension.js"
 observer="$XDG_DATA_DIRS/gnome-shell/extensions/$observer_uuid"
@@ -29,9 +29,17 @@ mkdir -p "$observer"
 printf '{"uuid":"%s","name":"Restore fixture","description":"Exercise the restore button","shell-version":["%s"],"session-modes":["user","unlock-dialog"]}\n' \
     "$observer_uuid" "$(jq -r '."shell-version"[0]' "$extension/metadata.json")" > "$observer/metadata.json"
 cp "$restore_fixture" "$observer/extension.js"
-gsettings --schemadir "$schemas" set org.gnome.shell enabled-extensions "['$uuid', '$observer_uuid']"
+mode=$NSLAUNCH_TEST_MODE
+if [[ $mode == placement ]]; then
+    enabled="['$uuid']"
+    monitors=(--virtual-monitor 480x320 --virtual-monitor 1440x900)
+else
+    enabled="['$uuid', '$observer_uuid']"
+    monitors=(--virtual-monitor 1024x768)
+fi
+gsettings --schemadir "$schemas" set org.gnome.shell enabled-extensions "$enabled"
 
-"$shell/bin/gnome-shell" --wayland --headless --no-x11 --virtual-monitor 1024x768 >"$work/shell.log" 2>&1 &
+"$shell/bin/gnome-shell" --wayland --headless --no-x11 "${monitors[@]}" >"$work/shell.log" 2>&1 &
 shell_pid=$!
 clients=()
 cleanup() {
@@ -48,18 +56,20 @@ for ((try=0; try<60; try++)); do
     sleep .25
 done
 if [[ -z ${WAYLAND_DISPLAY:-} ]]; then tail -80 "$work/shell.log" >&2; exit 1; fi
-"$window_tools/foot" --server="$NSLAUNCH_TEST_RESTORE_SOCKET" >"$work/matched.log" 2>&1 &
-clients+=("$!")
-mkdir -p "${NSLAUNCH_TEST_RESTORE_PID%/*}"
-printf '%s\n' "$!" > "$NSLAUNCH_TEST_RESTORE_PID"
-for ((try=0; try<40; try++)); do
-    if [[ -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then break; fi
-    sleep .1
-done
-if [[ ! -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then tail -n 40 "$work/matched.log" >&2; exit 1; fi
-"$window_tools/footclient" --server-socket="$NSLAUNCH_TEST_RESTORE_SOCKET" --no-wait --title='Sandboxed fixture' sleep infinity
-"$window_tools/foot" --title='Ordinary fixture' sleep infinity >"$work/ordinary.log" 2>&1 &
-clients+=("$!")
+if [[ $mode != placement ]]; then
+    "$window_tools/foot" --server="$NSLAUNCH_TEST_RESTORE_SOCKET" >"$work/matched.log" 2>&1 &
+    clients+=("$!")
+    mkdir -p "${NSLAUNCH_TEST_RESTORE_PID%/*}"
+    printf '%s\n' "$!" > "$NSLAUNCH_TEST_RESTORE_PID"
+    for ((try=0; try<40; try++)); do
+        if [[ -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then break; fi
+        sleep .1
+    done
+    if [[ ! -S $NSLAUNCH_TEST_RESTORE_SOCKET ]]; then tail -n 40 "$work/matched.log" >&2; exit 1; fi
+    "$window_tools/footclient" --server-socket="$NSLAUNCH_TEST_RESTORE_SOCKET" --no-wait --title='Sandboxed fixture' sleep infinity
+    "$window_tools/foot" --title='Ordinary fixture' sleep infinity >"$work/ordinary.log" 2>&1 &
+    clients+=("$!")
+fi
 for ((try=0; try<60; try++)); do
     if ! kill -0 "$shell_pid" 2>/dev/null; then
         break
@@ -68,24 +78,30 @@ for ((try=0; try<60; try++)); do
         --method org.gnome.Shell.Extensions.GetExtensionInfo "$uuid" 2>/dev/null); then
         case "$info" in
             *"'state': <1.0>"*)
-                if [[ -f "$NSLAUNCH_TEST_LOG.result" && -e $NSLAUNCH_TEST_RESTORED ]]; then
+                if [[ -f "$NSLAUNCH_TEST_LOG.result" && ( $mode == placement || -e $NSLAUNCH_TEST_RESTORED ) ]]; then
                     tail -n 40 "$NSLAUNCH_TEST_LOG.result"
                     grep -Fqx 'ok' "$NSLAUNCH_TEST_LOG.result" || break
-                    grep -Fqx 'desktop-profiles' "$NSLAUNCH_TEST_LOG"
-                    grep -Fqx 'catalog' "$NSLAUNCH_TEST_LOG"
-                    grep -Fqx 'manager: open' "$NSLAUNCH_TEST_LOG"
-                    grep -Fqx 'manager: --new' "$NSLAUNCH_TEST_LOG"
-                    if [[ $NSLAUNCH_TEST_KEEP_ICON == true ]]; then
-                        grep -Fqx 'manager: --sandbox work' "$NSLAUNCH_TEST_LOG"
+                    if [[ $mode != placement ]]; then
+                        grep -Fqx 'desktop-profiles' "$NSLAUNCH_TEST_LOG"
+                        grep -Fqx 'catalog' "$NSLAUNCH_TEST_LOG"
+                        grep -Fqx 'manager: open' "$NSLAUNCH_TEST_LOG"
+                        grep -Fqx 'manager: --new' "$NSLAUNCH_TEST_LOG"
+                        if [[ $NSLAUNCH_TEST_KEEP_ICON == true ]]; then
+                            grep -Fqx 'manager: --sandbox work' "$NSLAUNCH_TEST_LOG"
+                        fi
+                        test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
+                        test "$(grep -Fxc 'launch: wg travel brave' "$NSLAUNCH_TEST_LOG")" -eq 1
                     fi
-                    test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
-                    test "$(grep -Fxc 'launch: wg travel brave' "$NSLAUNCH_TEST_LOG")" -eq 1
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true
                     if grep -F 'JS ERROR' "$work/shell.log" | grep -F 'nslaunch'; then
                         break
                     fi
-                    echo 'Panel focus/minimize/restore, right-click menu, hybrid Quick Settings tile and compact launcher passed'
+                    if [[ $mode == placement ]]; then
+                        echo 'Manager placement passed: reopened, moved and disabled display'
+                    else
+                        echo 'Panel focus/minimize/restore, right-click menu, hybrid Quick Settings tile and compact launcher passed'
+                    fi
                     exit 0
                 fi ;;
             *"'state': <3.0>"*"'error': <''>"*) ;;
@@ -95,7 +111,7 @@ for ((try=0; try<60; try++)); do
     sleep 0.25
 done
 printf '%s\n' "${info-}" >&2
-tail -n 80 "$work/shell.log" "$work/matched.log" "$work/ordinary.log" >&2
+tail -n 80 "$work/"*.log >&2
 if [[ -f $NSLAUNCH_TEST_LOG ]]; then
     printf '%s\n' 'nsmaint commands:' >&2
     tail -n 20 "$NSLAUNCH_TEST_LOG" >&2

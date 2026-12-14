@@ -847,7 +847,7 @@ def run_gui(argv: list[str]) -> int:
             )
             self._detail_stack.add_named(self._empty_status, "empty")
 
-            self._detail_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+            self._detail_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
             self._detail_clamp = Adw.Clamp(maximum_size=760, margin_top=18, margin_bottom=28, margin_start=18, margin_end=18)
             self._detail_scroll.set_child(self._detail_clamp)
             self._detail_stack.add_named(self._detail_scroll, "detail")

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.nslaunch" path="/org/gnome/shell/extensions/nslaunch/">
+    <key name="manager-window-placement" type="(siiii)">
+      <default>('', 0, 0, 0, 0)</default>
+      <summary>Last Sandbox Manager window placement</summary>
+      <description>The display connector, frame offsets within its usable work area, and frame width and height.</description>
+    </key>
+  </schema>
+</schemalist>

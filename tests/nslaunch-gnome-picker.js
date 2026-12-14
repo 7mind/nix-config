@@ -1,3 +1,4 @@
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import SandboxExtension from './implementation.js';
@@ -21,7 +22,8 @@ function pause(ms) {
 async function waitFor(condition, message) {
     const deadline = GLib.get_monotonic_time() + 6 * GLib.USEC_PER_SEC;
     while (!condition()) {
-        check(GLib.get_monotonic_time() < deadline, message);
+        if (GLib.get_monotonic_time() >= deadline)
+            throw new Error(typeof message === 'function' ? message() : message);
         await pause(20);
     }
 }
@@ -29,6 +31,111 @@ async function waitFor(condition, message) {
 function commands() {
     const [, bytes] = GLib.file_get_contents(LOG);
     return new TextDecoder().decode(bytes).trim().split('\n');
+}
+
+function displayConfig(method, parameters) {
+    const name = 'org.gnome.Mutter.DisplayConfig';
+    return new Promise((resolve, reject) => {
+        Gio.DBus.session.call(name, '/org/gnome/Mutter/DisplayConfig', name, method, parameters, null,
+            Gio.DBusCallFlags.NONE, 3000, null, (bus, result) => {
+                try {
+                    resolve(bus.call_finish(result).deepUnpack());
+                } catch (error) {
+                    reject(error);
+                }
+            });
+    });
+}
+
+async function testManagerPlacement() {
+    const manager = () => global.get_window_actors().map(actor => actor.meta_window)
+        .find(window => window?.get_wm_class() === 'io.smind.nslaunch.Manager');
+    const {layoutManager} = Main;
+    await waitFor(() => !layoutManager._startingUp, 'GNOME Shell did not finish starting');
+    const larger = layoutManager.monitors.find(monitor => monitor.width === 1440);
+    const smaller = layoutManager.monitors.find(monitor => monitor.width === 480);
+    check(larger && smaller, 'The fixture needs two differently sized displays');
+    const smallArea = layoutManager.getWorkAreaForMonitor(smaller.index);
+    const largeArea = layoutManager.getWorkAreaForMonitor(larger.index);
+    const requested = {
+        x: largeArea.x + 42, y: largeArea.y + 26,
+        width: smallArea.width + 90, height: smallArea.height - 70,
+    };
+    const matches = (win, rect) => {
+        const frame = win?.get_frame_rect();
+        return frame && ['x', 'y', 'width', 'height'].every(key => frame[key] === rect[key]);
+    };
+    const open = async () => {
+        const process = Gio.Subprocess.new([GLib.getenv('NSLAUNCH_TEST_MANAGER'), '--sandbox', 'travel'],
+            Gio.SubprocessFlags.NONE);
+        const exited = new Promise((resolve, reject) => process.wait_check_async(null, (child, result) => {
+            try {
+                resolve(child.wait_check_finish(result));
+            } catch (error) {
+                reject(error);
+            }
+        }));
+        exited.catch(logError);
+        await waitFor(() => manager()?.mapped, 'The real Manager window did not map');
+        return {win: manager(), exited};
+    };
+    const close = async ({win, exited}) => {
+        win.delete(global.get_current_time());
+        await waitFor(() => !manager(), 'The real Manager window did not close');
+        await exited;
+    };
+
+    let app = await open();
+    if (app.win.is_maximized())
+        app.win.unmaximize();
+    app.win.move_to_monitor(larger.index);
+    await waitFor(() => app.win.get_monitor() === larger.index, 'The fixture could not move the Manager to the larger display');
+    app.win.move_resize_frame(true, requested.x, requested.y, requested.width, requested.height);
+    const mismatch = (win, rect) => {
+        const {x, y, width, height} = win.get_frame_rect();
+        return `got ${[x, y, width, height]}, expected ${JSON.stringify(rect)}`;
+    };
+    await waitFor(() => matches(app.win, requested),
+        () => `The fixture could not resize the Manager: ${mismatch(app.win, requested)}`);
+    await close(app);
+
+    app = await open();
+    await waitFor(() => matches(app.win, requested), 'Reopening did not restore the saved Manager frame');
+    await close(app);
+
+    const [, monitors] = await displayConfig('GetCurrentState', null);
+    const at = (width, x, primary) => {
+        const [spec, modes] = monitors.find(([, modes]) => modes.some(([, candidate]) => candidate === width));
+        const [mode] = modes.find(([, candidate]) => candidate === width);
+        return [x, 0, 1.0, 0, primary, [[spec[0], mode, {}]]];
+    };
+    const configure = async logical => {
+        const [serial] = await displayConfig('GetCurrentState', null);
+        await displayConfig('ApplyMonitorsConfig', new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})',
+            [serial, 1, logical, {}]));
+    };
+    const newX = larger.x === 0 ? smaller.width : 0;
+    await configure([at(larger.width, newX, false), at(smaller.width, newX === 0 ? larger.width : 0, true)]);
+    const movedDisplay = () => layoutManager.monitors.find(monitor => monitor.width === larger.width && monitor.x === newX);
+    await waitFor(movedDisplay, 'The saved display did not move');
+    app = await open();
+    const movedFrame = () => {
+        const area = layoutManager.getWorkAreaForMonitor(movedDisplay().index);
+        return {...requested, x: area.x + requested.x - largeArea.x, y: area.y + requested.y - largeArea.y};
+    };
+    await waitFor(() => matches(app.win, movedFrame()),
+        () => `Reopening did not follow the saved display: ${mismatch(app.win, movedFrame())}`);
+    await close(app);
+
+    await configure([at(smaller.width, 0, true)]);
+    await waitFor(() => layoutManager.monitors.length === 1, 'The saved display was not disabled');
+    const area = layoutManager.getWorkAreaForMonitor(0);
+    app = await open();
+    const centered = {x: area.x, y: area.y + Math.floor((area.height - requested.height) / 2),
+        width: area.width, height: requested.height};
+    await waitFor(() => matches(app.win, centered),
+        () => `The Manager did not fit and center on the remaining display: ${mismatch(app.win, centered)}`);
+    await close(app);
 }
 
 export default class SandboxExtensionFixture extends SandboxExtension {
@@ -39,7 +146,9 @@ export default class SandboxExtensionFixture extends SandboxExtension {
             if (!lifetime.is_cancelled())
                 GLib.file_set_contents(`${LOG}.result`, result);
         };
-        this._testHybridTile(lifetime).then(() => report('ok\n'), error => report(`${error.message}\n${error.stack}\n`));
+        const test = GLib.getenv('NSLAUNCH_TEST_MODE') === 'placement' ?
+            testManagerPlacement() : this._testHybridTile(lifetime);
+        test.then(() => report('ok\n'), error => report(`${error.message}\n${error.stack}\n`));
     }
 
     async _testHybridTile(lifetime) {
