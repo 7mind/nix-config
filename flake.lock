@@ -106,11 +106,11 @@
     "classic-app-switcher": {
       "flake": false,
       "locked": {
-        "lastModified": 1794701145,
-        "narHash": "sha256-wxVLDl2ru69AoYFtlZOvcF95c8J9Bd3dMsCts5UMsUw=",
+        "lastModified": 1797202328,
+        "narHash": "sha256-A5k4GcXxDRsDgASUUFOtt0WCxCkWzaSKFoj7jC6EO+c=",
         "owner": "neko-kai",
         "repo": "classic-app-switcher",
-        "rev": "0ab0afde0683cc9221cdc0a6b7c671b2926827f1",
+        "rev": "96f6ed7ae9a1a7bf2d4902f87a4f1bab1e5b939e",
         "type": "github"
       },
       "original": {
