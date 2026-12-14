@@ -243,11 +243,11 @@
     "dash-it": {
       "flake": false,
       "locked": {
-        "lastModified": 1797210175,
-        "narHash": "sha256-e1x5DCHlmz0B1aU2PryhaCe9aIYasSKDeJKZrk79yZg=",
+        "lastModified": 1797246520,
+        "narHash": "sha256-XzrqUdZvbvB9KC5vE7fepvybMHMJTx9R1Zb0U8tVXMk=",
         "owner": "neko-kai",
         "repo": "dash-it",
-        "rev": "ffe8dd50a642e01a90db5496dd36284634e89145",
+        "rev": "624625a0c6eeeb81ca3eab04c67569c98d149b25",
         "type": "github"
       },
       "original": {

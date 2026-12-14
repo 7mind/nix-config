@@ -171,6 +171,7 @@ in
     } // lib.optionalAttrs (cfg.dash-it.enable && cfg.dash-it.mac-like-config.enable) {
       "org/gnome/shell/extensions/dash-it" = {
         show-folder = true;
+        folder = "downloads";
         show-trash = !cfg.dash-to-dock.enable;
       } // lib.optionalAttrs cfg.dash-to-dock.enable {
         show-volumes = false;
