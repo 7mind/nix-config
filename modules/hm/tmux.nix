@@ -8,7 +8,7 @@ let
     inherit pkgs;
     fastfetch = pkgs.fastfetch-minimal;
     inherit (pkgs) coreutils;
-  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace mkGpuUsage;
+  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace mkGpuUsage mkStatusSampler;
   bandwhichWrapper = "/run/wrappers/bin/bandwhich";
   toggleStatusWindow = { name, command }: pkgs.writeShellApplication {
     name = "tmux-toggle-${name}";
@@ -82,9 +82,12 @@ let
     "/run/current-system/sw/bin/nvidia-smi"
     "/usr/bin/nvidia-smi"
   ];
-  gpuSample = "#(${lib.getExe gpuUsage})";
-  # The format job starts empty; keep the chip the same width until it returns.
-  gpuStatus = lib.optionalString gpuEnabled "#{?#{e|<|:#{client_width},${toString gpuStatusMinWidth}},, | #[range=control|4]󰢮 #{?#{==:${gpuSample},},  --,${gpuSample}}#[norange]}";
+  gpuStatus = lib.optionalString gpuEnabled "#{?#{e|<|:#{client_width},${toString gpuStatusMinWidth}},, | #[range=control|4]󰢮 #{@_smind_gpu_usage}#[norange]}";
+  statusIntervalSeconds = 5;
+  statusSampler = mkStatusSampler {
+    gpuUsage = if gpuEnabled then gpuUsage else null;
+    intervalSeconds = statusIntervalSeconds;
+  };
   ubuntuNvml = "/usr/lib/${pkgs.stdenv.hostPlatform.parsed.cpu.name}-linux-gnu/libnvidia-ml.so.1";
   defaultNvtop = pkgs.writeShellApplication {
     name = "nvtop";
@@ -226,14 +229,24 @@ in
             "set -Fg window-status-format \"#{@_smind_wfmt_wide}\" ; set -Fg window-status-current-format \"#{@_smind_cfmt_wide}\""'
 
         # Status right: usage at 80+ columns; reserve disk space readings for 100+.
-        set -g status-interval 5
+        # One sampler per server keeps every client's status expansion synchronous.
+        set -g status-interval ${toString statusIntervalSeconds}
         set -g status-right-length 100
+        set-option -goq @_smind_cpu_usage '  --'
+        set-option -goq @_smind_memory_usage '  --'
+        set-option -goq @_smind_network_traffic '↓   ? ↑   ?'
+        set-option -goq @_smind_disk_space '/      ?'
+    ${lib.optionalString gpuEnabled ''
+        set-option -goq @_smind_gpu_usage '  --'
+    ''}
+        set -g @_smind_status_sampler ${lib.getExe statusSampler}
+        run-shell -b "${lib.getExe statusSampler} #{q:socket_path} #{pid}"
         bind-key -n MouseDown1Control0 run-shell ${lib.getExe toggleHtop}
         bind-key -n MouseDown1Control1 run-shell ${lib.getExe toggleBandwhich}
         bind-key -n MouseDown1Control2 run-shell ${lib.getExe toggleBtm}
         bind-key -n MouseDown1Control3 run-shell ${lib.getExe toggleDisk}
-        set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##(whoami)@##h#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${cpuUsageConfig})#[norange] | #[range=control|0] ##(${lib.getExe pkgs.fastfetch-minimal} --config ${memoryUsageConfig})#[norange] | #[range=control|1]##(${lib.getExe networkTraffic})#[norange]"
-        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}${gpuStatus}#{?#{e|<|:#{client_width},100},, | #[range=control|3]#(${lib.getExe diskSpace})#[norange]} }"
+        set -gF @_custom_status_right "#[fg=#{@thm_fg},bg=#{@thm_surface_0}] #[range=control|2]##{user}@##h#[norange] | #[range=control|0] ##{@_smind_cpu_usage}#[norange] | #[range=control|0] ##{@_smind_memory_usage}#[norange] | #[range=control|1]##{@_smind_network_traffic}#[norange]"
+        set -g status-right "#{?#{e|<|:#{client_width},80},,#{E:@_custom_status_right}${gpuStatus}#{?#{e|<|:#{client_width},100},, | #[range=control|3]#{@_smind_disk_space}#[norange]} }"
       ''
       + lib.optionalString gpuEnabled ''
         bind-key -n MouseDown1Control4 run-shell ${lib.getExe toggleNvtop}

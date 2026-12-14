@@ -60,6 +60,33 @@ let
     fastfetch = fakeFastfetch;
     inherit (pkgs) coreutils;
   };
+  samplerFastfetch = pkgs.writeShellScriptBin "fastfetch" ''
+    [[ $# == 2 && $1 == --config ]] || exit 64
+    case "$2" in
+      *tmux-cpuusage.json) key=cpu; sample=' 17%' ;;
+      *tmux-memory.json) key=memory; sample=' 28%' ;;
+      *tmux-netio.json) key=network; sample='0 999' ;;
+      *) exit 64 ;;
+    esac
+    printf '%s\n' "$key" >> "$PROBE_LOG"
+    printf '%s\n' "$sample"
+  '';
+  samplerGpu = pkgs.writeShellScriptBin "sampler-gpu" ''
+    printf 'gpu\n' >> "$PROBE_LOG"
+    printf ' 43%%'
+  '';
+  samplerHelpers = import ../lib/tmux-status.nix {
+    inherit pkgs;
+    fastfetch = samplerFastfetch;
+    inherit (pkgs) coreutils;
+  };
+  sampler = samplerHelpers.mkStatusSampler {
+    gpuUsage = samplerGpu;
+    intervalSeconds = 1;
+  };
+  samplerNext = sampler.overrideAttrs (_: {
+    name = "tmux-status-sampler-next";
+  });
 in
 pkgs.runCommand "tmux-status" { } ''
   expect() {
@@ -129,5 +156,143 @@ pkgs.runCommand "tmux-status" { } ''
   else
     [[ "$live" == '~ '?????G' /tmp '?????G ]]
   fi
+
+  # A single sampler publishes dummy probe readings through a real tmux server.
+  export LC_ALL=C.UTF-8
+  export TMUX_TMPDIR="$TMPDIR/tmux-sockets"
+  mkdir -p "$TMUX_TMPDIR"
+  unset TMUX TMUX_PANE
+  tmux=${lib.getExe pkgs.tmux}
+  socket=$TMUX_TMPDIR/sampler.sock
+  export PROBE_LOG="$TMPDIR/probes.log"
+  : > "$PROBE_LOG"
+  "$tmux" -S "$socket" new-session -d -s sampler -x 120 -y 12 sleep 60
+  server_pid=$("$tmux" -S "$socket" display-message -p '#{pid}')
+  sampler_pid=
+  orphan_pid=
+  cleanup_sampler() {
+    if [[ -n $orphan_pid ]]; then
+      kill -CONT "$orphan_pid" 2>/dev/null || true
+      kill -TERM "$orphan_pid" 2>/dev/null || true
+      wait "$orphan_pid" 2>/dev/null || true
+    fi
+    if [[ -n $sampler_pid ]]; then
+      kill -CONT "$sampler_pid" 2>/dev/null || true
+      kill -TERM "$sampler_pid" 2>/dev/null || true
+      wait "$sampler_pid" 2>/dev/null || true
+    fi
+    "$tmux" -S "$socket" kill-server 2>/dev/null || true
+  }
+  trap cleanup_sampler EXIT
+  expect_locks_released() {
+    local candidate
+    for candidate in "$socket".*.sampler.lock; do
+      [[ -f $candidate ]] || continue
+      if ! ${lib.getExe pkgs.flock} -n "$candidate" true; then
+        printf 'Sampler lock remained held: %s\n' "$candidate" >&2
+        exit 1
+      fi
+    done
+  }
+  wait_for_probes_above() {
+    local baseline=$1 count
+    for _ in {1..50}; do
+      count=$(wc -l < "$PROBE_LOG")
+      if (( count > baseline )); then
+        return 0
+      fi
+      sleep 0.1
+    done
+    printf 'Probe count did not increase: before=%s after=%s\n' "$baseline" "$count" >&2
+    return 1
+  }
+  "$tmux" -S "$socket" set-option -g @_smind_status_sampler ${lib.getExe sampler}
+  ${lib.getExe sampler} "$socket" "$server_pid" &
+  sampler_pid=$!
+  found=0
+  for _ in {1..50}; do
+    cpu=$("$tmux" -S "$socket" show-options -gqv @_smind_cpu_usage)
+    memory=$("$tmux" -S "$socket" show-options -gqv @_smind_memory_usage)
+    network_sample=$("$tmux" -S "$socket" show-options -gqv @_smind_network_traffic)
+    gpu_sample=$("$tmux" -S "$socket" show-options -gqv @_smind_gpu_usage)
+    if [[ $cpu == ' 17%' && $memory == ' 28%' &&
+          $network_sample == '↓  0B ↑999B' && $gpu_sample == ' 43%' ]]; then
+      found=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ $found != 1 ]]; then
+    printf 'Sampler values: cpu=%q memory=%q network=%q gpu=%q\n' \
+      "$cpu" "$memory" "$network_sample" "$gpu_sample" >&2
+    exit 1
+  fi
+
+  kill -STOP "$sampler_pid"
+  sleep 0.2
+  probes_before=$(wc -l < "$PROBE_LOG")
+  ${lib.getExe sampler} "$socket" "$server_pid"
+  probes_after=$(wc -l < "$PROBE_LOG")
+  if [[ $probes_before != "$probes_after" ]]; then
+    printf 'Second sampler added probes: before=%s after=%s\n' "$probes_before" "$probes_after" >&2
+    exit 1
+  fi
+  "$tmux" -S "$socket" set-option -g @_smind_status_sampler ${lib.getExe samplerNext}
+  ${lib.getExe samplerNext} "$socket" "$server_pid" &
+  successor_pid=$!
+  kill -CONT "$sampler_pid"
+  wait "$sampler_pid"
+  sampler_pid=$successor_pid
+  wait_for_probes_above "$probes_after"
+  kill -TERM "$sampler_pid"
+  wait "$sampler_pid"
+  sampler_pid=
+  expect_locks_released
+
+  probes_before=$(wc -l < "$PROBE_LOG")
+  ${lib.getExe samplerNext} "$socket" "$server_pid" &
+  sampler_pid=$!
+  wait_for_probes_above "$probes_before"
+  kill -KILL "$sampler_pid"
+  wait "$sampler_pid" 2>/dev/null || true
+  sampler_pid=
+  remaining_locks=("$socket".*.sampler.lock)
+  if [[ ! -f ''${remaining_locks[0]} ]]; then
+    printf 'SIGKILL left no sampler lockfile to reuse\n' >&2
+    exit 1
+  fi
+
+  probes_before=$(wc -l < "$PROBE_LOG")
+  ${lib.getExe samplerNext} "$socket" "$server_pid" &
+  sampler_pid=$!
+  wait_for_probes_above "$probes_before"
+  kill -TERM "$sampler_pid"
+  wait "$sampler_pid"
+  sampler_pid=
+  expect_locks_released
+
+  # A crashed server's orphan must not block the next server on the same socket path.
+  probes_before=$(wc -l < "$PROBE_LOG")
+  ${lib.getExe samplerNext} "$socket" "$server_pid" &
+  sampler_pid=$!
+  wait_for_probes_above "$probes_before"
+  orphan_pid=$sampler_pid
+  sampler_pid=
+  kill -KILL "$server_pid"
+  "$tmux" -S "$socket" new-session -d -s restarted -x 120 -y 12 sleep 60
+  server_pid=$("$tmux" -S "$socket" display-message -p '#{pid}')
+  "$tmux" -S "$socket" set-option -g @_smind_status_sampler ${lib.getExe samplerNext}
+  probes_before=$(wc -l < "$PROBE_LOG")
+  ${lib.getExe samplerNext} "$socket" "$server_pid" &
+  sampler_pid=$!
+  wait_for_probes_above "$probes_before"
+  wait "$orphan_pid"
+  orphan_pid=
+  kill -TERM "$sampler_pid"
+  wait "$sampler_pid"
+  sampler_pid=
+  expect_locks_released
+  "$tmux" -S "$socket" kill-server
+
   touch "$out"
 ''

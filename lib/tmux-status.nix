@@ -29,8 +29,6 @@ let
     defaultRouteOnly = true;
     waitTime = 1000;
   };
-in
-{
   cpuUsageConfig = usageConfig {
     type = "CPUUsage";
     format = "{avg}";
@@ -40,6 +38,9 @@ in
     type = "Memory";
     format = "{percentage}";
   };
+in
+rec {
+  inherit cpuUsageConfig memoryUsageConfig;
 
   networkTraffic = pkgs.writeShellApplication {
     name = "tmux-network-traffic";
@@ -95,6 +96,65 @@ in
           }
           END { printf "%4s", seen ? sprintf("%d%%", peak) : "--" }
         ' <<< "$sample"
+      '';
+    };
+
+  mkStatusSampler =
+    { gpuUsage, intervalSeconds }:
+    pkgs.writeShellApplication {
+      name = "tmux-status-sampler";
+      runtimeInputs = [
+        coreutils
+        fastfetch
+        pkgs.flock
+        pkgs.tmux
+      ];
+      text = ''
+        [[ $# == 2 && $2 =~ ^[0-9]+$ ]] || exit 64
+        socket_path=$1
+        expected_server_pid=$2
+        [[ -S $socket_path ]] || exit 0
+
+        server_matches() {
+          local observed actual_server_pid actual_sampler
+          observed=$(tmux -S "$socket_path" display-message -p '#{pid} #{@_smind_status_sampler}' 9>&-) || return 1
+          actual_server_pid=''${observed%% *}
+          actual_sampler=''${observed#* }
+          [[ $actual_server_pid == "$expected_server_pid" && $actual_sampler == "$0" ]]
+        }
+
+        # Socket identity isolates server restarts; store identity permits generation handoff.
+        socket_id=$(stat -Lc '%d-%i' -- "$socket_path") || exit 0
+        sampler_store=''${0%/bin/*}
+        sampler_id=''${sampler_store##*/}
+        lock=$socket_path.$socket_id.$expected_server_pid.$sampler_id.sampler.lock
+        # The kernel releases locks on every exit, including SIGKILL.
+        exec 9>>"$lock"
+        flock -n 9 || exit 0
+        trap 'exit 0' HUP INT TERM
+
+        # Children must not retain the lock descriptor if the sampler is killed.
+        while server_matches; do
+          cpu=$(fastfetch --config ${cpuUsageConfig} 9>&-) || cpu=
+          memory=$(fastfetch --config ${memoryUsageConfig} 9>&-) || memory=
+          [[ -n $cpu ]] || cpu='  --'
+          [[ -n $memory ]] || memory='  --'
+          network=$(${pkgs.lib.getExe networkTraffic} 9>&-)
+          disk=$(${pkgs.lib.getExe diskSpace} 9>&-)
+        ${pkgs.lib.optionalString (gpuUsage != null) ''
+          gpu=$(${pkgs.lib.getExe gpuUsage} 9>&-)
+        ''}
+
+          server_matches || exit 0
+          tmux -S "$socket_path" set-option -g @_smind_cpu_usage "$cpu" 9>&-
+          tmux -S "$socket_path" set-option -g @_smind_memory_usage "$memory" 9>&-
+          tmux -S "$socket_path" set-option -g @_smind_network_traffic "$network" 9>&-
+          tmux -S "$socket_path" set-option -g @_smind_disk_space "$disk" 9>&-
+        ${pkgs.lib.optionalString (gpuUsage != null) ''
+          tmux -S "$socket_path" set-option -g @_smind_gpu_usage "$gpu" 9>&-
+        ''}
+          sleep ${toString intervalSeconds} 9>&-
+        done
       '';
     };
 
