@@ -1504,11 +1504,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796131777,
-        "narHash": "sha256-5l2NvUI3Jf4yfS76jp9chqKtlZ8krHskUtbGquxUTfw=",
+        "lastModified": 1797199482,
+        "narHash": "sha256-zLILnzBFnixRqNFJCV2Fe3utk8wAjd9Wu0WBaiHQu/4=",
         "owner": "7mind",
         "repo": "touchpad-gesture-customization-app-expose",
-        "rev": "cf78cb8b73724ece07778d157847b1e453599bca",
+        "rev": "062eb3d49e57752c082f56d0bec17c08c23576aa",
         "type": "github"
       },
       "original": {
