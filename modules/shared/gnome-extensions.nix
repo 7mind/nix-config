@@ -18,6 +18,7 @@ let
     { name = "status-tray"; package = pkgs.gnomeExtensions.status-tray; }
     { name = "gsconnect"; package = pkgs.gnomeExtensions.gsconnect; }
     { name = "native-window-placement"; package = pkgs.gnomeExtensions.native-window-placement; }
+    { name = "looking-glass-button"; package = pkgs.gnomeExtensions.looking-glass-button; }
     { name = "caffeine"; package = pkgs.gnomeExtensions.caffeine; }
     { name = "vicinae"; package = pkgs.gnomeExtensions.vicinae; }
     { name = "steal-my-focus-window"; package = pkgs.gnomeExtensions.steal-my-focus-window; }
@@ -86,6 +87,7 @@ in
     status-tray.enable = lib.mkEnableOption "Status Tray support for AppIndicator/KStatusNotifierItem applications" // { default = true; };
     gsconnect.enable = lib.mkEnableOption "GSConnect - KDE Connect implementation for GNOME" // { default = defaults.gsconnect; };
     native-window-placement.enable = lib.mkEnableOption "Native window placement extension" // { default = true; };
+    looking-glass-button.enable = lib.mkEnableOption "a panel button for GNOME Looking Glass" // { default = true; };
     caffeine.enable = lib.mkEnableOption "Caffeine - disable screensaver and auto suspend" // { default = true; };
     vicinae.enable = lib.mkEnableOption "Vicinae extension" // { default = true; };
     steal-my-focus-window.enable = lib.mkEnableOption "steal focus for windows that request attention" // { default = true; };
