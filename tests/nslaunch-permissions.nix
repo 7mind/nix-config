@@ -43,15 +43,36 @@ let
         done
         exit 1
         ;;
+      zoom-sign-in)
+        if xdg-open 'http://'; then exit 1; fi
+        if xdg-open 'https://zoom.us.invalid/signin'; then exit 1; fi
+        if xdg-open 'zoommtg://zoom.us/google'; then exit 1; fi
+        xdg-open 'https://google.zoom.us/client_google_signin?code=fixture'
+        for attempt in 1 2 3 4 5; do
+          if test -s "$HOME/zoom-callback"; then exit 0; fi
+          sleep 1
+        done
+        exit 1
+        ;;
       'https://app.slack.com/signin?code=fixture')
         test ! -e /run/dbus/system_bus_socket
         test -z "''${NSLAUNCH_LINK_URI:-}"
         if xdg-open 'https://slack.com/signin'; then exit 1; fi
         xdg-open 'slack://open?code=fixture'
         ;;
+      'https://google.zoom.us/client_google_signin?code=fixture')
+        test ! -e /run/dbus/system_bus_socket
+        test -z "''${NSLAUNCH_LINK_URI:-}"
+        if xdg-open 'https://zoom.us/signin'; then exit 1; fi
+        xdg-open 'zoommtg://zoom.us/google?code=fixture'
+        ;;
       'slack://open?code=fixture')
         test -z "''${NSLAUNCH_LINK_URI:-}"
         echo 'same sandbox callback' > "$HOME/callback"
+        ;;
+      'zoommtg://zoom.us/google?code=fixture')
+        test -z "''${NSLAUNCH_LINK_URI:-}"
+        echo 'same sandbox zoom callback' > "$HOME/zoom-callback"
         ;;
       *) exit 2 ;;
     esac
@@ -172,6 +193,7 @@ pkgs.testers.runNixOSTest {
     smind.nslaunch.profiles.work = {
       user = owner;
       slot = 1;
+      shareDownloads = false;
       wg = {
         privateKeyFile = "/etc/wg-fixture/client";
         address = "10.77.0.2/32";
@@ -194,7 +216,8 @@ pkgs.testers.runNixOSTest {
         };
         denied = { package = probe; name = "Denied"; icon = "utilities-terminal"; };
         invocation = { package = cliProbe; name = "Invocation probe"; icon = "utilities-terminal"; };
-        slack = { package = linkScript; name = "Slack"; icon = "utilities-terminal"; slackSignIn = true; };
+        slack = { package = linkScript; name = "Slack"; icon = "utilities-terminal"; browserSignIn = "slack"; };
+        zoom = { package = linkScript; name = "Zoom"; icon = "utilities-terminal"; browserSignIn = "zoom"; };
       };
     };
   };
@@ -248,6 +271,8 @@ pkgs.testers.runNixOSTest {
     machine.succeed(user + "nslaunch wg work invocation default")
     machine.succeed(user + "nslaunch wg work slack sign-in")
     machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
+    machine.succeed(user + "nslaunch wg work zoom zoom-sign-in")
+    machine.succeed("grep -Fx 'same sandbox zoom callback' ${home}/zoom-callback")
     machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -print)\"")
     inode = machine.succeed("stat -Lc %i /run/netns/wg-hostfs").strip()
     host_env = user + "NSLAUNCH_EXPECTED_NETNS=" + inode

@@ -165,6 +165,23 @@ assert not (folder / 'isolated-file').exists()
         target = self.run_app("print('started')", sandbox_options=("--downloads", shared))
         self.assertEqual((target.returncode, target.stdout), (1, ""), target.stderr)
 
+    def test_optional_downloads_skips_missing_host_dir_but_still_refuses_symlinks(self):
+        missing = self.root / "NoSuchDownloads"
+        result = self.run_app("""
+from pathlib import Path
+assert not (Path.home() / 'Downloads').exists()
+print('ok')
+""", sandbox_options=("--downloads-try", missing))
+        self.assertEqual((result.returncode, result.stdout), (0, "ok\n"), result.stderr)
+        self.assertIn("Downloads is not shared", result.stderr)
+
+        real_dir = self.root / "RealDownloads"
+        real_dir.mkdir(mode=0o700)
+        alias = self.root / "DownloadsLink"
+        alias.symlink_to(real_dir)
+        sym = self.run_app("print('started')", sandbox_options=("--downloads-try", alias))
+        self.assertEqual((sym.returncode, sym.stdout), (1, ""), sym.stderr)
+
     def test_certificate_grant_is_read_only_without_exposing_its_directory(self):
         archive = self.runtime / "approved-ca.tgz"
         archive.write_bytes(b"public CA fixture")

@@ -60,23 +60,25 @@ smind.nslaunch.profiles.work.mounts = {
 
 Sources must be existing regular files or directories, not symlinks. Destinations must be distinct, non-overlapping paths below `/mnt`. For a read-only mount that only one declared app needs, set `apps.<app>.mounts.readOnly` on the profile instead. Read-write grants respect the desktop user's host permissions. Grant only the files you intend to share, and avoid directories containing host service sockets. Restart the apps to apply mount changes.
 
+All isolated profiles share the profile user's host `~/Downloads` read-write at `~/Downloads` inside the sandbox by default (`shareDownloads = true` on declarative profiles; enabled by default on dynamic sandboxes). Set `shareDownloads = false` on a declarative profile or toggle **Share `~/Downloads` (Read-Write)** off in Sandbox Manager to isolate a profile's Downloads directory. If the host `~/Downloads` directory does not exist, launch continues with a stderr notice.
+
 ### Use the host filesystem with a profile’s VPN
 
 Run `nslaunch --unsandboxed ts work brave` to keep the profile's network namespace and DNS but use the host filesystem for this launch. Set `smind.nslaunch.profiles.work.unconfined = true` to make this the profile default. Both use the same network-only launcher as ordinary commands, including its protections against reuse of the host resolver and SSH ControlMaster. Use this mode only for trusted apps: they can read and write host files as the desktop user, and host services or existing host instances can act outside the namespace on their behalf.
 
-Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts, per-app device and Downloads grants, isolated GNOME settings, and the sandbox's Slack sign-in broker are not applied. Profiles configured with `unconfined = true` cannot declare profile or app mounts or enable the sandboxed Slack sign-in broker.
+Brave uses a separate data directory for each backend/profile pair under `$XDG_DATA_HOME/nslaunch/network-only` so it does not forward startup to the ordinary browser. Other apps use their normal host configuration. The mode does not move existing isolated data. Profile mounts, per-app device and Downloads grants, isolated GNOME settings, and the sandbox's browser sign-in broker are not applied. Profiles configured with `unconfined = true` cannot declare profile or app mounts or enable the sandboxed browser sign-in broker.
 
-### Allow a device or share Downloads
+### Allow a device or override Downloads
 
 Set `apps.<app>.permissions` (or `brave.permissions`) on the profile. Each grant is off by default:
 
 - `audio = true` exposes just the session's PulseAudio socket. It works with PipeWire's PulseAudio compatibility service and permits playback, recording (including monitor sources), and session audio controls. Enable it only for apps trusted with session audio. It does not share `/dev/snd`, the session bus or the host runtime directory.
 - `camera = true` exposes the accessible V4L2 capture devices found at launch. This works with direct capture devices such as USB webcams; it does not expose a PipeWire camera portal or promise support for cameras that require one. Restart the app after plugging in a camera.
-- `downloads = "/home/desktop/Downloads/nslaunch"` mounts an existing desktop-owned directory read-write at `~/Downloads` inside the app. It must not be a symlink or writable by other users. Existing files in the sandbox's own Downloads directory remain on disk but are hidden behind the mount. Prefer a dedicated subdirectory. Any files in the shared directory can be read or changed by the opted-in app.
+- `downloads = "/home/desktop/Downloads/nslaunch"` (declarative profiles) overrides the profile default and mounts an existing desktop-owned directory read-write at `~/Downloads` for that app. It must not be a symlink or writable by other users. Existing files in the sandbox's own Downloads directory remain on disk but are hidden behind the mount.
 
-### Slack sign-in
+### App sign-in (Slack and Zoom)
 
-With `apps.slack.slackSignIn = true`, Slack’s sign-in button opens an HTTPS Slack link in Brave in the same profile and VPN. Choose **Open Slack** in Brave to send the `slack://` callback to that profile’s Slack. The link handler rejects unrelated URLs, local files, and other schemes. It does not expose the host desktop bus or pass the login to the host browser. Fully quit both sandboxed apps after enabling the option so an older instance does not receive the link without the handler.
+With `apps.slack.browserSignIn = "slack"` or `apps.zoom.browserSignIn = "zoom"`, the app’s sign-in buttons open its HTTPS sign-in link in an available browser in the same profile and VPN (preferring an already-running browser in that sandbox, otherwise launching Brave, Chromium, or Firefox). Returning from the browser sends `slack://` callbacks to Slack and `zoommtg://` / `zoomus://` callbacks to Zoom in the same sandbox. The link handler rejects unrelated URLs, `http://`, local files, and other schemes. It does not expose the host desktop bus or pass the login to the host browser. Fully quit the sandboxed apps after enabling the option so older instances do not receive links without the handler.
 
 ### Desktop settings
 

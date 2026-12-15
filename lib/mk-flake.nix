@@ -233,6 +233,7 @@ in
               cp ${../pkg/nslaunch/ssh_tunnel.py} pkg/nslaunch/ssh_tunnel.py
               cp ${../pkg/nslaunch/nslaunch_state.py} pkg/nslaunch/nslaunch_state.py
               cp ${../pkg/nslaunch/nslaunch_status.py} pkg/nslaunch/nslaunch_status.py
+              cp ${../pkg/nslaunch/desktop_links.py} pkg/nslaunch/desktop_links.py
               cp ${../pkg/nslaunch/manager.py} pkg/nslaunch/manager.py
               cp ${../tests/brave-profile-ca-managed-test.py} tests/brave-profile-ca-managed-test.py
               cp ${../tests/brave-profile-migrate-test.py} tests/brave-profile-migrate-test.py

@@ -60,6 +60,7 @@ let
   };
   desktopLinks = "${lib.getExe pkgs.python3} ${sandboxSources}/desktop_links.py";
   linkOpener = pkgs.writeShellScript "nslaunch-link-opener" ''
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
     exec ${desktopLinks} open -- "$@"
   '';
 
@@ -151,7 +152,7 @@ let
       executable = lib.getExe dynamicCfg.brave.package;
       defaultPermissions = dynamicCfg.brave.permissions;
       readOnlyMounts = [ ];
-      slackSignIn = false;
+      browserSignIn = null;
       gnomeAppearance = true;
       panelIcon = true;
       showWhileVisible = true;
@@ -159,7 +160,7 @@ let
       mimeTypes = [ ];
     };
   } // lib.mapAttrs (_: app: {
-    inherit (app) name icon slackSignIn gnomeAppearance mimeTypes;
+    inherit (app) name icon browserSignIn gnomeAppearance mimeTypes;
     executable = lib.getExe app.package;
     defaultPermissions = app.permissions;
     readOnlyMounts = app.mounts.readOnly;
@@ -169,7 +170,12 @@ let
   }) appCatalogCfg;
   declarativeProfileSummaries = lib.mapAttrsToList (name: profile: {
     inherit name;
-    inherit (profile) user trayColor;
+    inherit (profile) user trayColor shareDownloads;
+    downloadsPath = "${config.users.users.${profile.user}.home}/Downloads";
+    mounts = {
+      readOnly = profile.mounts.readOnly;
+      readWrite = profile.mounts.readWrite;
+    };
     source = "declarative";
     tailscale = profile.ts != null;
     netbird = profile.nb != null;
@@ -281,7 +287,25 @@ let
       kind = layout.backend;
       profileDir = legacyBraveName { inherit (profile) slot; inherit profileName; };
       archive = profile.brave.certificateArchive;
-      appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app: ''
+      profileBrowsers = [ "brave" ] ++ lib.filter (b: lib.hasAttr b profile.apps) [ "chromium" "firefox" ];
+      signInApps = lib.filterAttrs (_: app: app.browserSignIn != null) profile.apps;
+      browserCallbackRoutes =
+        let routes = lib.mapAttrsToList (appId: app: "${app.browserSignIn}-callback:${appId}") signInApps;
+        in if routes == [ ] then "none" else lib.concatStringsSep "," routes;
+      profileDownloads = "${config.users.users.${profile.user}.home}/Downloads";
+      defaultDownloadsArg = permissions:
+        lib.optionalString (profile.shareDownloads && permissions.downloads == null)
+          (lib.escapeShellArgs [ "--downloads-try" profileDownloads ]);
+      appCases = lib.concatStringsSep "\n" (lib.mapAttrsToList (name: app:
+        let
+          appLinkRoutes =
+            if app.browserSignIn != null then
+              lib.concatStringsSep "," (map (b: "${app.browserSignIn}-web:${b}") profileBrowsers)
+            else if lib.elem name [ "chromium" "firefox" ] then
+              browserCallbackRoutes
+            else
+              "none";
+        in ''
         ${lib.escapeShellArg name})
           shift
           if [[ $network_only == true ]]; then
@@ -297,8 +321,8 @@ let
             fi
           ''}
           run_app ${profileName} ${kind} ${namespace} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-            ${lib.boolToString app.gnomeAppearance} ${if app.slackSignIn then "brave" else "none"} \
-            ${permissionArgs app.permissions} ${mountArgs (profile.mounts // {
+            ${lib.boolToString app.gnomeAppearance} ${lib.escapeShellArg appLinkRoutes} \
+            ${permissionArgs app.permissions} ${defaultDownloadsArg app.permissions} ${mountArgs (profile.mounts // {
               readOnly = profile.mounts.readOnly ++ app.mounts.readOnly;
             })} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "$@"
           exit 0
@@ -358,8 +382,8 @@ let
             run_network_app ${profileName} ${kind} brave Brave "''${browser[@]}"
           fi
           run_app ${profileName} ${kind} ${namespace} brave Brave true \
-            ${if profile.apps.slack.slackSignIn or false then "slack" else "none"} \
-            ${permissionArgs profile.brave.permissions} ${mountArgs profile.mounts} "''${invocation_mounts[@]}" \
+            ${lib.escapeShellArg browserCallbackRoutes} \
+            ${permissionArgs profile.brave.permissions} ${defaultDownloadsArg profile.brave.permissions} ${mountArgs profile.mounts} "''${invocation_mounts[@]}" \
             ${lib.optionalString (archive != null) "--certificate-archive ${lib.escapeShellArg archive.path}"} -- "''${browser[@]}"
           exit 0
         fi
@@ -392,7 +416,7 @@ let
           run_network "''${jail[@]}" "$@"
         }
         run_app() (
-          local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_target=$7
+          local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_routes=$7
           local profile_home app_tmp expected_netns scheme button_layout
           local -a desktop_args=() broker=()
           shift 7
@@ -417,8 +441,8 @@ let
           profile_home=$(sandbox_home "$profile")
           mkdir -p -- "$app_tmp" "$profile_home"
           expected_netns=$(stat -Lc %i "/run/netns/$namespace")
-          if [[ $link_target != none ]]; then
-            broker=(${desktopLinks} run "$0" "$backend" "$profile" "$link_target" --)
+          if [[ $link_routes != none ]]; then
+            broker=(${desktopLinks} run "$0" "$backend" "$profile" "$link_routes" --)
             desktop_args+=(--link-opener ${linkOpener})
           fi
           exec "''${broker[@]}" ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
@@ -488,7 +512,7 @@ let
                 dyn_is_brave=$(jq -r .isBrave <<< "$dyn_json")
                 dyn_desktop=$(jq -r .desktopClass <<< "$dyn_json")
                 dyn_appearance=$(jq -r .gnomeAppearance <<< "$dyn_json")
-                dyn_link=$(jq -r .linkTarget <<< "$dyn_json")
+                dyn_link=$(jq -r .linkRoutes <<< "$dyn_json")
                 if [[ $network_only == true ]]; then
                   if [[ $dyn_is_brave == true ]]; then
                     browser_profile="$(nslaunch_data_dir)/network-only/$dyn_backend/$dyn_profile/brave"
@@ -502,11 +526,16 @@ let
                 dyn_extra=()
                 if [[ $(jq -r '.permissions.audio // false' <<< "$dyn_json") == true ]]; then dyn_extra+=(--audio); fi
                 if [[ $(jq -r '.permissions.camera // false' <<< "$dyn_json") == true ]]; then dyn_extra+=(--camera); fi
-                dyn_dl=$(jq -r '.permissions.downloads // empty' <<< "$dyn_json")
-                if [[ -n $dyn_dl ]]; then dyn_extra+=(--downloads "$dyn_dl"); fi
+                if [[ $(jq -r 'if has("shareDownloads") then .shareDownloads else true end' <<< "$dyn_json") == true ]]; then
+                  dyn_dl=$(jq -r '.downloadsPath // empty' <<< "$dyn_json")
+                  if [[ -n $dyn_dl ]]; then dyn_extra+=(--downloads-try "$dyn_dl"); fi
+                fi
                 while IFS=$'\t' read -r m_src m_tgt; do
                   [[ -n $m_src ]] && dyn_extra+=(--ro-mount "$m_src" "$m_tgt")
                 done < <(jq -r '.readOnlyMounts[]? | "\(.source)\t\(.target)"' <<< "$dyn_json")
+                while IFS=$'\t' read -r m_src m_tgt; do
+                  [[ -n $m_src ]] && dyn_extra+=(--rw-mount "$m_src" "$m_tgt")
+                done < <(jq -r '.readWriteMounts[]? | "\(.source)\t\(.target)"' <<< "$dyn_json")
                 if [[ $dyn_is_brave == true ]]; then
                   run_app "$dyn_profile" "$dyn_backend" "$dyn_ns" brave Brave true "$dyn_link" \
                     "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- \
@@ -695,7 +724,11 @@ let
         default = [ ];
         description = "Read-only mounts granted only to this application in the profile.";
       };
-      slackSignIn = lib.mkEnableOption "opening Slack sign-in links in this profile’s Brave and routing Slack callbacks back to this app";
+      browserSignIn = mkOption {
+        type = types.nullOr (types.enum [ "slack" "zoom" ]);
+        default = null;
+        description = "Route sign-in HTTPS links for this app to an available browser in the same profile and return app scheme callbacks.";
+      };
       gnomeAppearance = lib.mkEnableOption "GNOME title-bar layout and the dark GTK variant for this application";
       gnomeRestoreIcon = mkOption {
         type = types.bool;
@@ -834,6 +867,11 @@ in
           description = "Stable, unique link allocation on this host. Slot 0 preserves the original Brave namespace and on-disk identities; use slots 1–63 for new profiles.";
         };
         unconfined = lib.mkEnableOption "running applications with the host filesystem and only the profile’s network restrictions";
+        shareDownloads = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Mount the profile user's ~/Downloads read-write at ~/Downloads inside isolated apps in this profile.";
+        };
         mounts.readOnly = mkOption {
           type = mountList;
           default = [ ];
@@ -952,8 +990,8 @@ in
       message = "smind.nslaunch.dynamic requires at least one normal user, at least one backend (ts, wg or ssh), and a slotRange disjoint from declarative profile slots.";
     } {
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames appCatalogCfg)
-        && lib.all (app: !appCatalogCfg.${app}.slackSignIn || app == "slack") (lib.attrNames appCatalogCfg);
-      message = "smind.nslaunch.appCatalog entries need valid identifiers (not 'brave'); slackSignIn is only valid for 'slack'.";
+        && lib.all (app: appCatalogCfg.${app}.browserSignIn == null || app == appCatalogCfg.${app}.browserSignIn) (lib.attrNames appCatalogCfg);
+      message = "smind.nslaunch.appCatalog entries need valid identifiers (not 'brave'); browserSignIn must match the app ('slack' or 'zoom').";
     } ] ++ lib.mapAttrsToList (name: profile: {
       assertion = builtins.match "[a-z0-9][a-z0-9-]{0,23}" name != null
         && (profile.ts != null || profile.nb != null || profile.wg != null)
@@ -964,13 +1002,12 @@ in
       assertion = lib.all (app: app != "brave" && builtins.match "[a-z0-9][a-z0-9-]{0,23}" app != null) (lib.attrNames profile.apps);
       message = "nslaunch profile ${name} has an invalid or reserved application identifier (brave is configured separately).";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
-      assertion = lib.all (app: !profile.apps.${app}.slackSignIn || app == "slack") (lib.attrNames profile.apps);
-      message = "nslaunch profile ${name}: slackSignIn is only available for the Slack app.";
+      assertion = lib.all (app: profile.apps.${app}.browserSignIn == null || app == profile.apps.${app}.browserSignIn) (lib.attrNames profile.apps);
+      message = "nslaunch profile ${name}: browserSignIn must match the app ('slack' or 'zoom').";
     }) profiles ++ lib.mapAttrsToList (name: profile: {
       assertion = !profile.unconfined || (profile.mounts.readOnly == [ ] && profile.mounts.readWrite == [ ]
-        && lib.all (app: app.mounts.readOnly == [ ]) (lib.attrValues profile.apps)
-        && !(profile.apps.slack.slackSignIn or false));
-      message = "nslaunch profile ${name}: unconfined cannot be combined with profile or app mounts or the sandboxed Slack sign-in broker.";
+        && lib.all (app: app.mounts.readOnly == [ ] && app.browserSignIn == null) (lib.attrValues profile.apps));
+      message = "nslaunch profile ${name}: unconfined cannot be combined with profile or app mounts or the sandboxed browser sign-in broker.";
     }) profiles;
     programs.firejail.enable = true;
     security.wrappers.firejail.source = lib.mkForce (lib.getExe namespaceFirejail);

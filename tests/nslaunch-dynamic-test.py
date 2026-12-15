@@ -28,6 +28,8 @@ def load_module(name: str, filename: str):
 dynamicd = load_module("nslaunch_test_dynamicd", "dynamicd.py")
 nslaunch_state = load_module("nslaunch_test_state", "nslaunch_state.py")
 ssh_tunnel = load_module("nslaunch_test_ssh_tunnel", "ssh_tunnel.py")
+desktop_links = load_module("nslaunch_test_desktop_links", "desktop_links.py")
+nslaunch_status = load_module("nslaunch_test_status", "nslaunch_status.py")
 manager = load_module("nslaunch_test_manager", "manager.py")
 
 
@@ -172,15 +174,34 @@ class UserStateTest(unittest.TestCase):
             "appCatalog": {
                 "brave": {
                     "name": "Brave", "icon": "web-browser", "executable": "/bin/brave",
-                    "defaultPermissions": {"audio": False, "camera": False, "downloads": None},
-                    "readOnlyMounts": [], "slackSignIn": False, "gnomeAppearance": True,
+                    "defaultPermissions": {"audio": False, "camera": False},
+                    "readOnlyMounts": [], "browserSignIn": None, "gnomeAppearance": True,
+                    "panelIcon": True, "showWhileVisible": True, "reopenHidden": False, "mimeTypes": [],
+                },
+                "firefox": {
+                    "name": "Firefox", "icon": "firefox", "executable": "/bin/firefox",
+                    "defaultPermissions": {"audio": False, "camera": False},
+                    "readOnlyMounts": [], "browserSignIn": None, "gnomeAppearance": True,
                     "panelIcon": True, "showWhileVisible": True, "reopenHidden": False, "mimeTypes": [],
                 },
                 "slack": {
                     "name": "Slack", "icon": "slack", "executable": "/bin/slack",
-                    "defaultPermissions": {"audio": True, "camera": True, "downloads": None},
-                    "readOnlyMounts": [], "slackSignIn": True, "gnomeAppearance": True,
+                    "defaultPermissions": {"audio": True, "camera": True},
+                    "readOnlyMounts": [], "browserSignIn": "slack", "gnomeAppearance": True,
                     "panelIcon": True, "showWhileVisible": True, "reopenHidden": True, "mimeTypes": [],
+                },
+                "zoom": {
+                    "name": "Zoom", "icon": "zoom", "executable": "/bin/zoom",
+                    "defaultPermissions": {"audio": True, "camera": True},
+                    "readOnlyMounts": [], "browserSignIn": "zoom", "gnomeAppearance": False,
+                    "panelIcon": True, "showWhileVisible": True, "reopenHidden": False, "mimeTypes": [],
+                },
+                "ghostty": {
+                    "name": "Ghostty", "icon": "ghostty", "executable": "/bin/ghostty",
+                    "defaultPermissions": {"audio": False, "camera": False},
+                    "readOnlyMounts": [{"source": "/home/u/.config/ghostty", "target": "/mnt/ghostty-config/ghostty"}],
+                    "browserSignIn": None, "gnomeAppearance": False,
+                    "panelIcon": True, "showWhileVisible": True, "reopenHidden": False, "mimeTypes": [],
                 },
             },
             "dynamic": {
@@ -230,12 +251,72 @@ class UserStateTest(unittest.TestCase):
         with mock.patch.object(nslaunch_state, "list_live_dynamic", return_value=live):
             resolved_slack = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "slack")
             self.assertEqual(resolved_slack["mode"], "app")
-            self.assertEqual(resolved_slack["linkTarget"], "brave")
+            self.assertEqual(resolved_slack["linkRoutes"], "slack-web:brave")
             self.assertTrue(resolved_slack["permissions"]["audio"])
             self.assertFalse(resolved_slack["permissions"]["camera"])
+            self.assertTrue(resolved_slack["shareDownloads"])
+            self.assertEqual(resolved_slack["readOnlyMounts"], [])
+            self.assertEqual(resolved_slack["readWriteMounts"], [])
+
+            resolved_brave = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "brave")
+            self.assertEqual(resolved_brave["linkRoutes"], "slack-callback:slack")
 
             resolved_ssh = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "ssh")
             self.assertEqual(resolved_ssh["mode"], "network-only")
+
+        # Dynamic sandbox with Firefox only + Zoom + Slack + custom RO/RW mounts + shareDownloads disabled
+        xdg_multi = {
+            "version": 1,
+            "sandboxes": {
+                "play": {
+                    "backend": "wg",
+                    "trayColor": "#9141AC",
+                    "shareDownloads": False,
+                    "mounts": {
+                        "readOnly": [{"source": "/srv/ref", "target": "/mnt/ref"}],
+                        "readWrite": [{"source": "/srv/work", "target": "/mnt/work"}],
+                    },
+                    "apps": {
+                        "brave": {"enabled": False, "permissions": {"audio": False, "camera": False}},
+                        "firefox": {"enabled": True, "permissions": {"audio": False, "camera": False}},
+                        "slack": {"enabled": True, "permissions": {"audio": True, "camera": False}},
+                        "zoom": {"enabled": True, "permissions": {"audio": True, "camera": True}},
+                        "ghostty": {"enabled": True, "permissions": {"audio": False, "camera": False}},
+                    },
+                }
+            },
+        }
+        nslaunch_state.save_xdg_state(xdg_multi)
+        with mock.patch.object(nslaunch_state, "list_live_dynamic", return_value=live):
+            resolved_zoom = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "zoom")
+            self.assertEqual(resolved_zoom["linkRoutes"], "zoom-web:firefox")
+            self.assertFalse(resolved_zoom["shareDownloads"])
+            self.assertEqual(resolved_zoom["readOnlyMounts"], [{"source": "/srv/ref", "target": "/mnt/ref"}])
+            self.assertEqual(resolved_zoom["readWriteMounts"], [{"source": "/srv/work", "target": "/mnt/work"}])
+            resolved_ghostty = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "ghostty")
+            self.assertEqual(
+                resolved_ghostty["readOnlyMounts"],
+                [
+                    {"source": "/srv/ref", "target": "/mnt/ref"},
+                    {"source": "/home/u/.config/ghostty", "target": "/mnt/ghostty-config/ghostty"},
+                ],
+            )
+            resolved_ff = nslaunch_state.resolve_dynamic_launch(self.manifest, "wg", "play", "firefox")
+            self.assertEqual(set(resolved_ff["linkRoutes"].split(",")), {"slack-callback:slack", "zoom-callback:zoom"})
+
+        # Mount normalization rejects overlaps, non-/mnt targets, and overlaps with reserved app mounts
+        with self.assertRaises(ValueError):
+            nslaunch_state.normalize_mounts({"readOnly": [{"source": "/srv/a", "target": "/home/sandbox/a"}]})
+        with self.assertRaises(ValueError):
+            nslaunch_state.normalize_mounts({
+                "readOnly": [{"source": "/srv/a", "target": "/mnt/shared"}],
+                "readWrite": [{"source": "/srv/b", "target": "/mnt/shared/nested"}],
+            })
+        with self.assertRaises(ValueError):
+            nslaunch_state.normalize_mounts(
+                {"readOnly": [{"source": "/srv/a", "target": "/mnt/ghostty-config"}]},
+                reserved_targets=["/mnt/ghostty-config/ghostty"],
+            )
 
         # Syncing after removal cleans up .desktop files
         nslaunch_state.sync_desktop_files(self.manifest, [], {"version": 1, "sandboxes": {}})
@@ -309,6 +390,62 @@ class SshTunnelHelpersTest(unittest.TestCase):
         self.assertEqual(asyncio.run(_run()), expected_reply)
 
 
+class DesktopLinksTest(unittest.TestCase):
+    def test_policies_accept_expected_sign_in_and_callback_uris_and_reject_unsafe_ones(self):
+        self.assertTrue(desktop_links.allowed_uri("https://google.zoom.us/client_google_signin?code=1", "zoom-web"))
+        self.assertTrue(desktop_links.allowed_uri("https://zoom.us/client_apple_signin?reqId=abc", "zoom-web"))
+        self.assertTrue(desktop_links.allowed_uri("https://acme.zoomgov.com/saml/login", "zoom-web"))
+        self.assertTrue(desktop_links.allowed_uri("https://zoom.com/signin", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("http://", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("http://zoom.us/signin", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("https://zoom.us.evil.invalid/signin", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("https://user@zoom.us/signin", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("https://zoom.us:8443/signin", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("zoommtg://zoom.us/google?code=1", "zoom-web"))
+
+        self.assertTrue(desktop_links.allowed_uri("zoommtg://zoom.us/google?code=abc", "zoom-callback"))
+        self.assertTrue(desktop_links.allowed_uri("zoomus://zoom.us/router?page=x", "zoom-callback"))
+        self.assertFalse(desktop_links.allowed_uri("https://zoom.us/signin", "zoom-callback"))
+        self.assertFalse(desktop_links.allowed_uri("slack://open?code=1", "zoom-callback"))
+        self.assertFalse(desktop_links.allowed_uri("file:///etc/passwd", "zoom-callback"))
+
+        self.assertTrue(desktop_links.allowed_uri("https://app.slack.com/signin", "slack-web"))
+        self.assertTrue(desktop_links.allowed_uri("slack://open?code=1", "slack-callback"))
+        self.assertFalse(desktop_links.allowed_uri("zoommtg://zoom.us/google", "slack-callback"))
+
+    def test_select_target_routes_multi_callbacks_and_prefers_running_browser(self):
+        with tempfile.TemporaryDirectory() as td:
+            runtime = Path(td)
+            browser_routes = desktop_links.parse_routes("zoom-web:brave,zoom-web:chromium,zoom-web:firefox")
+            self.assertEqual(
+                desktop_links.select_target("https://google.zoom.us/client_google_signin", browser_routes, runtime, "ssh", "work"),
+                "brave",
+            )
+            # When Firefox is already running in that sandbox, prefer it over cold Brave.
+            active = [nslaunch_status.ActiveApp(123, "1", "work", "ssh", "Firefox", "firefox")]
+            with mock.patch.object(desktop_links, "active_apps", return_value=active):
+                self.assertEqual(
+                    desktop_links.select_target("https://google.zoom.us/client_google_signin", browser_routes, runtime, "ssh", "work"),
+                    "firefox",
+                )
+            # Browser with both Slack and Zoom callbacks dispatches each scheme to its own app.
+            cb_routes = desktop_links.parse_routes("slack-callback:slack,zoom-callback:zoom")
+            self.assertEqual(
+                desktop_links.select_target("slack://open?code=1", cb_routes, runtime, "wg", "nord"),
+                "slack",
+            )
+            self.assertEqual(
+                desktop_links.select_target("zoommtg://zoom.us/google?code=1", cb_routes, runtime, "wg", "nord"),
+                "zoom",
+            )
+            self.assertIsNone(desktop_links.select_target("https://zoom.us/signin", cb_routes, runtime, "wg", "nord"))
+
+    def test_ssh_backend_is_accepted_by_broker_cli(self):
+        self.assertIn("ssh", desktop_links.BACKENDS)
+        with self.assertRaises(ValueError):
+            desktop_links.parse_routes("unknown-policy:brave")
+
+
 class ManagerHelpersTest(unittest.TestCase):
     def test_helpers(self):
         self.assertEqual(manager.flag_emoji("nl"), "🇳🇱")
@@ -329,6 +466,20 @@ class ManagerHelpersTest(unittest.TestCase):
         self.assertFalse(manager.validate_ssh_host_input("-bad")[0])
         self.assertTrue(manager.validate_dns_input("1.1.1.1")[0])
         self.assertFalse(manager.validate_dns_input("not-an-ip")[0])
+        self.assertEqual(manager.suggest_mount_target("/home/user/work/docs/"), "/mnt/docs")
+        self.assertEqual(manager.suggest_mount_target("relative/path"), "")
+        self.assertTrue(manager.validate_mount_entry("/srv/docs", "/mnt/docs", ["/mnt/other"])[0])
+        self.assertFalse(manager.validate_mount_entry("/srv/docs", "/mnt/other/sub", ["/mnt/other"])[0])
+        self.assertFalse(manager.validate_mount_entry("/srv/docs", "/mnt/../etc", [])[0])
+        self.assertFalse(manager.validate_mount_entry("rel", "/mnt/docs", [])[0])
+        with tempfile.TemporaryDirectory() as td:
+            real_dir = Path(td) / "real"
+            real_dir.mkdir()
+            link = Path(td) / "link"
+            link.symlink_to(real_dir)
+            self.assertTrue(manager.validate_mount_entry(str(real_dir), "/mnt/real", [], check_exists=True)[0])
+            self.assertFalse(manager.validate_mount_entry(str(link), "/mnt/link", [], check_exists=True)[0])
+            self.assertFalse(manager.validate_mount_entry(str(Path(td) / "missing"), "/mnt/miss", [], check_exists=True)[0])
 
 
 if __name__ == "__main__":

@@ -13,6 +13,22 @@ let
     if [[ ''${1:-} == curl-remote ]]; then
       exec ${pkgs.curl}/bin/curl --noproxy '*' -4 -fsS --max-time 6 http://secret.remote.test:8080/
     fi
+    if [[ ''${1:-} == check-mounts ]]; then
+      if [[ -f "$HOME/Downloads/host-dl" ]]; then
+        echo "downloads=present"
+        echo "from-sandbox" > "$HOME/Downloads/sandbox-dl"
+      else
+        echo "downloads=absent"
+      fi
+      if [[ -f /mnt/dyn-ro/ro-file ]]; then
+        cat /mnt/dyn-ro/ro-file
+        if (echo bad > /mnt/dyn-ro/ro-file) 2>/dev/null; then exit 1; fi
+      fi
+      if [[ -d /mnt/dyn-rw ]]; then
+        echo "rw-written" > /mnt/dyn-rw/out
+      fi
+      exit 0
+    fi
     ${pkgs.iproute2}/bin/ip -o link show | ${pkgs.gnugrep}/bin/grep -q 'wg-32\|ts-33\|ssh-' && echo 'vpn-if=present'
   '';
   remoteServices = pkgs.writeScript "remote-ssh-fixtures.py" ''
@@ -189,7 +205,7 @@ pkgs.testers.runNixOSTest {
     machine.fail(run_browser + "nsmaint dynamic create --name staticbox --backend wg")
 
     # Create a dynamic WireGuard sandbox
-    apps_json = '{"brave":{"enabled":true,"permissions":{"audio":false,"camera":false,"downloads":null}},"probe":{"enabled":true,"permissions":{"audio":false,"camera":false,"downloads":null}}}'
+    apps_json = '{"brave":{"enabled":true,"permissions":{"audio":false,"camera":false}},"probe":{"enabled":true,"permissions":{"audio":false,"camera":false}}}'
     machine.succeed(run_browser + f"nsmaint dynamic create --name dynwg --backend wg --color '#9141AC' --apps-json '{apps_json}'")
 
     # Verify namespace, enter-netns registry, XDG state, and .desktop files
@@ -205,13 +221,26 @@ pkgs.testers.runNixOSTest {
     machine.succeed(f"jq -e 'map(select(.name==\"staticbox\" and .source==\"declarative\")) | length == 1' <<< '{profiles}'")
     machine.succeed(f"jq -e 'map(select(.name==\"dynwg\" and .source==\"dynamic\" and .trayColor==\"#9141AC\")) | length == 1' <<< '{profiles}'")
 
-    # Run catalog app inside the dynamic sandbox and verify isolation & env
+    # Run catalog app inside the dynamic sandbox and verify isolation & env (missing host ~/Downloads skips cleanly)
     out = machine.succeed(run_browser + "nslaunch wg dynwg probe")
     assert "profile=dynwg" in out, out
     assert "backend=wg" in out, out
     assert "home=/home/sandbox" in out, out
     assert "vpn-if=present" in out, out
     machine.succeed("test -f /home/browser/.local/share/nslaunch/profiles/dynwg/home/probe-ran")
+
+    # Verify ~/Downloads is shared RW by default in both declarative and dynamic sandboxes, and can be toggled off alongside custom RO/RW mounts
+    machine.succeed(run_browser + "sh -c 'mkdir -m 0700 -p ~/Downloads ~/dyn-ro ~/dyn-rw && echo dl-ok > ~/Downloads/host-dl && echo ro-ok > ~/dyn-ro/ro-file'")
+    assert "downloads=present" in machine.succeed(run_browser + "nslaunch wg staticbox probe check-mounts")
+    machine.succeed("grep -Fx from-sandbox /home/browser/Downloads/sandbox-dl && rm /home/browser/Downloads/sandbox-dl")
+    assert "downloads=present" in machine.succeed(run_browser + "nslaunch wg dynwg probe check-mounts")
+    machine.succeed("grep -Fx from-sandbox /home/browser/Downloads/sandbox-dl && rm /home/browser/Downloads/sandbox-dl")
+    mounts_json = '{"readOnly":[{"source":"/home/browser/dyn-ro","target":"/mnt/dyn-ro"}],"readWrite":[{"source":"/home/browser/dyn-rw","target":"/mnt/dyn-rw"}]}'
+    machine.succeed(run_browser + f"nsmaint dynamic update --name dynwg --no-share-downloads --mounts-json '{mounts_json}'")
+    mount_out = machine.succeed(run_browser + "nslaunch wg dynwg probe check-mounts")
+    assert "downloads=absent" in mount_out and "ro-ok" in mount_out, mount_out
+    machine.succeed("grep -Fx rw-written /home/browser/dyn-rw/out")
+    machine.fail("test -e /home/browser/Downloads/sandbox-dl")
 
     # Another user cannot enter browser's dynamic namespace via enter-netns
     machine.fail("runuser -u other -- /run/wrappers/bin/nslaunch-enter-netns wg-dynwg /bin/sh -c true")

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Route Slack sign-in links between declared apps in one nslaunch profile."""
+"""Route sign-in links and scheme callbacks between declared apps in one nslaunch profile."""
 
 import argparse
+from dataclasses import dataclass
 import os
 import re
 import socket
@@ -13,34 +14,90 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from nslaunch_status import active_apps
+
 
 SOCKET_NAME = "nslaunch-link.sock"
 DIRECTORY_PREFIX = "nslaunch-link-"
 HOST_SOCKET = "NSLAUNCH_LINK_SOCKET"
 LINK_URI = "NSLAUNCH_LINK_URI"
+APP_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 SLACK_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*slack\.com")
+ZOOM_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*(?:zoom\.us|zoom\.com|zoomgov\.com)")
+POLICIES = ("slack-web", "zoom-web", "slack-callback", "zoom-callback")
+BACKENDS = ("ts", "wg", "nb", "ssh")
 URI_LIMIT = 8192
 IO_TIMEOUT = 2
 POLL_INTERVAL = 0.2
 PENDING_LIMIT = 4
 
 
-def allowed_uri(uri: str, target: str) -> bool:
+@dataclass(frozen=True)
+class LinkRoute:
+    policy: str
+    target: str
+
+
+def parse_routes(spec: str) -> tuple[LinkRoute, ...]:
+    routes: list[LinkRoute] = []
+    seen: set[LinkRoute] = set()
+    for item in spec.split(","):
+        policy, sep, target = item.partition(":")
+        if not sep or policy not in POLICIES or not APP_ID_PATTERN.fullmatch(target):
+            raise ValueError(f"invalid link route: {item!r}")
+        route = LinkRoute(policy, target)
+        if route not in seen:
+            seen.add(route)
+            routes.append(route)
+    if not routes:
+        raise ValueError("at least one link route is required")
+    return tuple(routes)
+
+
+def allowed_uri(uri: str, policy: str) -> bool:
     if not uri.isascii() or not uri or len(uri) > URI_LIMIT or "\\" in uri:
         return False
     if any(ord(char) <= 32 or ord(char) == 127 for char in uri):
         return False
     try:
         parsed = urlsplit(uri)
-        if target == "brave":
+        if policy == "slack-web":
             return (parsed.scheme == "https" and parsed.username is None and parsed.port in (None, 443)
                     and SLACK_HOST.fullmatch(parsed.hostname or "") is not None)
-        return target == "slack" and uri.startswith("slack://") and bool(parsed.netloc) and parsed.username is None
+        if policy == "zoom-web":
+            return (parsed.scheme == "https" and parsed.username is None and parsed.port in (None, 443)
+                    and ZOOM_HOST.fullmatch(parsed.hostname or "") is not None)
+        if policy == "slack-callback":
+            return uri.startswith("slack://") and bool(parsed.netloc) and parsed.username is None
+        if policy == "zoom-callback":
+            return ((uri.startswith("zoommtg://") or uri.startswith("zoomus://"))
+                    and bool(parsed.netloc) and parsed.username is None)
+        return False
     except ValueError:
         return False
 
 
-def read_uri(connection: socket.socket, uid: int, target: str) -> str:
+def select_target(uri: str, routes: tuple[LinkRoute, ...], runtime: Path, backend: str, profile: str) -> str | None:
+    candidates: list[str] = []
+    for route in routes:
+        if allowed_uri(uri, route.policy) and route.target not in candidates:
+            candidates.append(route.target)
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        running = {
+            app.app_id
+            for app in active_apps(runtime / "nslaunch")
+            if app.profile == profile and app.backend == backend and app.app_id is not None
+        }
+        for candidate in candidates:
+            if candidate in running:
+                return candidate
+    return candidates[0]
+
+
+def read_request(connection: socket.socket, uid: int, routes: tuple[LinkRoute, ...],
+                 runtime: Path, backend: str, profile: str) -> tuple[str, str]:
     credentials = struct.Struct("3i")
     _, peer_uid, _ = credentials.unpack(connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
     if peer_uid != uid:
@@ -50,18 +107,20 @@ def read_uri(connection: socket.socket, uid: int, target: str) -> str:
     if not line.endswith(b"\n"):
         raise ValueError("invalid request")
     uri = line[:-1].decode("ascii")
-    if not allowed_uri(uri, target):
+    target = select_target(uri, routes, runtime, backend, profile)
+    if target is None:
         raise ValueError("invalid link")
-    return uri
+    return uri, target
 
 
-def run_launcher(runtime: Path, launch: list[str], command: list[str]) -> int:
+def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
+                 routes: tuple[LinkRoute, ...], command: list[str]) -> int:
     info = runtime.stat(follow_symlinks=False)
     uid = os.getuid()
     if uid == 0 or not runtime.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
-        raise ValueError("Slack links require the desktop user's private runtime directory")
-    if not launch or not Path(launch[0]).is_absolute() or not command:
-        raise ValueError("Slack links require an absolute launcher and an app command")
+        raise ValueError("Sign-in links require the desktop user's private runtime directory")
+    if not launcher or not Path(launcher).is_absolute() or not command:
+        raise ValueError("Sign-in links require an absolute launcher and an app command")
     with tempfile.TemporaryDirectory(prefix=DIRECTORY_PREFIX, dir=runtime) as temporary, \
             socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         address = str(Path(temporary) / SOCKET_NAME)
@@ -81,10 +140,11 @@ def run_launcher(runtime: Path, launch: list[str], command: list[str]) -> int:
                 with connection:
                     connection.settimeout(IO_TIMEOUT)
                     try:
-                        uri = read_uri(connection, uid, launch[-1])
+                        uri, target = read_request(connection, uid, routes, runtime, backend, profile)
                         if len(pending) >= PENDING_LIMIT:
                             raise ValueError("too many pending launches")
-                        pending.append(subprocess.Popen(launch, env={**os.environ, LINK_URI: uri},
+                        pending.append(subprocess.Popen([launcher, backend, profile, target],
+                                                        env={**os.environ, LINK_URI: uri},
                                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                         stderr=subprocess.DEVNULL))
                     except (OSError, ValueError):
@@ -121,9 +181,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest="operation", required=True)
     host = commands.add_parser("run")
     host.add_argument("launcher")
-    host.add_argument("backend", choices=("ts", "wg", "nb"))
+    host.add_argument("backend", choices=BACKENDS)
     host.add_argument("profile")
-    host.add_argument("target", choices=("brave", "slack"))
+    host.add_argument("routes")
     host.add_argument("command", nargs="+")
     commands.add_parser("open").add_argument("uri")
     commands.add_parser("exec").add_argument("command", nargs="+")
@@ -134,10 +194,11 @@ def main() -> int:
         if args.operation == "exec":
             uri = os.environ.pop(LINK_URI)
             os.execv(args.command[0], [*args.command, uri])
+        routes = parse_routes(args.routes)
         return run_launcher(Path(os.environ["XDG_RUNTIME_DIR"]),
-                            [args.launcher, args.backend, args.profile, args.target], args.command)
+                            args.launcher, args.backend, args.profile, routes, args.command)
     except (OSError, KeyError, ValueError):
-        print("nslaunch: could not route Slack sign-in within this sandbox", file=sys.stderr)
+        print("nslaunch: could not route sign-in link within this sandbox", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

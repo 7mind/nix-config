@@ -5,7 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import pwd
 import re
 import shutil
@@ -19,6 +19,8 @@ import time
 COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 BACKEND_LABELS = {"ts": "Tailscale", "wg": "WireGuard", "nb": "NetBird", "ssh": "SSH Proxy"}
+BROWSER_APPS = ("brave", "chromium", "firefox")
+MOUNT_ROOT = PurePosixPath("/mnt")
 DEFAULT_PALETTE = [
     "#3584E4",  # Blue
     "#26A269",  # Green
@@ -115,16 +117,84 @@ def validate_color(color: str | None) -> str | None:
     return color.upper()
 
 
+def default_downloads_path() -> str:
+    home = os.environ.get("HOME", "")
+    if not home.startswith("/"):
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    return str(Path(home) / "Downloads")
+
+
+def normalize_share_downloads(raw) -> bool:
+    if raw is None:
+        return True
+    if not isinstance(raw, bool):
+        raise ValueError("shareDownloads must be a boolean")
+    return raw
+
+
+def _validate_mount_target(raw_target: str, seen: set[PurePosixPath]) -> PurePosixPath:
+    if not isinstance(raw_target, str) or not raw_target or any(ord(ch) < 32 for ch in raw_target):
+        raise ValueError(f"Mount target must be a valid path below /mnt: {raw_target!r}")
+    target = PurePosixPath(raw_target)
+    if (str(target) != raw_target or ".." in target.parts or target == MOUNT_ROOT
+            or not target.is_relative_to(MOUNT_ROOT)):
+        raise ValueError(f"Mount target must be an absolute, normalized path below /mnt: {raw_target!r}")
+    if any(target.is_relative_to(other) or other.is_relative_to(target) for other in seen):
+        raise ValueError(f"Overlapping mount target: {target}")
+    return target
+
+
+def normalize_mounts(raw_mounts: dict | None, reserved_targets: list[str] | tuple[str, ...] = ()) -> dict:
+    seen: set[PurePosixPath] = set()
+    for reserved in reserved_targets:
+        if isinstance(reserved, str) and reserved.startswith("/mnt/"):
+            seen.add(PurePosixPath(reserved))
+    if raw_mounts is None:
+        return {"readOnly": [], "readWrite": []}
+    if not isinstance(raw_mounts, dict):
+        raise ValueError("mounts configuration must be an object")
+    unknown = set(raw_mounts) - {"readOnly", "readWrite"}
+    if unknown:
+        raise ValueError(f"Unknown mounts keys: {sorted(unknown)}")
+    result: dict[str, list[dict[str, str]]] = {"readOnly": [], "readWrite": []}
+    for key in ("readOnly", "readWrite"):
+        entries = raw_mounts.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            raise ValueError(f"mounts.{key} must be a list")
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid mount entry in mounts.{key}")
+            source = entry.get("source")
+            target_raw = entry.get("target")
+            if not isinstance(source, str) or not source.startswith("/") or any(ord(ch) < 32 for ch in source):
+                raise ValueError(f"Mount source must be an absolute path: {source!r}")
+            target = _validate_mount_target(target_raw, seen)
+            seen.add(target)
+            result[key].append({"source": source, "target": str(target)})
+    return result
+
+
+def enabled_app_readonly_mounts(apps_cfg: dict, catalog: dict) -> list[dict[str, str]]:
+    mounts: list[dict[str, str]] = []
+    for app_id, app_state in apps_cfg.items():
+        if not app_state.get("enabled"):
+            continue
+        spec = catalog.get(app_id)
+        if not spec:
+            continue
+        for item in spec.get("readOnlyMounts") or []:
+            if isinstance(item, dict) and isinstance(item.get("source"), str) and isinstance(item.get("target"), str):
+                mounts.append({"source": item["source"], "target": item["target"], "app": spec.get("name", app_id)})
+    return mounts
+
+
 def normalize_permissions(raw: dict | None, defaults: dict) -> dict:
     perms = raw if isinstance(raw, dict) else {}
-    downloads = perms.get("downloads", defaults.get("downloads"))
-    if downloads is not None:
-        if not isinstance(downloads, str) or not downloads.startswith("/"):
-            raise ValueError("Shared Downloads path must be an absolute path")
     return {
         "audio": bool(perms.get("audio", defaults.get("audio", False))),
         "camera": bool(perms.get("camera", defaults.get("camera", False))),
-        "downloads": downloads,
     }
 
 
@@ -220,7 +290,7 @@ def sync_desktop_files(manifest: dict, live_dynamic: list[dict], xdg_state: dict
                 f"Icon={spec['icon']}",
                 "Terminal=false",
             ]
-            if app_id in ("brave", "firefox", "chromium"):
+            if app_id in BROWSER_APPS:
                 wm_class = f"{app_id}-{backend}-{name}"
                 lines.append("GenericName=Isolated web browser")
                 lines.append("Categories=Network;WebBrowser;")
@@ -265,6 +335,15 @@ def build_desktop_profiles(manifest: dict, live_dynamic: list[dict] | None = Non
             apps_cfg = normalize_apps_config(meta.get("apps"), catalog)
         except ValueError:
             apps_cfg = normalize_apps_config(None, catalog)
+        try:
+            share_downloads = normalize_share_downloads(meta.get("shareDownloads"))
+        except ValueError:
+            share_downloads = True
+        app_ro_mounts = enabled_app_readonly_mounts(apps_cfg, catalog)
+        try:
+            mounts = normalize_mounts(meta.get("mounts"), [m["target"] for m in app_ro_mounts])
+        except ValueError:
+            mounts = {"readOnly": [], "readWrite": []}
 
         apps_list = []
         for app_id, app_state in apps_cfg.items():
@@ -296,6 +375,10 @@ def build_desktop_profiles(manifest: dict, live_dynamic: list[dict] | None = Non
             "ssh": backend == "ssh",
             "sshHost": meta.get("sshHost", "") if backend == "ssh" else None,
             "sshDns": meta.get("sshDns", (manifest.get("dynamic") or {}).get("sshDefaultDns", "1.1.1.1")) if backend == "ssh" else None,
+            "shareDownloads": share_downloads,
+            "downloadsPath": default_downloads_path(),
+            "mounts": mounts,
+            "appReadOnlyMounts": app_ro_mounts,
             "apps": apps_list,
             "appConfig": apps_cfg,
             "createdAt": record.get("createdAt", ""),
@@ -364,7 +447,8 @@ def catalog_summary(manifest: dict) -> dict:
             "id": app_id,
             "name": spec["name"],
             "icon": spec["icon"],
-            "defaultPermissions": spec.get("defaultPermissions", {"audio": False, "camera": False, "downloads": None}),
+            "defaultPermissions": normalize_permissions(spec.get("defaultPermissions"), {"audio": False, "camera": False}),
+            "readOnlyMounts": spec.get("readOnlyMounts") or [],
             "defaultEnabled": app_id == "brave",
         })
     return {
@@ -372,6 +456,7 @@ def catalog_summary(manifest: dict) -> dict:
         "backends": backends,
         "palette": DEFAULT_PALETTE,
         "sshDefaultDns": dyn.get("sshDefaultDns", "1.1.1.1"),
+        "downloadsPath": default_downloads_path(),
         "apps": apps,
     }
 
@@ -391,11 +476,6 @@ def resolve_dynamic_launch(manifest: dict, backend: str, profile: str, command: 
 
     app_entry = apps_cfg.get(command)
     spec = catalog.get(command) if (app_entry and app_entry.get("enabled")) else None
-    slack_sign_in_enabled = bool(
-        apps_cfg.get("slack", {}).get("enabled")
-        and catalog.get("slack", {}).get("slackSignIn")
-        and apps_cfg.get("brave", {}).get("enabled")
-    )
     if spec is None:
         return {
             "mode": "network-only",
@@ -403,11 +483,31 @@ def resolve_dynamic_launch(manifest: dict, backend: str, profile: str, command: 
             "backend": backend,
             "profile": profile,
         }
-    link_target = "none"
-    if command == "slack" and slack_sign_in_enabled:
-        link_target = "brave"
-    elif command == "brave" and slack_sign_in_enabled:
-        link_target = "slack"
+    enabled_browsers = [
+        browser_id
+        for browser_id in BROWSER_APPS
+        if apps_cfg.get(browser_id, {}).get("enabled") and browser_id in catalog
+    ]
+    sign_in_apps = [
+        (aid, catalog[aid].get("browserSignIn"))
+        for aid, state in apps_cfg.items()
+        if state.get("enabled") and aid in catalog and catalog[aid].get("browserSignIn") in ("slack", "zoom")
+    ]
+    app_sign_in = spec.get("browserSignIn")
+    link_routes = "none"
+    if app_sign_in in ("slack", "zoom") and enabled_browsers:
+        link_routes = ",".join(f"{app_sign_in}-web:{browser_id}" for browser_id in enabled_browsers)
+    elif command in enabled_browsers and sign_in_apps:
+        link_routes = ",".join(f"{kind}-callback:{aid}" for aid, kind in sign_in_apps)
+    try:
+        share_downloads = normalize_share_downloads(meta.get("shareDownloads"))
+    except ValueError:
+        share_downloads = True
+    app_ro_mounts = spec.get("readOnlyMounts") or []
+    try:
+        sandbox_mounts = normalize_mounts(meta.get("mounts"), [m["target"] for m in app_ro_mounts])
+    except ValueError:
+        sandbox_mounts = {"readOnly": [], "readWrite": []}
     return {
         "mode": "app",
         "namespace": match["namespace"],
@@ -419,9 +519,12 @@ def resolve_dynamic_launch(manifest: dict, backend: str, profile: str, command: 
         "isBrave": command == "brave",
         "desktopClass": f"brave-{backend}-{profile}",
         "gnomeAppearance": bool(spec.get("gnomeAppearance", False)),
-        "linkTarget": link_target,
+        "linkRoutes": link_routes,
         "permissions": app_entry["permissions"],
-        "readOnlyMounts": spec.get("readOnlyMounts") or [],
+        "shareDownloads": share_downloads,
+        "downloadsPath": default_downloads_path(),
+        "readOnlyMounts": [*sandbox_mounts["readOnly"], *app_ro_mounts],
+        "readWriteMounts": sandbox_mounts["readWrite"],
     }
 
 
@@ -515,12 +618,16 @@ def _wait_ssh_status(manifest: dict, name: str, timeout_s: float = 1.5) -> dict:
 
 
 def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, apps_raw: dict | None,
-                   *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
+                   *, ssh_host: str | None = None, ssh_dns: str | None = None,
+                   share_downloads: bool | None = None, mounts_raw: dict | None = None) -> dict:
     if not NAME_PATTERN.fullmatch(name):
         raise ValueError("Sandbox name must be 1–24 lowercase letters, digits, or hyphens")
     catalog = manifest.get("appCatalog") or {}
     clean_color = validate_color(color)
     apps_cfg = normalize_apps_config(apps_raw, catalog)
+    clean_share_dl = normalize_share_downloads(share_downloads)
+    reserved = [m["target"] for m in enabled_app_readonly_mounts(apps_cfg, catalog)]
+    clean_mounts = normalize_mounts(mounts_raw, reserved)
 
     ssh_extra: dict = {}
     if backend == "ssh":
@@ -538,6 +645,8 @@ def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, a
         "backend": backend,
         "trayColor": clean_color,
         "apps": apps_cfg,
+        "shareDownloads": clean_share_dl,
+        "mounts": clean_mounts,
         **ssh_extra,
     }
     save_xdg_state(state)
@@ -552,7 +661,9 @@ def dynamic_create(manifest: dict, name: str, backend: str, color: str | None, a
 
 def dynamic_update(manifest: dict, name: str, color_provided: bool, color: str | None,
                    apps_provided: bool, apps_raw: dict | None,
-                   *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
+                   *, ssh_host: str | None = None, ssh_dns: str | None = None,
+                   share_downloads: bool | None = None,
+                   mounts_provided: bool = False, mounts_raw: dict | None = None) -> dict:
     live = list_live_dynamic(manifest)
     match = next((item for item in live if item["name"] == name), None)
     if match is None:
@@ -567,6 +678,17 @@ def dynamic_update(manifest: dict, name: str, color_provided: bool, color: str |
         entry["apps"] = normalize_apps_config(apps_raw, catalog)
     elif "apps" not in entry:
         entry["apps"] = normalize_apps_config(None, catalog)
+    if share_downloads is not None:
+        entry["shareDownloads"] = normalize_share_downloads(share_downloads)
+    elif "shareDownloads" not in entry:
+        entry["shareDownloads"] = True
+    reserved = [m["target"] for m in enabled_app_readonly_mounts(entry["apps"], catalog)]
+    if mounts_provided:
+        entry["mounts"] = normalize_mounts(mounts_raw, reserved)
+    elif "mounts" in entry:
+        entry["mounts"] = normalize_mounts(entry["mounts"], reserved)
+    else:
+        entry["mounts"] = {"readOnly": [], "readWrite": []}
     ssh_changed = False
     if match["backend"] == "ssh":
         ssh_mod = _load_sibling("nslaunch_ssh_tunnel", "ssh_tunnel.py")
@@ -748,6 +870,8 @@ def main() -> int:
     dc.add_argument("--apps-json", default=None)
     dc.add_argument("--ssh-host", default=None)
     dc.add_argument("--ssh-dns", default=None)
+    dc.add_argument("--share-downloads", action=argparse.BooleanOptionalAction, default=None)
+    dc.add_argument("--mounts-json", default=None)
 
     du = dyn_sub.add_parser("update")
     du.add_argument("--name", required=True)
@@ -756,6 +880,8 @@ def main() -> int:
     du.add_argument("--apps-json", default=None)
     du.add_argument("--ssh-host", default=None)
     du.add_argument("--ssh-dns", default=None)
+    du.add_argument("--share-downloads", action=argparse.BooleanOptionalAction, default=None)
+    du.add_argument("--mounts-json", default=None)
 
     dd = dyn_sub.add_parser("destroy")
     dd.add_argument("--name", required=True)
@@ -800,9 +926,11 @@ def main() -> int:
                 return 0
             if args.dyn_op == "create":
                 apps_raw = json.loads(args.apps_json) if args.apps_json is not None else None
+                mounts_raw = json.loads(args.mounts_json) if args.mounts_json is not None else None
                 print(json.dumps(dynamic_create(
                     manifest, args.name, args.backend, args.color, apps_raw,
                     ssh_host=args.ssh_host, ssh_dns=args.ssh_dns,
+                    share_downloads=args.share_downloads, mounts_raw=mounts_raw,
                 )))
                 return 0
             if args.dyn_op == "update":
@@ -810,9 +938,13 @@ def main() -> int:
                 color_val = None if args.clear_color else args.color
                 apps_provided = args.apps_json is not None
                 apps_raw = json.loads(args.apps_json) if apps_provided else None
+                mounts_provided = args.mounts_json is not None
+                mounts_raw = json.loads(args.mounts_json) if mounts_provided else None
                 print(json.dumps(dynamic_update(
                     manifest, args.name, color_provided, color_val, apps_provided, apps_raw,
                     ssh_host=args.ssh_host, ssh_dns=args.ssh_dns,
+                    share_downloads=args.share_downloads,
+                    mounts_provided=mounts_provided, mounts_raw=mounts_raw,
                 )))
                 return 0
             if args.dyn_op == "destroy":

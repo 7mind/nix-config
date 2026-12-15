@@ -6,8 +6,9 @@ from datetime import datetime
 from ipaddress import IPv4Address
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ import time
 
 NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 COLOR_PATTERN = re.compile(r"^#[0-9a-fA-F]{6}$")
+MOUNT_ROOT = PurePosixPath("/mnt")
 REGIONAL_INDICATOR_A = 0x1F1E6
 REFRESH_SECONDS = 4
 DEFAULT_PALETTE = [
@@ -158,6 +160,49 @@ def validate_dns_input(dns: str) -> tuple[bool, str]:
         IPv4Address(cleaned)
     except ValueError:
         return False, "DNS resolver must be a valid IPv4 address (e.g. 1.1.1.1)"
+    return True, ""
+
+
+def suggest_mount_target(source: str) -> str:
+    cleaned = (source or "").strip().rstrip("/")
+    if not cleaned or not cleaned.startswith("/"):
+        return ""
+    name = PurePosixPath(cleaned).name
+    if not name or name in (".", "..") or any(ord(ch) < 32 for ch in name):
+        return ""
+    return str(MOUNT_ROOT / name)
+
+
+def validate_mount_entry(source: str, target: str, existing_targets: list[str] | set[str],
+                         *, check_exists: bool = False) -> tuple[bool, str]:
+    src = (source or "").strip()
+    tgt = (target or "").strip()
+    if not src:
+        return False, "Enter a host file or folder path"
+    if not src.startswith("/") or any(ord(ch) < 32 for ch in src):
+        return False, "Host path must be an absolute path"
+    if check_exists:
+        try:
+            st = os.lstat(src)
+        except OSError:
+            return False, f"Host path does not exist: {src}"
+        if stat.S_ISLNK(st.st_mode):
+            return False, "Host path cannot be a symlink"
+        if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+            return False, "Host path must be a regular file or directory"
+    if not tgt:
+        return False, "Enter a sandbox path under /mnt/…"
+    if any(ord(ch) < 32 for ch in tgt):
+        return False, "Sandbox path contains invalid characters"
+    parsed = PurePosixPath(tgt)
+    if str(parsed) != tgt or ".." in parsed.parts or parsed == MOUNT_ROOT or not parsed.is_relative_to(MOUNT_ROOT):
+        return False, "Sandbox path must be a normalized path under /mnt/… (e.g. /mnt/docs)"
+    for other in existing_targets:
+        if not isinstance(other, str) or not other.startswith("/"):
+            continue
+        other_path = PurePosixPath(other)
+        if parsed.is_relative_to(other_path) or other_path.is_relative_to(parsed):
+            return False, f"Target overlaps existing mount: {other}"
     return True, ""
 
 
@@ -373,8 +418,12 @@ class BackendClient:
         return res if isinstance(res, dict) else {}
 
     def create_sandbox(self, name: str, backend: str, color: str | None, apps_cfg: dict,
-                       *, ssh_host: str | None = None, ssh_dns: str | None = None) -> dict:
+                       *, ssh_host: str | None = None, ssh_dns: str | None = None,
+                       share_downloads: bool = True, mounts: dict | None = None) -> dict:
         args = ["dynamic", "create", "--name", name, "--backend", backend, "--apps-json", json.dumps(apps_cfg)]
+        args.append("--share-downloads" if share_downloads else "--no-share-downloads")
+        if mounts is not None:
+            args += ["--mounts-json", json.dumps(mounts)]
         if color:
             args += ["--color", color]
         if backend == "ssh":
@@ -386,7 +435,8 @@ class BackendClient:
         return res if isinstance(res, dict) else {}
 
     def update_sandbox(self, name: str, *, color: str | None = None, clear_color: bool = False,
-                       apps_cfg: dict | None = None) -> dict:
+                       apps_cfg: dict | None = None, share_downloads: bool | None = None,
+                       mounts: dict | None = None) -> dict:
         args = ["dynamic", "update", "--name", name]
         if clear_color:
             args.append("--clear-color")
@@ -394,6 +444,10 @@ class BackendClient:
             args += ["--color", color]
         if apps_cfg is not None:
             args += ["--apps-json", json.dumps(apps_cfg)]
+        if share_downloads is not None:
+            args.append("--share-downloads" if share_downloads else "--no-share-downloads")
+        if mounts is not None:
+            args += ["--mounts-json", json.dumps(mounts)]
         res = self._run_maint(*args, timeout=20)
         return res if isinstance(res, dict) else {}
 
@@ -517,6 +571,131 @@ def run_gui(argv: list[str]) -> int:
                 return
             self._select(rgba_to_hex(btn.get_rgba()), notify=True)
 
+    class AddMountDialog(Adw.Dialog):
+        def __init__(self, parent_win: Gtk.Window, existing_targets: list[str], on_add):
+            super().__init__(title="Add Mount", content_width=520, content_height=360)
+            self._parent_win = parent_win
+            self._existing_targets = list(existing_targets)
+            self._on_add = on_add
+            self._last_suggested = ""
+            self._read_only = True
+
+            toolbar = Adw.ToolbarView()
+            header = Adw.HeaderBar()
+            header.set_show_start_title_buttons(False)
+            header.set_show_end_title_buttons(False)
+
+            cancel_btn = Gtk.Button(label="Cancel")
+            cancel_btn.connect("clicked", lambda _b: self.close())
+            header.pack_start(cancel_btn)
+
+            self._add_btn = Gtk.Button(label="Add")
+            self._add_btn.add_css_class("suggested-action")
+            self._add_btn.set_sensitive(False)
+            self._add_btn.connect("clicked", lambda _b: self._submit())
+            header.pack_end(self._add_btn)
+            toolbar.add_top_bar(header)
+
+            clamp = Adw.Clamp(maximum_size=480, margin_top=16, margin_bottom=20, margin_start=16, margin_end=16)
+            body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+
+            group = Adw.PreferencesGroup()
+            self._src_row = Adw.EntryRow(title="Host path (file or folder)", use_markup=False)
+            self._src_row.connect("changed", lambda _r: self._on_source_changed())
+
+            folder_btn = Gtk.Button(label="Folder…", valign=Gtk.Align.CENTER)
+            folder_btn.connect("clicked", lambda _b: self._pick_path(folder=True))
+            file_btn = Gtk.Button(label="File…", valign=Gtk.Align.CENTER)
+            file_btn.connect("clicked", lambda _b: self._pick_path(folder=False))
+            self._src_row.add_suffix(folder_btn)
+            self._src_row.add_suffix(file_btn)
+            group.add(self._src_row)
+
+            self._tgt_row = Adw.EntryRow(title="Sandbox path (under /mnt/…)", use_markup=False)
+            self._tgt_row.connect("changed", lambda _r: self._validate())
+            group.add(self._tgt_row)
+
+            mode_row = Adw.ActionRow(
+                title="Access mode",
+                subtitle="Read-only is safest; read-write respects host file permissions",
+                use_markup=False,
+            )
+            mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, valign=Gtk.Align.CENTER)
+            mode_box.add_css_class("linked")
+            self._ro_btn = Gtk.ToggleButton(label="Read-only (RO)", active=True)
+            self._rw_btn = Gtk.ToggleButton(label="Read-write (RW)")
+            self._rw_btn.set_group(self._ro_btn)
+            self._ro_btn.connect("toggled", lambda b: setattr(self, "_read_only", b.get_active()))
+            mode_box.append(self._ro_btn)
+            mode_box.append(self._rw_btn)
+            mode_row.add_suffix(mode_box)
+            group.add(mode_row)
+            body.append(group)
+
+            self._error_label = Gtk.Label(label="", xalign=0, wrap=True)
+            self._error_label.add_css_class("error")
+            self._error_label.add_css_class("caption")
+            body.append(self._error_label)
+
+            note = Gtk.Label(
+                label="Host source must be an existing regular file or directory (not a symlink). Sandbox targets must be normalized paths under /mnt/… without overlaps.",
+                xalign=0,
+                wrap=True,
+            )
+            note.add_css_class("dim-label")
+            note.add_css_class("caption")
+            body.append(note)
+
+            clamp.set_child(body)
+            toolbar.set_content(clamp)
+            self.set_child(toolbar)
+            self._validate()
+
+        def _pick_path(self, *, folder: bool) -> None:
+            chooser = Gtk.FileDialog(title="Choose Folder to Mount" if folder else "Choose File to Mount")
+
+            def _finish(dialog, result):
+                try:
+                    gfile = dialog.select_folder_finish(result) if folder else dialog.open_finish(result)
+                except GLib.Error:
+                    return
+                if gfile is not None and (path := gfile.get_path()):
+                    self._src_row.set_text(path)
+
+            if folder:
+                chooser.select_folder(self._parent_win, None, _finish)
+            else:
+                chooser.open(self._parent_win, None, _finish)
+
+        def _on_source_changed(self) -> None:
+            cur_tgt = self._tgt_row.get_text().strip()
+            suggested = suggest_mount_target(self._src_row.get_text())
+            if suggested and (not cur_tgt or cur_tgt == self._last_suggested):
+                self._last_suggested = suggested
+                self._tgt_row.set_text(suggested)
+            self._validate()
+
+        def _validate(self) -> None:
+            ok, msg = validate_mount_entry(
+                self._src_row.get_text(),
+                self._tgt_row.get_text(),
+                self._existing_targets,
+                check_exists=True,
+            )
+            self._error_label.set_text("" if ok else msg)
+            self._add_btn.set_sensitive(ok)
+
+        def _submit(self) -> None:
+            src = self._src_row.get_text().strip()
+            tgt = self._tgt_row.get_text().strip()
+            ok, msg = validate_mount_entry(src, tgt, self._existing_targets, check_exists=True)
+            if not ok:
+                self._error_label.set_text(msg)
+                self._add_btn.set_sensitive(False)
+                return
+            self.close()
+            self._on_add(src, tgt, self._read_only)
+
     class CreateSandboxDialog(Adw.Dialog):
         def __init__(self, parent_win: "ManagerWindow", catalog: dict, existing_names: set[str],
                      used_colors: set[str], ssh_hosts: list[dict]):
@@ -528,6 +707,11 @@ def run_gui(argv: list[str]) -> int:
             self._backends = catalog.get("backends") or []
             self._selected_backend = self._backends[0]["id"] if self._backends else "wg"
             self._app_widgets: dict[str, dict] = {}
+            self._catalog_apps: dict[str, dict] = {app["id"]: app for app in (catalog.get("apps") or [])}
+            self._downloads_path: str = str(catalog.get("downloadsPath") or (Path.home() / "Downloads"))
+            self._share_downloads: bool = True
+            self._mounts: dict[str, list[dict[str, str]]] = {"readOnly": [], "readWrite": []}
+            self._mount_rows: list[Gtk.Widget] = []
             self._busy = False
 
             toolbar = Adw.ToolbarView()
@@ -646,6 +830,26 @@ def run_gui(argv: list[str]) -> int:
             self._ssh_group.set_visible(self._selected_backend == "ssh")
             body.append(self._ssh_group)
 
+            # Shared Folders & Mounts group
+            self._mounts_group = Adw.PreferencesGroup(
+                title="Shared Folders &amp; Mounts",
+                description="Shared with every app in this sandbox. Host ~/Downloads is shared read-write by default.",
+            )
+            add_mount_btn = Gtk.Button(label="+ Add Mount…", valign=Gtk.Align.CENTER)
+            add_mount_btn.connect("clicked", lambda _b: self._open_add_mount_dialog())
+            self._mounts_group.set_header_suffix(add_mount_btn)
+
+            self._dl_switch = Adw.SwitchRow(
+                title="Share ~/Downloads (Read-Write)",
+                subtitle=f"Mounts {self._downloads_path} at ~/Downloads by default",
+                use_markup=False,
+                active=True,
+            )
+            self._dl_switch.connect("notify::active", lambda sw, _p: setattr(self, "_share_downloads", sw.get_active()))
+            self._mounts_group.add(self._dl_switch)
+            body.append(self._mounts_group)
+            self._rebuild_mount_rows()
+
             # Applications group
             apps_group = Adw.PreferencesGroup(
                 title="Available Applications",
@@ -654,26 +858,21 @@ def run_gui(argv: list[str]) -> int:
             for app in catalog.get("apps") or []:
                 app_id = app["id"]
                 defaults = app.get("defaultPermissions") or {}
-                exp = Adw.ExpanderRow(title=app["name"])
+                exp = Adw.ExpanderRow(title=app["name"], use_markup=False)
                 exp.add_prefix(make_app_image(app.get("icon", ""), pixel_size=24))
                 enable_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(app.get("defaultEnabled", False)))
                 enable_sw.connect("notify::active", lambda _s, _p: self._validate())
                 exp.add_suffix(enable_sw)
 
-                audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", active=bool(defaults.get("audio", False)))
-                camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", active=bool(defaults.get("camera", False)))
-                dl_row = Adw.EntryRow(title="Shared Downloads path (optional)")
-                if defaults.get("downloads"):
-                    dl_row.set_text(str(defaults["downloads"]))
+                audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", use_markup=False, active=bool(defaults.get("audio", False)))
+                camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", use_markup=False, active=bool(defaults.get("camera", False)))
                 exp.add_row(audio_row)
                 exp.add_row(camera_row)
-                exp.add_row(dl_row)
                 apps_group.add(exp)
                 self._app_widgets[app_id] = {
                     "enabled": enable_sw,
                     "audio": audio_row,
                     "camera": camera_row,
-                    "downloads": dl_row,
                 }
             body.append(apps_group)
 
@@ -698,16 +897,69 @@ def run_gui(argv: list[str]) -> int:
                 self._ssh_group.set_visible(backend_id == "ssh")
                 self._validate()
 
+        def _reserved_mount_targets(self) -> list[str]:
+            targets = [m["target"] for m in self._mounts["readOnly"]] + [m["target"] for m in self._mounts["readWrite"]]
+            for app_id, widgets in self._app_widgets.items():
+                if widgets["enabled"].get_active():
+                    for item in (self._catalog_apps.get(app_id) or {}).get("readOnlyMounts") or []:
+                        if isinstance(item, dict) and item.get("target"):
+                            targets.append(item["target"])
+            return targets
+
+        def _open_add_mount_dialog(self) -> None:
+            def _on_add(src: str, tgt: str, read_only: bool) -> None:
+                key = "readOnly" if read_only else "readWrite"
+                self._mounts[key].append({"source": src, "target": tgt})
+                self._rebuild_mount_rows()
+                self._validate()
+
+            dlg = AddMountDialog(self._parent_win, self._reserved_mount_targets(), _on_add)
+            dlg.present(self._parent_win)
+
+        def _rebuild_mount_rows(self) -> None:
+            for row in self._mount_rows:
+                self._mounts_group.remove(row)
+            self._mount_rows.clear()
+            combined = [
+                ("readOnly", idx, item) for idx, item in enumerate(self._mounts["readOnly"])
+            ] + [
+                ("readWrite", idx, item) for idx, item in enumerate(self._mounts["readWrite"])
+            ]
+            for key, idx, item in combined:
+                is_ro = key == "readOnly"
+                row = Adw.ActionRow(title=item["target"], subtitle=item["source"], use_markup=False)
+                suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix.append(make_badge("RO" if is_ro else "RW", "badge-static" if is_ro else "badge-warning"))
+                toggle_btn = Gtk.Button(label="Switch to RW" if is_ro else "Switch to RO")
+                toggle_btn.connect("clicked", lambda _b, k=key, i=idx: self._toggle_mount_mode(k, i))
+                suffix.append(toggle_btn)
+                del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove mount")
+                del_btn.add_css_class("flat")
+                del_btn.connect("clicked", lambda _b, k=key, i=idx: self._remove_mount(k, i))
+                suffix.append(del_btn)
+                row.add_suffix(suffix)
+                self._mounts_group.add(row)
+                self._mount_rows.append(row)
+
+        def _toggle_mount_mode(self, key: str, idx: int) -> None:
+            other = "readWrite" if key == "readOnly" else "readOnly"
+            item = self._mounts[key].pop(idx)
+            self._mounts[other].append(item)
+            self._rebuild_mount_rows()
+
+        def _remove_mount(self, key: str, idx: int) -> None:
+            self._mounts[key].pop(idx)
+            self._rebuild_mount_rows()
+            self._validate()
+
         def _collect_apps(self) -> dict:
             result = {}
             for app_id, widgets in self._app_widgets.items():
-                dl_text = widgets["downloads"].get_text().strip()
                 result[app_id] = {
                     "enabled": widgets["enabled"].get_active(),
                     "permissions": {
                         "audio": widgets["audio"].get_active(),
                         "camera": widgets["camera"].get_active(),
-                        "downloads": dl_text if dl_text else None,
                     },
                 }
             return result
@@ -718,12 +970,20 @@ def run_gui(argv: list[str]) -> int:
                 return
             ok, msg = validate_sandbox_name(self._name_row.get_text(), self._existing_names)
             any_app = any(w["enabled"].get_active() for w in self._app_widgets.values())
-            dl_err = ""
+            mount_err = ""
+            app_reserved: list[str] = []
             for app_id, w in self._app_widgets.items():
-                dl = w["downloads"].get_text().strip()
-                if dl and not dl.startswith("/"):
-                    dl_err = f"{app_id}: Downloads path must be absolute"
+                if w["enabled"].get_active():
+                    for item in (self._catalog_apps.get(app_id) or {}).get("readOnlyMounts") or []:
+                        if isinstance(item, dict) and item.get("target"):
+                            app_reserved.append(item["target"])
+            seen_targets = list(app_reserved)
+            for item in self._mounts["readOnly"] + self._mounts["readWrite"]:
+                mok, mmsg = validate_mount_entry(item["source"], item["target"], seen_targets)
+                if not mok:
+                    mount_err = mmsg
                     break
+                seen_targets.append(item["target"])
             if not ok:
                 self._validation_label.set_text(msg)
                 self._create_btn.set_sensitive(False)
@@ -733,8 +993,8 @@ def run_gui(argv: list[str]) -> int:
             elif self._selected_backend == "ssh" and not validate_dns_input(self._ssh_dns_row.get_text())[0]:
                 self._validation_label.set_text(validate_dns_input(self._ssh_dns_row.get_text())[1])
                 self._create_btn.set_sensitive(False)
-            elif dl_err:
-                self._validation_label.set_text(dl_err)
+            elif mount_err:
+                self._validation_label.set_text(mount_err)
                 self._create_btn.set_sensitive(False)
             elif not any_app:
                 self._validation_label.set_text("Select at least one application")
@@ -752,6 +1012,11 @@ def run_gui(argv: list[str]) -> int:
             apps_cfg = self._collect_apps()
             ssh_host = self._ssh_host_row.get_text().strip() if backend == "ssh" else None
             ssh_dns = self._ssh_dns_row.get_text().strip() if backend == "ssh" else None
+            share_downloads = self._share_downloads
+            mounts = {
+                "readOnly": [dict(m) for m in self._mounts["readOnly"]],
+                "readWrite": [dict(m) for m in self._mounts["readWrite"]],
+            }
 
             self._busy = True
             self._create_btn.set_sensitive(False)
@@ -762,7 +1027,8 @@ def run_gui(argv: list[str]) -> int:
             def _worker():
                 try:
                     self._parent_win.client.create_sandbox(
-                        name, backend, color, apps_cfg, ssh_host=ssh_host, ssh_dns=ssh_dns
+                        name, backend, color, apps_cfg, ssh_host=ssh_host, ssh_dns=ssh_dns,
+                        share_downloads=share_downloads, mounts=mounts,
                     )
                     GLib.idle_add(self._on_created, name, None)
                 except Exception as error:
@@ -1076,11 +1342,13 @@ def run_gui(argv: list[str]) -> int:
                 ))
                 box.append(nb_group)
             if is_dynamic:
+                box.append(self._build_mounts_group(prof, busy))
                 box.append(self._build_dynamic_config_group(prof, busy))
                 box.append(self._build_danger_group(prof, busy))
             else:
+                box.append(self._build_declarative_mounts_group(prof))
                 note = Gtk.Label(
-                    label=f"Structure, colour, and applications are managed declaratively in NixOS (smind.nslaunch.profiles.{name}).",
+                    label=f"Structure, colour, mounts, and applications are managed declaratively in NixOS (smind.nslaunch.profiles.{name}).",
                     xalign=0,
                     wrap=True,
                 )
@@ -1129,8 +1397,6 @@ def run_gui(argv: list[str]) -> int:
                     perm_parts.append("Audio")
                 if perms.get("camera"):
                     perm_parts.append("Camera")
-                if perms.get("downloads"):
-                    perm_parts.append("Downloads")
                 subtitle = "Running" if is_running else "Stopped"
                 if perm_parts:
                     subtitle += " · " + ", ".join(perm_parts)
@@ -1484,6 +1750,156 @@ def run_gui(argv: list[str]) -> int:
             group.add(switch_exp)
             return group
 
+        def _build_mounts_group(self, prof: dict, busy: bool) -> Adw.PreferencesGroup:
+            name = prof["name"]
+            share_dl = bool(prof.get("shareDownloads", True))
+            dl_path = str(prof.get("downloadsPath") or (Path.home() / "Downloads"))
+            raw_mounts = prof.get("mounts") or {}
+            mounts = {
+                "readOnly": [dict(m) for m in (raw_mounts.get("readOnly") or [])],
+                "readWrite": [dict(m) for m in (raw_mounts.get("readWrite") or [])],
+            }
+            app_ro = prof.get("appReadOnlyMounts") or []
+            existing_targets = (
+                [m["target"] for m in mounts["readOnly"]]
+                + [m["target"] for m in mounts["readWrite"]]
+                + [m["target"] for m in app_ro if isinstance(m, dict) and m.get("target")]
+            )
+
+            group = Adw.PreferencesGroup(
+                title="Shared Folders &amp; Mounts",
+                description="Shared with every app in this sandbox. Restart running apps to apply mount changes.",
+            )
+            add_btn = Gtk.Button(label="+ Add Mount…", valign=Gtk.Align.CENTER, sensitive=not busy)
+            add_btn.add_css_class("suggested-action")
+
+            def _open_add(_btn):
+                def _on_add(src: str, tgt: str, read_only: bool):
+                    updated = {
+                        "readOnly": [dict(m) for m in mounts["readOnly"]],
+                        "readWrite": [dict(m) for m in mounts["readWrite"]],
+                    }
+                    updated["readOnly" if read_only else "readWrite"].append({"source": src, "target": tgt})
+                    self._update_dynamic_mounts(name, mounts=updated)
+
+                dlg = AddMountDialog(self, existing_targets, _on_add)
+                dlg.present(self)
+
+            add_btn.connect("clicked", _open_add)
+            group.set_header_suffix(add_btn)
+
+            dl_row = Adw.SwitchRow(
+                title="Share ~/Downloads (Read-Write)",
+                subtitle=f"Mounts {dl_path} at ~/Downloads by default",
+                use_markup=False,
+                active=share_dl,
+                sensitive=not busy,
+            )
+            dl_row.connect(
+                "notify::active",
+                lambda sw, _p: self._update_dynamic_mounts(name, share_downloads=sw.get_active()),
+            )
+            group.add(dl_row)
+
+            combined = [
+                ("readOnly", idx, item) for idx, item in enumerate(mounts["readOnly"])
+            ] + [
+                ("readWrite", idx, item) for idx, item in enumerate(mounts["readWrite"])
+            ]
+            if not combined:
+                group.add(Adw.ActionRow(
+                    title="No custom mounts",
+                    subtitle="Use + Add Mount… to share a host file or folder under /mnt",
+                    use_markup=False,
+                ))
+            for key, idx, item in combined:
+                is_ro = key == "readOnly"
+                row = Adw.ActionRow(title=item["target"], subtitle=item["source"], use_markup=False)
+                suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix.append(make_badge("RO" if is_ro else "RW", "badge-static" if is_ro else "badge-warning"))
+
+                def _switch_mode(_btn, k=key, i=idx):
+                    updated = {
+                        "readOnly": [dict(m) for m in mounts["readOnly"]],
+                        "readWrite": [dict(m) for m in mounts["readWrite"]],
+                    }
+                    other = "readWrite" if k == "readOnly" else "readOnly"
+                    moved = updated[k].pop(i)
+                    updated[other].append(moved)
+                    self._update_dynamic_mounts(name, mounts=updated)
+
+                def _remove(_btn, k=key, i=idx):
+                    updated = {
+                        "readOnly": [dict(m) for m in mounts["readOnly"]],
+                        "readWrite": [dict(m) for m in mounts["readWrite"]],
+                    }
+                    updated[k].pop(i)
+                    self._update_dynamic_mounts(name, mounts=updated)
+
+                toggle_btn = Gtk.Button(label="Switch to RW" if is_ro else "Switch to RO", sensitive=not busy)
+                toggle_btn.connect("clicked", _switch_mode)
+                suffix.append(toggle_btn)
+
+                del_btn = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Remove mount", sensitive=not busy)
+                del_btn.add_css_class("flat")
+                del_btn.connect("clicked", _remove)
+                suffix.append(del_btn)
+
+                row.add_suffix(suffix)
+                group.add(row)
+
+            for item in app_ro:
+                row = Adw.ActionRow(
+                    title=item["target"],
+                    subtitle=f"{item['source']} ({item.get('app', 'App')} built-in)",
+                    use_markup=False,
+                )
+                suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix.append(make_badge("RO", "badge-static"))
+                suffix.append(make_badge("App", "badge-static"))
+                row.add_suffix(suffix)
+                group.add(row)
+            return group
+
+        def _build_declarative_mounts_group(self, prof: dict) -> Adw.PreferencesGroup:
+            name = prof["name"]
+            share_dl = bool(prof.get("shareDownloads", True))
+            dl_path = str(prof.get("downloadsPath") or (Path.home() / "Downloads"))
+            raw_mounts = prof.get("mounts") or {}
+            ro_mounts = raw_mounts.get("readOnly") or []
+            rw_mounts = raw_mounts.get("readWrite") or []
+
+            group = Adw.PreferencesGroup(
+                title="Shared Folders &amp; Mounts",
+                description=f"Configured declaratively in NixOS (smind.nslaunch.profiles.{name}).",
+            )
+            dl_row = Adw.ActionRow(
+                title="~/Downloads (default)",
+                subtitle=f"{dl_path} → ~/Downloads" if share_dl else "Disabled (shareDownloads = false)",
+                use_markup=False,
+            )
+            dl_suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+            dl_suffix.append(make_badge("RW" if share_dl else "OFF", "badge-warning" if share_dl else "badge-static"))
+            dl_suffix.append(make_badge("Static", "badge-static"))
+            dl_row.add_suffix(dl_suffix)
+            group.add(dl_row)
+
+            for item in ro_mounts:
+                row = Adw.ActionRow(title=item["target"], subtitle=item["source"], use_markup=False)
+                suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix.append(make_badge("RO", "badge-static"))
+                suffix.append(make_badge("Static", "badge-static"))
+                row.add_suffix(suffix)
+                group.add(row)
+            for item in rw_mounts:
+                row = Adw.ActionRow(title=item["target"], subtitle=item["source"], use_markup=False)
+                suffix = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+                suffix.append(make_badge("RW", "badge-warning"))
+                suffix.append(make_badge("Static", "badge-static"))
+                row.add_suffix(suffix)
+                group.add(row)
+            return group
+
         def _build_dynamic_config_group(self, prof: dict, busy: bool) -> Adw.PreferencesGroup:
             name = prof["name"]
             catalog = self._snapshot.get("catalog") or {}
@@ -1509,28 +1925,20 @@ def run_gui(argv: list[str]) -> int:
                 cur = live_cfg.get(app_id) or {"enabled": False, "permissions": dict(defaults)}
                 perms = cur.get("permissions") or defaults
 
-                exp = Adw.ExpanderRow(title=cat_app["name"])
+                exp = Adw.ExpanderRow(title=cat_app["name"], use_markup=False)
                 exp.add_prefix(make_app_image(cat_app.get("icon", ""), pixel_size=24))
                 en_sw = Gtk.Switch(valign=Gtk.Align.CENTER, active=bool(cur.get("enabled", False)), sensitive=not busy)
                 exp.add_suffix(en_sw)
 
-                audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", active=bool(perms.get("audio", False)), sensitive=not busy)
-                camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", active=bool(perms.get("camera", False)), sensitive=not busy)
-                dl_row = Adw.EntryRow(title="Shared Downloads path (optional)", show_apply_button=True, sensitive=not busy)
-                if perms.get("downloads"):
-                    dl_row.set_text(str(perms["downloads"]))
+                audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", use_markup=False, active=bool(perms.get("audio", False)), sensitive=not busy)
+                camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", use_markup=False, active=bool(perms.get("camera", False)), sensitive=not busy)
 
-                def _save_app(_widget=None, _pspec=None, aid=app_id, esw=en_sw, arow=audio_row, crow=camera_row, drow=dl_row):
-                    dl = drow.get_text().strip()
-                    if dl and not dl.startswith("/"):
-                        self.show_toast("Shared Downloads path must be absolute")
-                        return
+                def _save_app(_widget=None, _pspec=None, aid=app_id, esw=en_sw, arow=audio_row, crow=camera_row):
                     live_cfg[aid] = {
                         "enabled": esw.get_active(),
                         "permissions": {
                             "audio": arow.get_active(),
                             "camera": crow.get_active(),
-                            "downloads": dl if dl else None,
                         },
                     }
                     self._update_dynamic_apps(name, {k: dict(v) for k, v in live_cfg.items()})
@@ -1538,11 +1946,9 @@ def run_gui(argv: list[str]) -> int:
                 en_sw.connect("notify::active", _save_app)
                 audio_row.connect("notify::active", _save_app)
                 camera_row.connect("notify::active", _save_app)
-                dl_row.connect("apply", _save_app)
 
                 exp.add_row(audio_row)
                 exp.add_row(camera_row)
-                exp.add_row(dl_row)
                 group.add(exp)
             return group
 
@@ -1811,7 +2217,18 @@ def run_gui(argv: list[str]) -> int:
                     self.client.update_sandbox(profile, apps_cfg=apps_cfg)
                     GLib.idle_add(self._after_simple_action, f"Updated apps for '{profile}'")
                 except Exception as error:
-                    GLib.idle_add(self.show_toast, str(error))
+                    GLib.idle_add(self._after_simple_action, str(error))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _update_dynamic_mounts(self, profile: str, *, share_downloads: bool | None = None,
+                                   mounts: dict | None = None) -> None:
+            def _worker():
+                try:
+                    self.client.update_sandbox(profile, share_downloads=share_downloads, mounts=mounts)
+                    GLib.idle_add(self._after_simple_action, f"Updated mounts for '{profile}' (restart running apps to apply)")
+                except Exception as error:
+                    GLib.idle_add(self._after_simple_action, str(error))
 
             threading.Thread(target=_worker, daemon=True).start()
 
