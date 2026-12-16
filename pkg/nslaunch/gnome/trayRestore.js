@@ -51,6 +51,7 @@ export class SandboxApps {
         this._icons = new Map();
         this._activating = new Set();
         this._launching = new Map();
+        this._hiddenInstances = new Set();
         this._idle = 0;
         this._timer = 0;
         this._revision = 0;
@@ -150,9 +151,27 @@ export class SandboxApps {
             return;
         }
         const apps = this._runningApps(state);
-        for (const [key, {windows}] of apps) {
+        const activeInstances = new Set(state.running.map(target => target.instance).filter(Boolean));
+        for (const instance of [...this._hiddenInstances]) {
+            if (!activeInstances.has(instance))
+                this._hiddenInstances.delete(instance);
+        }
+        for (const [key, {target, windows}] of apps) {
             if (windows.length > 0)
                 this._launching.delete(key);
+            if (target.startHidden && target.instance && !this._hiddenInstances.has(target.instance) && windows.length > 0) {
+                let hidAny = false;
+                for (const window of windows) {
+                    if (window.minimized) {
+                        hidAny = true;
+                    } else if (window.can_minimize()) {
+                        window.minimize();
+                        hidAny = true;
+                    }
+                }
+                if (hidAny)
+                    this._hiddenInstances.add(target.instance);
+            }
         }
         this._pollActivity(this._runningMonitor === null || apps.size > 0);
         const shown = new Map([...apps].filter(([, {target, windows}]) => target.panelIcon &&
@@ -367,6 +386,8 @@ export class SandboxApps {
                     this._start(key, target);
                 return;
             }
+            if (running.target.instance)
+                this._hiddenInstances.add(running.target.instance);
             const {windows} = running;
             if (windows.length === 0) {
                 if (running.target.reopenHidden)

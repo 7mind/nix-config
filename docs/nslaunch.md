@@ -111,6 +111,8 @@ Click **Quick Settings → Sandboxes** to open or focus the standalone GTK4/Liba
 
 With the GNOME extension active, the Manager remembers its window size and position. On reopening, it fits the window within the saved display’s usable area. If that display is gone, it centers the window on the display GNOME chooses and shrinks it as needed. Without the extension, window placement is left to the compositor.
 
+By default (`smind.nslaunch.manager.autostart = true`), `nslaunch-manager --hidden` starts resident in the background on desktop login so clicking **Quick Settings → Sandboxes** opens immediately; closing the window hides it without tearing down the process (`nslaunch-manager --quit` stops it). A companion login autostart entry runs `nsmaint autostart` for the signed-in user, launching every declarative or dynamic app configured with `autostart = { enable = true; startHidden = ...; }` (or toggled in Sandbox Manager). Passing `--start-hidden` to `nslaunch` appends any configured `startHiddenArgs` (such as Slack’s `-u`) and tells the GNOME extension to minimize the app’s initial mapped window once while keeping its coloured panel icon ready to click.
+
 ## Dynamic sandboxes
 
 Enable `smind.nslaunch.dynamic` and populate `smind.nslaunch.appCatalog` to let authorized desktop users create and destroy sandboxes dynamically without editing NixOS configuration:

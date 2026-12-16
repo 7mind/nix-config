@@ -323,6 +323,62 @@ class UserStateTest(unittest.TestCase):
         self.assertFalse(brave_desktop.exists())
         self.assertFalse(slack_desktop.exists())
 
+    def test_autostart_collects_declarative_and_dynamic_skips_running_and_passes_start_hidden(self):
+        live = [{"name": "play", "owner": self.user, "backend": "wg", "slot": 32,
+                 "namespace": "wg-play", "nordvpn": True, "createdAt": "2026-12-13T00:00:00Z"}]
+        manifest = json.loads(json.dumps(self.manifest))
+        manifest["declarativeProfiles"][0]["apps"] = [
+            {"profile": "nebi", "backend": "ts", "namespace": "tsbrave", "appId": "brave", "app": "Brave",
+             "icon": "web-browser", "trayColor": "#E66154", "permissions": {}, "autostart": True, "startHidden": True},
+            {"profile": "nebi", "backend": "ts", "namespace": "tsbrave", "appId": "zoom", "app": "Zoom",
+             "icon": "zoom", "trayColor": "#E66154", "permissions": {}, "autostart": True, "startHidden": False},
+        ]
+        xdg = {
+            "version": 1,
+            "sandboxes": {
+                "play": {
+                    "backend": "wg",
+                    "apps": {
+                        "brave": {"enabled": True, "permissions": {"audio": False, "camera": False}, "autostart": True, "startHidden": True},
+                        "slack": {"enabled": True, "permissions": {"audio": True, "camera": False}, "autostart": False, "startHidden": True},
+                    },
+                }
+            },
+        }
+        nslaunch_state.save_xdg_state(xdg)
+        netns_dir = self.root / "netns"
+        netns_dir.mkdir()
+        (netns_dir / "tsbrave").touch()
+        (netns_dir / "wg-play").touch()
+
+        spawned = []
+
+        def fake_spawn(argv, **_kwargs):
+            spawned.append(argv)
+
+        with mock.patch.object(nslaunch_state, "list_live_dynamic", return_value=live), \
+             nslaunch_status.running_app(Path(os.environ["XDG_RUNTIME_DIR"]) / "nslaunch",
+                                         os.getpid(), "nebi", "ts", "zoom", "Zoom", start_hidden=True):
+            # Verify startHidden propagates through nslaunch_status.restore_state
+            state = nslaunch_status.restore_state(
+                Path(os.environ["XDG_RUNTIME_DIR"]) / "nslaunch",
+                {"nebi": {"zoom": {"app": "Zoom", "icon": "zoom", "reopenHidden": False,
+                                   "panelIcon": True, "showWhileVisible": True, "trayColor": "#E66154"}}},
+                [os.getpid()],
+            )
+            self.assertEqual(len(state["running"]), 1)
+            self.assertTrue(state["running"][0]["startHidden"])
+
+            res = nslaunch_state.run_autostart(manifest, wait_timeout=0.0, netns_root=netns_dir, spawn=fake_spawn)
+
+        self.assertEqual(spawned, [
+            ["/run/current-system/sw/bin/nslaunch", "--start-hidden", "ts", "nebi", "brave"],
+            ["/run/current-system/sw/bin/nslaunch", "--start-hidden", "wg", "play", "brave"],
+        ])
+        self.assertEqual(len(res["launched"]), 2)
+        self.assertEqual([(s["profile"], s["appId"], s["reason"]) for s in res["skipped"]],
+                         [("nebi", "zoom", "already-running")])
+
 
 class SshTunnelHelpersTest(unittest.TestCase):
     def test_parse_ssh_config_with_includes_and_wildcards(self):

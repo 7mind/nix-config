@@ -206,6 +206,8 @@ def normalize_apps_config(raw_apps: dict | None, catalog: dict) -> dict:
             "brave": {
                 "enabled": True,
                 "permissions": normalize_permissions(None, brave_defaults),
+                "autostart": False,
+                "startHidden": False,
             }
         }
     if not isinstance(raw_apps, dict):
@@ -217,9 +219,13 @@ def normalize_apps_config(raw_apps: dict | None, catalog: dict) -> dict:
         if not isinstance(entry, dict):
             raise ValueError(f"Invalid configuration for application {app_id!r}")
         defaults = catalog[app_id].get("defaultPermissions", {})
+        autostart = bool(entry.get("autostart", False))
+        start_hidden = bool(entry.get("startHidden", False))
         result[app_id] = {
             "enabled": bool(entry.get("enabled", True)),
             "permissions": normalize_permissions(entry.get("permissions"), defaults),
+            "autostart": autostart,
+            "startHidden": start_hidden,
         }
     return result
 
@@ -359,6 +365,9 @@ def build_desktop_profiles(manifest: dict, live_dynamic: list[dict] | None = Non
                 "app": spec["name"],
                 "icon": spec["icon"],
                 "permissions": app_state["permissions"],
+                "autostart": bool(app_state.get("autostart", False)),
+                "startHidden": bool(app_state.get("startHidden", False)),
+                "namespace": record["namespace"],
                 "trayColor": tray_color,
             })
         profiles.append({
@@ -525,6 +534,7 @@ def resolve_dynamic_launch(manifest: dict, backend: str, profile: str, command: 
         "downloadsPath": default_downloads_path(),
         "readOnlyMounts": [*sandbox_mounts["readOnly"], *app_ro_mounts],
         "readWriteMounts": sandbox_mounts["readWrite"],
+        "startHiddenArgs": list(spec.get("startHiddenArgs") or []),
     }
 
 
@@ -834,6 +844,85 @@ def dynamic_vpn_control(manifest: dict, backend: str, profile: str, args: list[s
     return reply, (1 if "error" in reply else 0)
 
 
+def collect_autostart_targets(manifest: dict, live_dynamic: list[dict] | None = None,
+                              xdg_state: dict | None = None) -> list[dict]:
+    profiles = build_desktop_profiles(manifest, live_dynamic=live_dynamic, xdg_state=xdg_state)
+    targets: list[dict] = []
+    for prof in profiles:
+        for app in prof.get("apps") or []:
+            if not app.get("autostart"):
+                continue
+            targets.append({
+                "profile": app["profile"],
+                "backend": app["backend"],
+                "appId": app["appId"],
+                "startHidden": bool(app.get("startHidden", False)),
+                "namespace": app.get("namespace") or prof.get("namespace"),
+            })
+    return targets
+
+
+def run_autostart(manifest: dict, *, wait_timeout: float = 15.0,
+                  netns_root: Path = Path("/run/netns"), spawn=subprocess.Popen) -> dict:
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    state = load_xdg_state()
+    dyn_cfg = manifest.get("dynamic") or {}
+    wants_dynamic = (
+        bool(dyn_cfg.get("enabled"))
+        and current_username() in (dyn_cfg.get("users") or [])
+        and any(
+            bool(app_cfg.get("enabled")) and bool(app_cfg.get("autostart"))
+            for meta in (state.get("sandboxes") or {}).values()
+            if isinstance(meta, dict)
+            for app_cfg in (meta.get("apps") or {}).values()
+            if isinstance(app_cfg, dict)
+        )
+    )
+    live_dynamic = list_live_dynamic(manifest)
+    while wants_dynamic and not live_dynamic and time.monotonic() < deadline:
+        time.sleep(0.25)
+        live_dynamic = list_live_dynamic(manifest)
+
+    targets = collect_autostart_targets(manifest, live_dynamic=live_dynamic, xdg_state=state)
+    running_keys: set[tuple[str, str, str]] = set()
+    runtime_env = os.environ.get("XDG_RUNTIME_DIR", "")
+    if runtime_env.startswith("/"):
+        status_mod = _load_sibling("nslaunch_status", "nslaunch_status.py")
+        for active in status_mod.active_apps(Path(runtime_env) / "nslaunch"):
+            if active.app_id is not None:
+                running_keys.add((active.profile, active.backend, active.app_id))
+
+    launch_bin = manifest.get("launchBin") or "nslaunch"
+    launched: list[dict] = []
+    skipped: list[dict] = []
+    for target in targets:
+        key = (target["profile"], target["backend"], target["appId"])
+        if key in running_keys:
+            skipped.append({**target, "reason": "already-running"})
+            continue
+        namespace = target.get("namespace")
+        if isinstance(namespace, str) and namespace:
+            ns_path = netns_root / namespace
+            while not ns_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.25)
+            if not ns_path.exists():
+                skipped.append({**target, "reason": "namespace-unavailable"})
+                continue
+        argv = [launch_bin]
+        if target["startHidden"]:
+            argv.append("--start-hidden")
+        argv.extend([target["backend"], target["profile"], target["appId"]])
+        spawn(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        launched.append(target)
+    return {"launched": launched, "skipped": skipped}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
@@ -843,6 +932,7 @@ def main() -> int:
     sub.add_parser("catalog")
     sub.add_parser("ssh-hosts")
     sub.add_parser("restore-targets")
+    sub.add_parser("autostart")
 
     res = sub.add_parser("resolve-launch")
     res.add_argument("backend")
@@ -903,6 +993,9 @@ def main() -> int:
             return 0
         if args.command == "restore-targets":
             print(json.dumps(build_restore_targets(manifest)))
+            return 0
+        if args.command == "autostart":
+            print(json.dumps(run_autostart(manifest)))
             return 0
         if args.command == "resolve-launch":
             result = resolve_dynamic_launch(manifest, args.backend, args.profile, args.target_command)

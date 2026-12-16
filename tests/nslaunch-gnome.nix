@@ -14,11 +14,11 @@ let
         shift
         running=() windows=()
         report_app() {
-          local marker=$1 profile=$2 backend=$3 app_id=$4 app=$5 icon=$6 reopen=$7 persistent=$8 source=$9 pid target
-          shift 9
+          local marker=$1 profile=$2 backend=$3 app_id=$4 app=$5 icon=$6 reopen=$7 persistent=$8 source=$9 start_hidden=''${10} pid target
+          shift 10
           [[ -s $marker ]] && read -r pid < "$marker" && kill -0 "$pid" 2>/dev/null || return 0
-          target=$(printf '{"profile":"%s","backend":"%s","appId":"%s","app":"%s","icon":"%s","pid":%s,"instance":"fixture:%s","panelIcon":true,"reopenHidden":%s,"showWhileVisible":%s,"trayColor":"#3584E4","source":"%s"}' \
-            "$profile" "$backend" "$app_id" "$app" "$icon" "$pid" "$pid" "$reopen" "$persistent" "$source")
+          target=$(printf '{"profile":"%s","backend":"%s","appId":"%s","app":"%s","icon":"%s","pid":%s,"instance":"fixture:%s","panelIcon":true,"reopenHidden":%s,"showWhileVisible":%s,"trayColor":"#3584E4","source":"%s","startHidden":%s}' \
+            "$profile" "$backend" "$app_id" "$app" "$icon" "$pid" "$pid" "$reopen" "$persistent" "$source" "$start_hidden")
           running+=("$target")
           for candidate in "$@"; do
             if [[ $candidate == "$pid" ]]; then
@@ -27,8 +27,8 @@ let
             fi
           done
         }
-        report_app "$NSLAUNCH_TEST_RESTORE_PID" work ts slack Slack utilities-terminal-symbolic true "$NSLAUNCH_TEST_KEEP_ICON" declarative "$@"
-        report_app "$NSLAUNCH_TEST_BROWSER_PID" travel wg brave Brave web-browser-symbolic false true dynamic "$@"
+        report_app "$NSLAUNCH_TEST_RESTORE_PID" work ts slack Slack utilities-terminal-symbolic true "$NSLAUNCH_TEST_KEEP_ICON" declarative false "$@"
+        report_app "$NSLAUNCH_TEST_BROWSER_PID" travel wg brave Brave web-browser-symbolic false true dynamic "''${NSLAUNCH_TEST_START_HIDDEN:-false}" "$@"
         IFS=,
         printf '{"running":[%s],"windows":[%s]}\n' "''${running[*]}" "''${windows[*]}"
         ;;
@@ -71,7 +71,7 @@ pkgs.runCommand "nslaunch-gnome-runtime" {
       ${pkgs.foot}/bin ${./nslaunch-gnome-restore.js} ${./nslaunch-gnome-picker.js}
   }
   run_test panel false
-  run_test panel true
+  NSLAUNCH_TEST_START_HIDDEN=true run_test panel true
   run_test placement false
   touch "$out"
 ''

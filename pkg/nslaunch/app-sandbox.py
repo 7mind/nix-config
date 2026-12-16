@@ -272,7 +272,8 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
            audio: bool, camera: bool, downloads: Path | None, downloads_optional: bool, link_opener: Path | None,
-           mounts: list[MountGrant], mount_cwd: bool, app_tag: list[str] | None, command: list[str]) -> int:
+           mounts: list[MountGrant], mount_cwd: bool, app_tag: list[str] | None, start_hidden: bool,
+           command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -343,7 +344,9 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
         work_dir = CWD_MOUNT if mount_cwd else GUEST_HOME
         child = subprocess.Popen([*args, *desktop, *shared_files, "--chdir", str(work_dir), "--", *command], pass_fds=pass_fds)
         try:
-            record = nullcontext() if app_tag is None else running_app(temporary.parent.parent, child.pid, *app_tag)
+            record = nullcontext() if app_tag is None else running_app(
+                temporary.parent.parent, child.pid, *app_tag, start_hidden=start_hidden
+            )
             with record:
                 status = child.wait()
         finally:
@@ -372,6 +375,7 @@ def main() -> int:
     parser.add_argument("--ro-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
     parser.add_argument("--rw-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
     parser.add_argument("--mount-cwd", action="store_true")
+    parser.add_argument("--start-hidden", action="store_true")
     parser.add_argument("--app-tag", nargs=4, metavar=("PROFILE", "BACKEND", "APP_ID", "APP_NAME"))
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
@@ -382,7 +386,8 @@ def main() -> int:
     try:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
                       args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
-                      args.audio, args.camera, downloads, downloads_optional, args.link_opener, mounts, args.mount_cwd, args.app_tag, args.command)
+                      args.audio, args.camera, downloads, downloads_optional, args.link_opener, mounts,
+                      args.mount_cwd, args.app_tag, args.start_hidden, args.command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1

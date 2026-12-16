@@ -866,13 +866,34 @@ def run_gui(argv: list[str]) -> int:
 
                 audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", use_markup=False, active=bool(defaults.get("audio", False)))
                 camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", use_markup=False, active=bool(defaults.get("camera", False)))
+                autostart_row = Adw.SwitchRow(
+                    title="Autostart on login",
+                    subtitle="Launch automatically when your desktop session starts",
+                    use_markup=False,
+                    active=False,
+                )
+                hidden_row = Adw.SwitchRow(
+                    title="Start hidden",
+                    subtitle="Minimize initial window to the top panel icon on autostart",
+                    use_markup=False,
+                    active=False,
+                    sensitive=False,
+                )
+                autostart_row.connect(
+                    "notify::active",
+                    lambda sw, _p, hrow=hidden_row: hrow.set_sensitive(sw.get_active()),
+                )
                 exp.add_row(audio_row)
                 exp.add_row(camera_row)
+                exp.add_row(autostart_row)
+                exp.add_row(hidden_row)
                 apps_group.add(exp)
                 self._app_widgets[app_id] = {
                     "enabled": enable_sw,
                     "audio": audio_row,
                     "camera": camera_row,
+                    "autostart": autostart_row,
+                    "startHidden": hidden_row,
                 }
             body.append(apps_group)
 
@@ -961,6 +982,8 @@ def run_gui(argv: list[str]) -> int:
                         "audio": widgets["audio"].get_active(),
                         "camera": widgets["camera"].get_active(),
                     },
+                    "autostart": widgets["autostart"].get_active(),
+                    "startHidden": widgets["startHidden"].get_active(),
                 }
             return result
 
@@ -1130,10 +1153,18 @@ def run_gui(argv: list[str]) -> int:
             self.connect("close-request", self._on_close_request)
             self.trigger_refresh()
 
-        def _on_close_request(self, _win) -> bool:
+        def pause_polling(self) -> None:
             if self._timer_id:
                 GLib.Source.remove(self._timer_id)
                 self._timer_id = 0
+
+        def resume_polling(self) -> None:
+            if not self._timer_id:
+                self._timer_id = GLib.timeout_add_seconds(REFRESH_SECONDS, self._on_poll_tick)
+            self.trigger_refresh()
+
+        def _on_close_request(self, _win) -> bool:
+            self.pause_polling()
             return False
 
         def show_toast(self, message: str) -> None:
@@ -1400,8 +1431,10 @@ def run_gui(argv: list[str]) -> int:
                 subtitle = "Running" if is_running else "Stopped"
                 if perm_parts:
                     subtitle += " · " + ", ".join(perm_parts)
+                if target.get("autostart"):
+                    subtitle += " · Autostart (hidden)" if target.get("startHidden") else " · Autostart"
 
-                row = Adw.ActionRow(title=title, subtitle=subtitle)
+                row = Adw.ActionRow(title=title, subtitle=subtitle, use_markup=False)
                 row.add_prefix(make_app_image(target.get("icon", ""), pixel_size=28))
 
                 actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
@@ -1917,13 +1950,27 @@ def run_gui(argv: list[str]) -> int:
             color_row.add_suffix(strip)
             group.add(color_row)
 
-            live_cfg = {k: {"enabled": bool(v.get("enabled", False)), "permissions": dict(v.get("permissions") or {})}
-                        for k, v in (prof.get("appConfig") or {}).items()}
+            live_cfg = {
+                k: {
+                    "enabled": bool(v.get("enabled", False)),
+                    "permissions": dict(v.get("permissions") or {}),
+                    "autostart": bool(v.get("autostart", False)),
+                    "startHidden": bool(v.get("startHidden", False)),
+                }
+                for k, v in (prof.get("appConfig") or {}).items()
+            }
             for cat_app in catalog.get("apps") or []:
                 app_id = cat_app["id"]
                 defaults = cat_app.get("defaultPermissions") or {}
-                cur = live_cfg.get(app_id) or {"enabled": False, "permissions": dict(defaults)}
+                cur = live_cfg.get(app_id) or {
+                    "enabled": False,
+                    "permissions": dict(defaults),
+                    "autostart": False,
+                    "startHidden": False,
+                }
                 perms = cur.get("permissions") or defaults
+                cur_autostart = bool(cur.get("autostart", False))
+                cur_hidden = bool(cur.get("startHidden", False))
 
                 exp = Adw.ExpanderRow(title=cat_app["name"], use_markup=False)
                 exp.add_prefix(make_app_image(cat_app.get("icon", ""), pixel_size=24))
@@ -1932,23 +1979,45 @@ def run_gui(argv: list[str]) -> int:
 
                 audio_row = Adw.SwitchRow(title="Audio (PulseAudio & mic)", use_markup=False, active=bool(perms.get("audio", False)), sensitive=not busy)
                 camera_row = Adw.SwitchRow(title="Camera (V4L2 webcams)", use_markup=False, active=bool(perms.get("camera", False)), sensitive=not busy)
+                autostart_row = Adw.SwitchRow(
+                    title="Autostart on login",
+                    subtitle="Launch automatically when your desktop session starts",
+                    use_markup=False,
+                    active=cur_autostart,
+                    sensitive=not busy,
+                )
+                hidden_row = Adw.SwitchRow(
+                    title="Start hidden",
+                    subtitle="Minimize initial window to the top panel icon on autostart",
+                    use_markup=False,
+                    active=cur_hidden,
+                    sensitive=(not busy) and cur_autostart,
+                )
 
-                def _save_app(_widget=None, _pspec=None, aid=app_id, esw=en_sw, arow=audio_row, crow=camera_row):
+                def _save_app(_widget=None, _pspec=None, aid=app_id, esw=en_sw, arow=audio_row,
+                              crow=camera_row, autosw=autostart_row, hrow=hidden_row):
+                    hrow.set_sensitive((not busy) and autosw.get_active())
                     live_cfg[aid] = {
                         "enabled": esw.get_active(),
                         "permissions": {
                             "audio": arow.get_active(),
                             "camera": crow.get_active(),
                         },
+                        "autostart": autosw.get_active(),
+                        "startHidden": hrow.get_active(),
                     }
                     self._update_dynamic_apps(name, {k: dict(v) for k, v in live_cfg.items()})
 
                 en_sw.connect("notify::active", _save_app)
                 audio_row.connect("notify::active", _save_app)
                 camera_row.connect("notify::active", _save_app)
+                autostart_row.connect("notify::active", _save_app)
+                hidden_row.connect("notify::active", _save_app)
 
                 exp.add_row(audio_row)
                 exp.add_row(camera_row)
+                exp.add_row(autostart_row)
+                exp.add_row(hidden_row)
                 group.add(exp)
             return group
 
@@ -2264,8 +2333,11 @@ def run_gui(argv: list[str]) -> int:
                 flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
             )
             self.window: ManagerWindow | None = None
+            self._resident = False
             self.add_main_option("sandbox", ord("s"), GLib.OptionFlags.NONE, GLib.OptionArg.STRING, "Select sandbox", "NAME")
             self.add_main_option("new", ord("n"), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Open New Sandbox dialog", None)
+            self.add_main_option("hidden", 0, GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Start hidden in background", None)
+            self.add_main_option("quit", ord("q"), GLib.OptionFlags.NONE, GLib.OptionArg.NONE, "Quit running instance", None)
 
         def do_startup(self):
             Adw.Application.do_startup(self)
@@ -2285,13 +2357,33 @@ def run_gui(argv: list[str]) -> int:
 
         def do_activate(self):
             win = self._ensure_window()
+            if self._resident:
+                win.set_hide_on_close(True)
+            win.resume_polling()
             win.present()
 
         def do_command_line(self, command_line):
             opts = command_line.get_options_dict().end().unpack()
+            if opts.get("quit"):
+                if self._resident:
+                    self._resident = False
+                    self.release()
+                self.quit()
+                return 0
+            if opts.get("hidden"):
+                if not self._resident:
+                    self._resident = True
+                    self.hold()
+                win = self._ensure_window()
+                win.set_hide_on_close(True)
+                win.pause_polling()
+                return 0
             win = self._ensure_window()
+            if self._resident:
+                win.set_hide_on_close(True)
             if isinstance(opts.get("sandbox"), str) and opts["sandbox"]:
                 win.select_sandbox(opts["sandbox"])
+            win.resume_polling()
             win.present()
             if opts.get("new"):
                 win.request_create_dialog()

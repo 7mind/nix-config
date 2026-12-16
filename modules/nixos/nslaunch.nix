@@ -158,9 +158,10 @@ let
       showWhileVisible = true;
       reopenHidden = false;
       mimeTypes = [ ];
+      startHiddenArgs = [ ];
     };
   } // lib.mapAttrs (_: app: {
-    inherit (app) name icon browserSignIn gnomeAppearance mimeTypes;
+    inherit (app) name icon browserSignIn gnomeAppearance mimeTypes startHiddenArgs;
     executable = lib.getExe app.package;
     defaultPermissions = app.permissions;
     readOnlyMounts = app.mounts.readOnly;
@@ -183,10 +184,12 @@ let
     nordvpn = profile.wg != null && profile.wg.nordvpn;
     apps = lib.concatMap ({ layout, ... }: lib.mapAttrsToList (appId: app: {
       profile = name;
-      inherit (layout) backend;
+      inherit (layout) backend namespace;
       inherit appId;
       inherit (app) app icon trayColor;
       permissions = if appId == "brave" then profile.brave.permissions else profile.apps.${appId}.permissions;
+      autostart = if appId == "brave" then profile.brave.autostart.enable else profile.apps.${appId}.autostart.enable;
+      startHidden = if appId == "brave" then profile.brave.autostart.startHidden else profile.apps.${appId}.autostart.startHidden;
     }) desktopApps.${name}) (lib.filter ({ layout, ... }: layout.profileName == name) entries);
   }) profiles;
   manifest = pkgs.writeText "nslaunch-manifest.json" (builtins.toJSON {
@@ -308,9 +311,15 @@ let
         in ''
         ${lib.escapeShellArg name})
           shift
+          app_hidden_args=()
+          ${lib.optionalString (app.startHiddenArgs != [ ]) ''
+            if [[ $start_hidden == true ]]; then
+              app_hidden_args=(${lib.escapeShellArgs app.startHiddenArgs})
+            fi
+          ''}
           if [[ $network_only == true ]]; then
             run_network_app ${profileName} ${kind} ${lib.escapeShellArg name} ${lib.escapeShellArg app.name} \
-              ${lib.getExe app.package} "$@"
+              ${lib.getExe app.package} "''${app_hidden_args[@]}" "$@"
           fi
           ${lib.optionalString (app.legacyConfigDir != null) ''
             target="$(sandbox_home ${profileName})/.config/"${lib.escapeShellArg app.legacyConfigDir}
@@ -324,7 +333,7 @@ let
             ${lib.boolToString app.gnomeAppearance} ${lib.escapeShellArg appLinkRoutes} \
             ${permissionArgs app.permissions} ${defaultDownloadsArg app.permissions} ${mountArgs (profile.mounts // {
               readOnly = profile.mounts.readOnly ++ app.mounts.readOnly;
-            })} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "$@"
+            })} "''${invocation_mounts[@]}" -- ${lib.getExe app.package} "''${app_hidden_args[@]}" "$@"
           exit 0
           ;;
       '') profile.apps);
@@ -408,10 +417,12 @@ let
         }
         run_network_app() {
           local profile=$1 backend=$2 app_id=$3 app=$4
+          local -a track_args=()
           shift 4
+          if [[ $start_hidden == true ]]; then track_args+=(--start-hidden); fi
           if [[ ''${XDG_RUNTIME_DIR:-} == /* ]]; then
-            run_network ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py track "$XDG_RUNTIME_DIR/nslaunch" \
-              "$profile" "$backend" "$app_id" "$app" -- "''${jail[@]}" "$@"
+            run_network ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_status.py track "''${track_args[@]}" \
+              "$XDG_RUNTIME_DIR/nslaunch" "$profile" "$backend" "$app_id" "$app" -- "''${jail[@]}" "$@"
           fi
           run_network "''${jail[@]}" "$@"
         }
@@ -421,6 +432,9 @@ let
           local -a desktop_args=() broker=()
           shift 7
           umask 077
+          if [[ $start_hidden == true ]]; then
+            desktop_args+=(--start-hidden)
+          fi
           if [[ $gnome_appearance == true && :''${XDG_CURRENT_DESKTOP:-}: == *:GNOME:* ]]; then
             if scheme=$(gnome_setting org.gnome.desktop.interface color-scheme); then
               if [[ $scheme == "'prefer-dark'" ]]; then desktop_args+=(--gnome-dark); fi
@@ -454,16 +468,19 @@ let
       usage() {
         printf '%s\n' 'Usage: nslaunch [OPTIONS] ts|wg|nb|ssh PROFILE COMMAND [ARGS...]' \
           '  --unsandboxed               Use the VPN namespace and host filesystem' \
+          '  --start-hidden              Start the application hidden/minimized to its panel icon' \
           '  --ro-mount SOURCE TARGET    Share a host path read-only under /mnt' \
           '  --rw-mount SOURCE TARGET    Share a host path read-write under /mnt' \
           '  --mount-cwd                 Share the working directory at /mnt/cwd and start there'
       }
       network_only=false
+      start_hidden=false
       invocation_mounts=()
       while (( $# )); do
         case "$1" in
           --help|-h) usage; exit 0 ;;
           --unsandboxed) network_only=true; shift ;;
+          --start-hidden) start_hidden=true; shift ;;
           --mount-cwd) invocation_mounts+=("$1"); shift ;;
           --ro-mount|--rw-mount)
             if (( $# < 3 )) || [[ $2 != /* || $3 != /* ]]; then
@@ -513,15 +530,21 @@ let
                 dyn_desktop=$(jq -r .desktopClass <<< "$dyn_json")
                 dyn_appearance=$(jq -r .gnomeAppearance <<< "$dyn_json")
                 dyn_link=$(jq -r .linkRoutes <<< "$dyn_json")
+                dyn_hidden_args=()
+                if [[ $start_hidden == true ]]; then
+                  while IFS= read -r h_arg; do
+                    [[ -n $h_arg ]] && dyn_hidden_args+=("$h_arg")
+                  done < <(jq -r '.startHiddenArgs[]?' <<< "$dyn_json")
+                fi
                 if [[ $network_only == true ]]; then
                   if [[ $dyn_is_brave == true ]]; then
                     browser_profile="$(nslaunch_data_dir)/network-only/$dyn_backend/$dyn_profile/brave"
                     install -d -m 0700 -- "$browser_profile"
                     run_network_app "$dyn_profile" "$dyn_backend" brave Brave \
                       "$dyn_exe" --user-data-dir="$browser_profile" --profile-directory=Default \
-                      --class="$dyn_desktop" --name="$dyn_desktop" "$@"
+                      --class="$dyn_desktop" --name="$dyn_desktop" "''${dyn_hidden_args[@]}" "$@"
                   fi
-                  run_network_app "$dyn_profile" "$dyn_backend" "$dyn_app_id" "$dyn_app_name" "$dyn_exe" "$@"
+                  run_network_app "$dyn_profile" "$dyn_backend" "$dyn_app_id" "$dyn_app_name" "$dyn_exe" "''${dyn_hidden_args[@]}" "$@"
                 fi
                 dyn_extra=()
                 if [[ $(jq -r '.permissions.audio // false' <<< "$dyn_json") == true ]]; then dyn_extra+=(--audio); fi
@@ -540,10 +563,11 @@ let
                   run_app "$dyn_profile" "$dyn_backend" "$dyn_ns" brave Brave true "$dyn_link" \
                     "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- \
                     "$dyn_exe" --user-data-dir=${guestBraveDir} --profile-directory=Default \
-                    --class="$dyn_desktop" --name="$dyn_desktop" "$@"
+                    --class="$dyn_desktop" --name="$dyn_desktop" "''${dyn_hidden_args[@]}" "$@"
                 else
                   run_app "$dyn_profile" "$dyn_backend" "$dyn_ns" "$dyn_app_id" "$dyn_app_name" \
-                    "$dyn_appearance" "$dyn_link" "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- "$dyn_exe" "$@"
+                    "$dyn_appearance" "$dyn_link" "''${dyn_extra[@]}" "''${invocation_mounts[@]}" -- \
+                    "$dyn_exe" "''${dyn_hidden_args[@]}" "$@"
                 fi
                 exit 0
               fi
@@ -582,6 +606,9 @@ let
       fi
       if [[ $# == 1 && $1 == ssh-hosts ]]; then
         exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} ssh-hosts
+      fi
+      if [[ $# == 1 && $1 == autostart ]]; then
+        exec ${lib.getExe pkgs.python3} ${sandboxSources}/nslaunch_state.py ${manifest} autostart
       fi
       if [[ $# -ge 1 && $1 == dynamic ]]; then
         shift
@@ -741,6 +768,15 @@ let
         description = "Keep the GNOME panel icon visible even when the application has an unminimized window.";
       };
       gnomeReopenHidden = lib.mkEnableOption "reopening a running instance without a window by launching it again from GNOME";
+      autostart = {
+        enable = lib.mkEnableOption "starting this application automatically on desktop login";
+        startHidden = lib.mkEnableOption "starting this application hidden/minimized when autostarted";
+      };
+      startHiddenArgs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Extra application arguments passed when launched with nslaunch --start-hidden.";
+      };
       mimeTypes = mkOption {
         type = types.listOf types.nonEmptyStr;
         default = [ ];
@@ -755,6 +791,14 @@ let
   };
 in
 {
+  options.smind.nslaunch.manager = {
+    autostart = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Autostart Sandbox Manager hidden in the background on desktop login for instant opening.";
+    };
+  };
+
   options.smind.nslaunch.appCatalog = mkOption {
     default = { };
     description = "Curated sandbox-ready applications that dynamic sandboxes can enable (brave is always built in).";
@@ -955,6 +999,10 @@ in
         };
         brave.package = lib.mkPackageOption pkgs "brave" { };
         brave.permissions = desktopPermissions;
+        brave.autostart = {
+          enable = lib.mkEnableOption "starting Brave automatically on desktop login";
+          startHidden = lib.mkEnableOption "starting Brave hidden/minimized when autostarted";
+        };
         brave.certificateArchive = mkOption {
           default = null;
           description = "Optional approved CA archive imported only into this profile's Brave data.";
@@ -1018,7 +1066,34 @@ in
       capabilities = "cap_sys_admin+ep";
     };
     environment.systemPackages = [ launch maintain manager ] ++ map desktopItem entries ++ lib.concatMap appDesktopItems entries;
-    environment.etc = mergeEntries (backend: backend.namespaceConfig.environment.etc);
+    environment.etc = lib.mkMerge [
+      (mergeEntries (backend: backend.namespaceConfig.environment.etc))
+      (lib.mkIf config.smind.nslaunch.manager.autostart {
+        "xdg/autostart/nslaunch-manager.desktop".text = ''
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Sandbox Manager
+          Comment=Keep Sandbox Manager ready in the background
+          Exec=${lib.getExe manager} --hidden
+          Icon=security-high-symbolic
+          StartupNotify=false
+          Terminal=false
+        '';
+      })
+      {
+        "xdg/autostart/nslaunch-autostart.desktop".text = ''
+          [Desktop Entry]
+          Type=Application
+          Version=1.0
+          Name=Sandbox Applications
+          Comment=Start autostart-enabled nslaunch sandbox applications
+          Exec=${lib.getExe maintain} autostart
+          StartupNotify=false
+          Terminal=false
+        '';
+      }
+    ];
     networking = lib.mkMerge [
       (mergeEntries (backend: backend.namespaceConfig.networking))
       (lib.mkIf (dynamicCfg.enable && dynamicCfg.ts != null) {

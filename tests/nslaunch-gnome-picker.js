@@ -136,6 +136,31 @@ async function testManagerPlacement() {
     await waitFor(() => matches(app.win, centered),
         () => `The Manager did not fit and center on the remaining display: ${mismatch(app.win, centered)}`);
     await close(app);
+
+    // Resident --hidden mode: starts without mapping a window, opens on demand, hides on close, exits on --quit
+    const bgProc = Gio.Subprocess.new([GLib.getenv('NSLAUNCH_TEST_MANAGER'), '--hidden'], Gio.SubprocessFlags.NONE);
+    let bgExited = false;
+    const bgDone = new Promise((resolve, reject) => bgProc.wait_check_async(null, (child, result) => {
+        bgExited = true;
+        try { resolve(child.wait_check_finish(result)); } catch (error) { reject(error); }
+    }));
+    bgDone.catch(logError);
+    await pause(1200);
+    check(!bgExited, 'Manager --hidden exited prematurely instead of staying resident');
+    check(!manager(), 'Manager --hidden mapped a window on startup');
+
+    const show1 = Gio.Subprocess.new([GLib.getenv('NSLAUNCH_TEST_MANAGER'), '--sandbox', 'travel'], Gio.SubprocessFlags.NONE);
+    await waitFor(() => manager()?.mapped, 'Manager --hidden did not present on second invocation');
+    const win1 = manager();
+    win1.delete(global.get_current_time());
+    await waitFor(() => !manager(), 'Closing resident Manager did not hide its window');
+    await pause(300);
+    check(!bgExited, 'Closing resident Manager exited the background instance instead of hiding it');
+
+    Gio.Subprocess.new([GLib.getenv('NSLAUNCH_TEST_MANAGER'), '--quit'], Gio.SubprocessFlags.NONE);
+    await bgDone;
+    check(bgExited, 'Manager --quit did not stop the resident instance');
+    void show1;
 }
 
 export default class SandboxExtensionFixture extends SandboxExtension {
@@ -183,11 +208,18 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         await waitFor(() => browserIcon() && browserWindow() && browser.label.text !== stoppedLabel,
             'The compact menu launcher did not start Brave and mark it as running');
         const win = browserWindow();
-        win.minimize();
+        if (GLib.getenv('NSLAUNCH_TEST_START_HIDDEN') === 'true') {
+            await waitFor(() => win.minimized,
+                'A startHidden app window was not automatically minimized on initial map');
+        } else {
+            win.minimize();
+        }
         openMenu();
         browser.activate(null);
         await waitFor(() => !win.minimized && global.display.focus_window === win,
             'Activating the running app from the compact menu did not restore its window');
+        await pause(400);
+        check(!win.minimized, 'A restored startHidden window was unexpectedly minimized again');
         check(browserWindow() === win, 'The menu replaced the running window');
 
         // 3. Quitting closes window and removes panel icon

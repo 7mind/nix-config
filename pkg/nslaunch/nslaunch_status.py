@@ -22,6 +22,7 @@ class ActiveApp:
     backend: str
     app: str
     app_id: str | None
+    start_hidden: bool = False
 
 
 def process(pid: int) -> Process | None:
@@ -37,16 +38,20 @@ def process(pid: int) -> Process | None:
 
 
 @contextmanager
-def running_app(runtime: Path, pid: int, profile: str, backend: str, app_id: str, app: str):
+def running_app(runtime: Path, pid: int, profile: str, backend: str, app_id: str, app: str,
+                *, start_hidden: bool = False):
     identity = process(pid)
     if identity is None:
         yield
         return
     records = runtime / "running"
-    records.mkdir(mode=0o700, exist_ok=True)
+    records.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=records) as temporary:
-        json.dump({"pid": pid, "start": identity.start, "profile": profile, "backend": backend,
-                   "appId": app_id, "app": app}, temporary)
+        payload = {"pid": pid, "start": identity.start, "profile": profile, "backend": backend,
+                   "appId": app_id, "app": app}
+        if start_hidden:
+            payload["startHidden"] = True
+        json.dump(payload, temporary)
         temporary.flush()
         marker = records / f"{pid}-{identity.start}.json"
         marker.hardlink_to(temporary.name)
@@ -56,11 +61,12 @@ def running_app(runtime: Path, pid: int, profile: str, backend: str, app_id: str
             marker.unlink(missing_ok=True)
 
 
-def track(runtime: Path, profile: str, backend: str, app_id: str, app: str, command: list[str]) -> int:
+def track(runtime: Path, profile: str, backend: str, app_id: str, app: str, command: list[str],
+          *, start_hidden: bool = False) -> int:
     runtime.mkdir(mode=0o700, exist_ok=True)
     child = subprocess.Popen(command)
     try:
-        with running_app(runtime, child.pid, profile, backend, app_id, app):
+        with running_app(runtime, child.pid, profile, backend, app_id, app, start_hidden=start_hidden):
             status = child.wait()
     finally:
         if child.poll() is None:
@@ -86,7 +92,8 @@ def active_apps(runtime: Path) -> list[ActiveApp]:
                 continue
             if app_id is not None and not isinstance(app_id, str):
                 continue
-            apps.append(ActiveApp(pid, identity.start, profile, backend, app, app_id))
+            apps.append(ActiveApp(pid, identity.start, profile, backend, app, app_id,
+                                  bool(record.get("startHidden", False))))
         except (OSError, TypeError, KeyError, ValueError):
             continue
     return apps
@@ -107,7 +114,8 @@ def restore_state(runtime: Path, targets: dict[str, dict[str, dict]], pids: list
                          panelIcon=target["panelIcon"], showWhileVisible=target["showWhileVisible"],
                          trayColor=target["trayColor"],
                          source=target.get("source", "declarative"),
-                         instance=f"{app.pid}:{app.start}")
+                         instance=f"{app.pid}:{app.start}",
+                         startHidden=app.start_hidden)
             if "permissions" in target:
                 entry["permissions"] = target["permissions"]
             running[app.pid] = entry
@@ -135,6 +143,7 @@ def main() -> None:
     inventory = commands.add_parser("running")
     inventory.add_argument("runtime", type=Path)
     tracked = commands.add_parser("track")
+    tracked.add_argument("--start-hidden", action="store_true")
     tracked.add_argument("runtime", type=Path)
     for field in ("profile", "backend", "app_id", "app"):
         tracked.add_argument(field)
@@ -147,7 +156,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "track":
         try:
-            raise SystemExit(track(args.runtime, args.profile, args.backend, args.app_id, args.app, args.argv))
+            raise SystemExit(track(args.runtime, args.profile, args.backend, args.app_id, args.app,
+                                   args.argv, start_hidden=args.start_hidden))
         except OSError as error:
             parser.exit(1, f"nslaunch: {error}\n")
         except KeyboardInterrupt:
