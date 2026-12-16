@@ -16,6 +16,8 @@ class TrayAppButton extends PanelMenu.Button {
 });
 
 const ACTIVITY_REFRESH_SECONDS = 2;
+const START_HIDDEN_GRACE_US = 8 * GLib.USEC_PER_SEC;
+const MAX_ATTENTION_RESUPPRESS = 8;
 const BACKEND_NAMES = {ts: 'Tailscale', wg: 'WireGuard', nb: 'NetBird', ssh: 'SSH Proxy'};
 
 export function appKey(target) {
@@ -51,11 +53,18 @@ export class SandboxApps {
         this._icons = new Map();
         this._activating = new Set();
         this._launching = new Map();
-        this._hiddenInstances = new Set();
+        this._revealedInstances = new Set();
+        this._startHiddenFirstWindow = new Map();
+        this._hiddenWindows = new WeakMap();
+        this._suppressedAttention = new WeakSet();
+        this._revealChecks = new Set();
         this._idle = 0;
         this._timer = 0;
         this._revision = 0;
         this._createSignal = global.display.connect('window-created', (_display, window) => this._watch(window));
+        // Run after extensions like steal-my-focus-window that unminimize on window-demands-attention.
+        this._attentionSignal = global.display.connect_after('window-demands-attention',
+            (_display, window) => this._onDemandsAttention(window));
         for (const actor of global.get_window_actors()) {
             if (actor.meta_window)
                 this._watch(actor.meta_window);
@@ -84,11 +93,41 @@ export class SandboxApps {
         }
     }
 
+    _onDemandsAttention(window) {
+        const info = this._hiddenWindows.get(window);
+        if (!info || this._revealedInstances.has(info.instance) || info.suppressCount >= MAX_ATTENTION_RESUPPRESS)
+            return;
+        const started = this._startHiddenFirstWindow.get(info.instance);
+        if (started !== undefined && GLib.get_monotonic_time() - started > START_HIDDEN_GRACE_US) {
+            this._revealedInstances.add(info.instance);
+            return;
+        }
+        if (!window.minimized && window.can_minimize()) {
+            ++info.suppressCount;
+            this._suppressedAttention.add(window);
+            window.minimize();
+        }
+    }
+
     _watch(window) {
         if (this._windows.has(window))
             return;
         this._windows.set(window, [
-            window.connect('notify::minimized', () => this._schedule()),
+            window.connect('notify::minimized', () => {
+                if (!window.minimized && this._hiddenWindows.has(window)) {
+                    const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                        this._revealChecks.delete(id);
+                        const info = this._hiddenWindows.get(window);
+                        if (this._suppressedAttention.has(window))
+                            this._suppressedAttention.delete(window);
+                        else if (info && !window.minimized)
+                            this._revealedInstances.add(info.instance);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    this._revealChecks.add(id);
+                }
+                this._schedule();
+            }),
             window.connect('unmanaged', () => {
                 this._forget(window);
                 this._schedule();
@@ -152,25 +191,38 @@ export class SandboxApps {
         }
         const apps = this._runningApps(state);
         const activeInstances = new Set(state.running.map(target => target.instance).filter(Boolean));
-        for (const instance of [...this._hiddenInstances]) {
+        for (const instance of [...this._revealedInstances]) {
             if (!activeInstances.has(instance))
-                this._hiddenInstances.delete(instance);
+                this._revealedInstances.delete(instance);
         }
+        for (const instance of [...this._startHiddenFirstWindow.keys()]) {
+            if (!activeInstances.has(instance))
+                this._startHiddenFirstWindow.delete(instance);
+        }
+        const now = GLib.get_monotonic_time();
         for (const [key, {target, windows}] of apps) {
             if (windows.length > 0)
                 this._launching.delete(key);
-            if (target.startHidden && target.instance && !this._hiddenInstances.has(target.instance) && windows.length > 0) {
-                let hidAny = false;
-                for (const window of windows) {
-                    if (window.minimized) {
-                        hidAny = true;
-                    } else if (window.can_minimize()) {
-                        window.minimize();
-                        hidAny = true;
+            if (!target.startHidden || !target.instance ||
+                this._revealedInstances.has(target.instance) || windows.length === 0)
+                continue;
+            let firstAt = this._startHiddenFirstWindow.get(target.instance);
+            if (firstAt !== undefined && now - firstAt > START_HIDDEN_GRACE_US) {
+                this._revealedInstances.add(target.instance);
+                continue;
+            }
+            for (const window of windows) {
+                if (this._hiddenWindows.has(window))
+                    continue;
+                if (window.minimized || window.can_minimize()) {
+                    this._hiddenWindows.set(window, {instance: target.instance, suppressCount: 0});
+                    if (firstAt === undefined) {
+                        firstAt = now;
+                        this._startHiddenFirstWindow.set(target.instance, firstAt);
                     }
+                    if (!window.minimized)
+                        window.minimize();
                 }
-                if (hidAny)
-                    this._hiddenInstances.add(target.instance);
             }
         }
         this._pollActivity(this._runningMonitor === null || apps.size > 0);
@@ -387,7 +439,7 @@ export class SandboxApps {
                 return;
             }
             if (running.target.instance)
-                this._hiddenInstances.add(running.target.instance);
+                this._revealedInstances.add(running.target.instance);
             const {windows} = running;
             if (windows.length === 0) {
                 if (running.target.reopenHidden)
@@ -446,8 +498,12 @@ export class SandboxApps {
         this._runningMonitor?.cancel();
         if (this._idle)
             GLib.Source.remove(this._idle);
+        for (const id of this._revealChecks)
+            GLib.Source.remove(id);
+        this._revealChecks.clear();
         this._pollActivity(false);
         global.display.disconnect(this._createSignal);
+        global.display.disconnect(this._attentionSignal);
         for (const window of this._windows.keys())
             this._forget(window);
         for (const {panel} of this._icons.values())

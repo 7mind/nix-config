@@ -211,6 +211,17 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         if (GLib.getenv('NSLAUNCH_TEST_START_HIDDEN') === 'true') {
             await waitFor(() => win.minimized,
                 'A startHidden app window was not automatically minimized on initial map');
+            // Simulate steal-my-focus-window unminimizing on window-demands-attention right after startup minimize.
+            const smfHandler = global.display.connect('window-demands-attention', (_d, w) => {
+                Main.activateWindow(w);
+            });
+            try {
+                global.display.emit('window-demands-attention', win);
+                await pause(300);
+                check(win.minimized, 'steal-my-focus-window unminimized a startHidden window during startup');
+            } finally {
+                global.display.disconnect(smfHandler);
+            }
         } else {
             win.minimize();
         }
