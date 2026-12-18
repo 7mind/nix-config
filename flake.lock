@@ -144,11 +144,11 @@
     "codegraph": {
       "flake": false,
       "locked": {
-        "lastModified": 1796406253,
-        "narHash": "sha256-+E9j73EAIGc1lTgBDMh9yxJMwMGwgEeJ8+BSmTRZmls=",
+        "lastModified": 1797128863,
+        "narHash": "sha256-sCn47+NWTDAmd5OhfV7C1EVPiVMtFeCPN79K21k7qM4=",
         "owner": "colbymchenry",
         "repo": "codegraph",
-        "rev": "636b6a2cb9c0d7c7db46c4eacabb0e1069208810",
+        "rev": "6b9839fe13e62d8ea2836f49dbd043b0ef05b398",
         "type": "github"
       },
       "original": {
@@ -1118,11 +1118,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1797444238,
-        "narHash": "sha256-tKYmjjL0FbEk5NB5DRerDcF/qZftcUaihW3hveSMKHc=",
+        "lastModified": 1797561854,
+        "narHash": "sha256-TEnu/NXGpxU6wrD9io+b+pKt3uuN5hrdMltoVLZhn/E=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "0a2bcafcc21289da5036385383079db278cb7f8a",
+        "rev": "d425a1b45e341784bf60101308ab71e140dbfbdf",
         "type": "github"
       },
       "original": {
