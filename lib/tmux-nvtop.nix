@@ -2,6 +2,7 @@
   pkgs,
   package,
   sudoPaths,
+  hostAdminPath,
 }:
 
 let
@@ -15,6 +16,12 @@ pkgs.writeShellApplication {
       local -a sudo_paths=(${lib.escapeShellArgs sudoPaths})
       for sudo_path in "''${sudo_paths[@]}"; do
         [[ -x "$sudo_path" ]] || continue
+        ${lib.optionalString (hostAdminPath != null) ''
+          if [[ -x ${lib.escapeShellArg hostAdminPath} ]]; then
+            "$sudo_path" -n -H -u root -- ${lib.escapeShellArg hostAdminPath}
+            return
+          fi
+        ''}
         "$sudo_path" -H -u root -- ${lib.escapeShellArg (lib.getExe package)}
         return
       done

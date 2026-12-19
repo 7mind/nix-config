@@ -41,22 +41,26 @@ let
     exit "$NVTOP_EXIT"
   '';
   nvtop = pkgs.writeShellScriptBin "chosen-nvtop" ''
-    [[ $# == 0 ]] || exit 64
+    if [[ $# != 0 ]]; then
+      [[ $# == 2 && $1 == --config-file && $2 == /root/.config/nvtop/interface.ini && $HOME == /root && ! -v XDG_CONFIG_HOME ]] || exit 64
+    fi
     printf '%s' 'selected NVTOP'
   '';
+  nvtopAdmin = (import ../lib/tmux-nvtop-admin.nix { pkgs = pkgs // { inherit nvtop; }; }).package;
   sudo = pkgs.writeShellScriptBin "sudo" ''
-    [[ $# == 5 && $1 == -H && $2 == -u && $3 == root && $4 == -- ]] || exit 64
+    if [[ $EXPECT_NONINTERACTIVE == 1 ]]; then
+      [[ $1 == -n ]] || exit 64
+      shift
+    fi
+    [[ $# == 5 && $1 == -H && $2 == -u && $3 == root && $4 == -- && $5 == "$EXPECTED_SUDO_TARGET" ]] || exit 64
     [[ $SUDO_DENIED == 0 ]] || exit 1
     exec "$5"
   '';
   notExecutable = toString (pkgs.writeText "not-executable" "");
-  nvtopView = import ../lib/tmux-nvtop.nix {
-    inherit pkgs;
+  nvtopView = hostAdminPath: import ../lib/tmux-nvtop.nix {
+    inherit pkgs hostAdminPath;
     package = nvtop;
-    sudoPaths = [
-      notExecutable
-      (lib.getExe sudo)
-    ];
+    sudoPaths = [ notExecutable (lib.getExe sudo) ];
   };
   fixtures = import ../lib/tmux-status.nix {
     inherit pkgs;
@@ -184,11 +188,17 @@ pkgs.runCommand "tmux-status" { } ''
     [[ ! -e ./gpu-sample ]]
   )
 
-  viewer=${lib.getExe nvtopView}
-  SUDO_DENIED=0 expect 'selected NVTOP' "$viewer"
+  viewer=${lib.getExe (nvtopView notExecutable)}
+  EXPECTED_SUDO_TARGET=${lib.getExe nvtop} SUDO_DENIED=0 expect 'selected NVTOP' "$viewer"
+  viewer_admin=${lib.getExe (nvtopView (lib.getExe nvtopAdmin))}
+  export EXPECTED_SUDO_TARGET=${lib.getExe nvtopAdmin}
+  XDG_CONFIG_HOME="$PWD" SUDO_DENIED=0 EXPECT_NONINTERACTIVE=1 expect 'selected NVTOP' "$viewer_admin"
   status=0
-  denied=$(SUDO_DENIED=1 "$viewer" </dev/null 2>&1) || status=$?
+  denied=$(SUDO_DENIED=1 EXPECT_NONINTERACTIVE=1 "$viewer_admin" </dev/null 2>&1) || status=$?
   [[ $status == 1 && "$denied" == *'NVTOP via sudo failed (exit 1).'* && "$denied" != *'selected NVTOP'* ]]
+  status=0
+  ${lib.getExe nvtopAdmin} --config-file arbitrary || status=$?
+  [[ $status == 64 ]]
 
   disk=${lib.getExe fixtures.diskSpace}
   export HOME='/fixture home' HOME_BLOCKS='30932992 4096' TMP_BLOCKS='1992295 4096'

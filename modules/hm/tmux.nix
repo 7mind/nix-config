@@ -107,6 +107,9 @@ let
       import ../../lib/tmux-nvtop.nix {
         inherit pkgs;
         inherit (cfg.gpu) package;
+        hostAdminPath = if toString cfg.gpu.package == toString defaultNvtop
+          then (import ../../lib/tmux-nvtop-admin.nix { inherit pkgs; }).path
+          else null;
         sudoPaths = [
           "/run/wrappers/bin/sudo"
           "/usr/bin/sudo"

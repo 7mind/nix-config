@@ -67,12 +67,13 @@ to unprivileged sampling. Standalone Intel homes without the host sampler may
 not see utilization from workloads running as other users.
 
 Click the icon to open NVTOP as root in a tmux window; click it again to close
-that window. It always uses the host's `sudo` (with a prompt in the window if
-required). The feature adds no sudoers rules and never falls back to running
-NVTOP without sudo. The default package uses Nixpkgs NVTOP with a lookup for
-Ubuntu's host NVML library. Override `smind.hm.tmux.gpu.package` in Home Manager
-to select a different NVTOP package that supports the host's driver and is
-trusted to run as root. Reload the tmux config after switching Home Manager.
+that window. On NixOS, `smind.security.sudo.nvtop-wheel = true;` allows `wheel`
+members to open the system NVTOP without prompting. This authorizes only the
+fixed host helper with no arguments, not arbitrary commands. Elsewhere, the
+click uses the host's normal authenticated sudo. Overriding
+`smind.hm.tmux.gpu.package` also uses authenticated sudo, not the passwordless
+helper. The default package supports Ubuntu's host NVML library. Reload the
+tmux config after switching Home Manager.
 
 ## Switching from any working directory
 
