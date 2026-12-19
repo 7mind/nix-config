@@ -18,9 +18,12 @@ let
   };
   home = build { modules = [ profile ]; username = "alex"; inherit host; };
   config = home.value.config;
-  nvidiaHome = settings: (home.value.extendModules {
-    modules = [ { smind.hm.globals.hw.nvidia.enable = true; } settings ];
-  }).config;
+  gpuEnabled = hardware: settings: (home.value.extendModules {
+    modules = [ { smind.hm.globals.hw = hardware; } settings ];
+  }).config.smind.hm.tmux.gpu.enable;
+  nvidia.nvidia.enable = true;
+  amd.amd.gpu.enable = true;
+  intel.intel.gpu.enable = true;
   # Integrated hosts consume only .modules: no standalone inputs, self, or
   # architecture may be forced merely to select and apply those modules.
   lazy = globals.make-home-from-modules {
@@ -45,11 +48,11 @@ assert lib.assertMsg (builtins.length home.modules == 2 && builtins.length legac
 # BG @specified: evaluate real Home Manager configuration, context, and assertions.
 assert lib.assertMsg (config.home.username == "alex" && config.home.homeDirectory == "/srv/homes/alex" && !config.smind.hm.globals.isDesktop) "Explicit modules must receive the supplied host context";
 assert lib.assertMsg (config.home.sessionVariables.EXTERNAL_PROFILE == "explicit") "Explicit profile modules must be evaluated";
-assert lib.assertMsg (!config.smind.hm.tmux.gpu.enable && (nvidiaHome { }).smind.hm.tmux.gpu.enable)
-  "The GPU indicator must default to on only when NVIDIA support is declared";
-assert lib.assertMsg (!(nvidiaHome { smind.hm.globals.isLaptop = true; }).smind.hm.tmux.gpu.enable)
+assert lib.assertMsg (!config.smind.hm.tmux.gpu.enable && lib.all (hardware: gpuEnabled hardware { }) [ nvidia amd intel (nvidia // amd // intel) ])
+  "The GPU indicator must default to on when NVIDIA, AMD, or Intel graphics are declared";
+assert lib.assertMsg (!(gpuEnabled (nvidia // amd // intel) { smind.hm.globals.isLaptop = true; }))
   "The GPU indicator must remain opt-in on laptops";
-assert lib.assertMsg (!(nvidiaHome { smind.hm.tmux.gpu.enable = false; }).smind.hm.tmux.gpu.enable)
+assert lib.assertMsg (!(gpuEnabled nvidia { smind.hm.tmux.gpu.enable = false; }))
   "An explicit opt-out must override the GPU indicator default";
 assert lib.assertMsg (builtins.filter (a: !a.assertion) config.assertions == [ ]) "Explicit-module configuration must pass assertions";
 assert lib.assertMsg ((builtins.head lazy.modules).home.sessionVariables.EXTERNAL_PROFILE == "lazy" && (builtins.elemAt lazy.modules 1).home.homeDirectory == "/srv/homes/alex") "Integrated modules must not force standalone evaluation";

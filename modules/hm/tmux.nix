@@ -78,10 +78,13 @@ let
   };
   gpuEnabled = isLinux && cfg.gpu.enable;
   gpuStatusMinWidth = 112;
-  gpuUsage = mkGpuUsage [
-    "/run/current-system/sw/bin/nvidia-smi"
-    "/usr/bin/nvidia-smi"
-  ];
+  gpuUsage = mkGpuUsage {
+    nvtop = defaultNvtop;
+    nvidiaSmiPaths = [
+      "/run/current-system/sw/bin/nvidia-smi"
+      "/usr/bin/nvidia-smi"
+    ];
+  };
   gpuStatus = lib.optionalString gpuEnabled "#{?#{e|<|:#{client_width},${toString gpuStatusMinWidth}},, | #[range=control|4]󰢮 #{@_smind_gpu_usage}#[norange]}";
   statusIntervalSeconds = 5;
   statusSampler = mkStatusSampler {
@@ -117,9 +120,9 @@ in
   options.smind.hm.tmux = {
     enable = lib.mkEnableOption "tmux with custom configuration";
     gpu = {
-      enable = lib.mkEnableOption "the tmux GPU load indicator for NVIDIA on Linux" // {
-        default = isLinux && host.hw.nvidia.enable && !host.isLaptop;
-        defaultText = lib.literalMD "Enabled on Linux hosts that declare NVIDIA support and are not laptops";
+      enable = lib.mkEnableOption "the tmux GPU load indicator on Linux" // {
+        default = isLinux && !host.isLaptop && (host.hw.nvidia.enable || host.hw.amd.gpu.enable || host.hw.intel.gpu.enable);
+        defaultText = lib.literalMD "Enabled on non-laptop Linux hosts that declare NVIDIA, AMD, or Intel GPU support";
       };
       package = lib.mkOption {
         type = lib.types.package;

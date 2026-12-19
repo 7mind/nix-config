@@ -69,33 +69,45 @@ rec {
   };
 
   mkGpuUsage =
-    nvidiaSmiPaths:
+    { nvtop, nvidiaSmiPaths }:
     pkgs.writeShellApplication {
       name = "tmux-gpu-usage";
       runtimeInputs = [
         pkgs.coreutils
         pkgs.gawk
+        pkgs.jq
       ];
       text = ''
         export LC_ALL=C
-        sample=
-        nvidia_smi_paths=(${pkgs.lib.escapeShellArgs nvidiaSmiPaths})
-        for nvidia_smi in "''${nvidia_smi_paths[@]}"; do
-          [[ -x "$nvidia_smi" ]] || continue
-          if ! sample=$(timeout --kill-after=1s 2s "$nvidia_smi" \
-            --query-gpu=utilization.gpu --format=csv,noheader,nounits) 2>/dev/null; then
-            sample=
+        sample_nvtop() {
+          local snapshot
+          if snapshot=$(timeout --kill-after=1s 2s ${pkgs.lib.getExe nvtop} --snapshot 2>/dev/null); then
+            jq -rs '
+              select(length == 1) | .[0] | arrays | .[] | objects | .gpu_util
+              | strings | select(test("^[0-9]{1,3}%$")) | rtrimstr("%")
+            ' <<< "$snapshot" 2>/dev/null || true
           fi
-          break
-        done
-        awk '
+        }
+        sample_nvidia() {
+          local nvidia_smi sample
+          local -a paths=(${pkgs.lib.escapeShellArgs nvidiaSmiPaths})
+          for nvidia_smi in "''${paths[@]}"; do
+            [[ -x "$nvidia_smi" ]] || continue
+            if sample=$(timeout --kill-after=1s 2s "$nvidia_smi" \
+              --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); then
+              printf '%s\n' "$sample"
+              return
+            fi
+          done
+        }
+        { sample_nvtop; sample_nvidia; } | awk '
           NF == 1 && $1 ~ /^[0-9]{1,3}$/ && $1 <= 100 {
             value = $1 + 0
             if (!seen || value > peak) peak = value
             seen = 1
           }
           END { printf "%4s", seen ? sprintf("%d%%", peak) : "--" }
-        ' <<< "$sample"
+        '
       '';
     };
 

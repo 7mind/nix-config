@@ -32,6 +32,11 @@ let
     printf '%s\n' "$GPU_SAMPLE"
     exit "$GPU_EXIT"
   '';
+  nvtopSnapshot = pkgs.writeShellScriptBin "nvtop" ''
+    [[ $# == 1 && $1 == --snapshot ]] || exit 64
+    printf '%s\n' "$NVTOP_SAMPLE"
+    exit "$NVTOP_EXIT"
+  '';
   nvtop = pkgs.writeShellScriptBin "chosen-nvtop" ''
     [[ $# == 0 ]] || exit 64
     printf '%s' 'selected NVTOP'
@@ -112,20 +117,26 @@ pkgs.runCommand "tmux-status" { } ''
 
   gpu=${
     lib.getExe (
-      fixtures.mkGpuUsage [
-        notExecutable
-        (lib.getExe nvidiaSmi)
-      ]
+      fixtures.mkGpuUsage {
+        nvtop = nvtopSnapshot;
+        nvidiaSmiPaths = [ notExecutable (lib.getExe nvidiaSmi) ];
+      }
     )
   }
-  export GPU_EXIT=0 GPU_HANG=0
+  export GPU_EXIT=0 GPU_HANG=0 NVTOP_EXIT=0 NVTOP_SAMPLE='[]' GPU_SAMPLE='N/A'
   GPU_SAMPLE=$' 72\n0\nN/A\n42\n101\n100 4' expect ' 72%' "$gpu"
   GPU_SAMPLE=$'2\n100' expect '100%' "$gpu"
   GPU_SAMPLE=0 expect '  0%' "$gpu"
   GPU_SAMPLE=$'N/A\n1000\n-1\n1.5\n40%' expect '  --' "$gpu"
   GPU_SAMPLE=99 GPU_EXIT=1 expect '  --' "$gpu"
   GPU_SAMPLE=99 GPU_HANG=1 expect '  --' "$gpu"
-  expect '  --' ${lib.getExe (fixtures.mkGpuUsage [ notExecutable ])}
+  expect '  --' ${lib.getExe (fixtures.mkGpuUsage { nvtop = nvtopSnapshot; nvidiaSmiPaths = [ notExecutable ]; })}
+  NVTOP_SAMPLE='[{"device_name":"Intel Arc","gpu_util":"37%"},{"device_name":"AMD Radeon","gpu_util":"58%"},{"gpu_util":null}]' GPU_SAMPLE=23 expect ' 58%' "$gpu"
+  NVTOP_SAMPLE='[{"device_name":"AMD Radeon","gpu_util":"58%"}]' GPU_SAMPLE=87 expect ' 87%' "$gpu"
+  NVTOP_SAMPLE='[{"gpu_util":"0%"}]' expect '  0%' "$gpu"
+  NVTOP_SAMPLE='[{"gpu_util":"41%"},{"gpu_util":"120%"}]' GPU_SAMPLE=99 GPU_EXIT=1 expect ' 41%' "$gpu"
+  NVTOP_SAMPLE='not JSON' GPU_SAMPLE=33 expect ' 33%' "$gpu"
+  NVTOP_SAMPLE='[{"gpu_util":"97%"}]' NVTOP_EXIT=1 GPU_SAMPLE=33 expect ' 33%' "$gpu"
 
   viewer=${lib.getExe nvtopView}
   SUDO_DENIED=0 expect 'selected NVTOP' "$viewer"
