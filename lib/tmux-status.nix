@@ -68,8 +68,14 @@ rec {
     '';
   };
 
+  gpuSampleDirectory = "smind-gpu-usage";
+  gpuSampleFile = "/run/${gpuSampleDirectory}/peak";
+  gpuSampleIntervalSeconds = 5;
+  gpuProbeMaxKiB = 1024;
+  gpuNvidiaSmiPaths = [ "/run/current-system/sw/bin/nvidia-smi" "/usr/bin/nvidia-smi" ];
+
   mkGpuUsage =
-    { nvtop, nvidiaSmiPaths }:
+    { nvtop, nvidiaSmiPaths, sampleFile, drmDirectory }:
     pkgs.writeShellApplication {
       name = "tmux-gpu-usage";
       runtimeInputs = [
@@ -79,28 +85,68 @@ rec {
       ];
       text = ''
         export LC_ALL=C
+        ${pkgs.lib.optionalString (sampleFile != null) ''
+          read_cache() {
+            local stamp cached
+            stamp=$(stat -Lc %Y -- /dev/fd/0) || return 1
+            (( stamp <= EPOCHSECONDS && EPOCHSECONDS - stamp <= ${toString (3 * gpuSampleIntervalSeconds)} )) || return 1
+            # Success from read means a NUL delimiter, not a complete record at EOF.
+            if IFS= read -r -d "" cached; then return 1; fi
+            [[ $cached == *$'\n' ]] || return 1
+            cached=''${cached%$'\n'}
+            [[ $cached =~ ^[[:blank:]]*([0-9]{1,3})%$ ]] || return 1
+            (( 10#''${BASH_REMATCH[1]} <= 100 )) || return 1
+            printf '%4s' "''${BASH_REMATCH[1]}%"
+          }
+          if { read_cache < ${pkgs.lib.escapeShellArg sampleFile}; } 2>/dev/null; then
+            exit 0
+          fi
+        ''}
+        if ! scratch=$(mktemp -d 2>/dev/null); then
+          printf '%4s' --
+          exit 0
+        fi
+        trap 'rm -rf -- "$scratch"' EXIT
+        probe() {
+          # Use a new inode so a stalled probe cannot hold the pipe or write a later sample.
+          rm -f -- "$scratch/probe" || return 1
+          (
+            ulimit -f ${toString gpuProbeMaxKiB} || exit 1
+            exec timeout --kill-after=1s 2s "$@"
+          ) > "$scratch/probe" 2>/dev/null &&
+            (( $(stat -Lc %s -- "$scratch/probe") < ${toString (gpuProbeMaxKiB * 1024)} ))
+        }
         sample_nvtop() {
-          local snapshot
-          if snapshot=$(timeout --kill-after=1s 2s ${pkgs.lib.getExe nvtop} --snapshot 2>/dev/null); then
+          if probe ${pkgs.lib.getExe nvtop} --snapshot; then
             jq -rs '
               select(length == 1) | .[0] | arrays | .[] | objects | .gpu_util
               | strings | select(test("^[0-9]{1,3}%$")) | rtrimstr("%")
-            ' <<< "$snapshot" 2>/dev/null || true
+            ' "$scratch/probe" 2>/dev/null || true
           fi
         }
         sample_nvidia() {
-          local nvidia_smi sample
+          local nvidia_smi
           local -a paths=(${pkgs.lib.escapeShellArgs nvidiaSmiPaths})
           for nvidia_smi in "''${paths[@]}"; do
             [[ -x "$nvidia_smi" ]] || continue
-            if sample=$(timeout --kill-after=1s 2s "$nvidia_smi" \
-              --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); then
-              printf '%s\n' "$sample"
+            if probe "$nvidia_smi" --query-gpu=utilization.gpu --format=csv,noheader,nounits; then
+              cat -- "$scratch/probe"
+              printf '\n'
               return
             fi
           done
         }
-        { sample_nvtop; sample_nvidia; } | awk '
+        sample_amdgpu() {
+          local sensor
+          for sensor in ${pkgs.lib.escapeShellArg drmDirectory}/card[0-9]*/device/gpu_busy_percent; do
+            [[ -f "$sensor" ]] || continue
+            if probe cat -- "$sensor"; then
+              cat -- "$scratch/probe"
+              printf '\n'
+            fi
+          done
+        }
+        { sample_nvtop; sample_nvidia; sample_amdgpu; } | awk '
           NF == 1 && $1 ~ /^[0-9]{1,3}$/ && $1 <= 100 {
             value = $1 + 0
             if (!seen || value > peak) peak = value
@@ -110,6 +156,26 @@ rec {
         '
       '';
     };
+
+  mkGpuUsagePublisher = gpuUsage: pkgs.writeShellApplication {
+    name = "publish-gpu-usage";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      [[ $# == 1 ]] || exit 64
+      umask 022
+      while true; do
+        # Keep process details inside the GPU probe; publish only one percentage.
+        sample=$(${pkgs.lib.getExe gpuUsage})
+        if [[ $sample =~ ^[[:blank:]]*([0-9]{1,3})%$ ]] && (( 10#''${BASH_REMATCH[1]} <= 100 )); then
+          printf '%s\n' "$sample" > "$1.new"
+          mv -fT -- "$1.new" "$1"
+        else
+          rm -f -- "$1"
+        fi
+        sleep ${toString gpuSampleIntervalSeconds}
+      done
+    '';
+  };
 
   mkStatusSampler =
     { gpuUsage, intervalSeconds }:
@@ -154,7 +220,7 @@ rec {
           network=$(${pkgs.lib.getExe networkTraffic} 9>&-)
           disk=$(${pkgs.lib.getExe diskSpace} 9>&-)
         ${pkgs.lib.optionalString (gpuUsage != null) ''
-          gpu=$(${pkgs.lib.getExe gpuUsage} 9>&-)
+          gpu=$(${pkgs.lib.getExe gpuUsage} 9>&-) || gpu='  --'
         ''}
 
           server_matches || exit 0

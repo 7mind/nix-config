@@ -57,10 +57,14 @@ Intel GPU support, except laptops. Set `smind.hm.tmux.gpu.enable` to override
 that default, including on standalone Linux homes without a hardware declaration.
 
 At 112 columns or more, the graphics-card icon shows the highest valid GPU
-utilization across NVTOP and the host's `nvidia-smi` (when available). Missing
-readings are skipped; `--` means no GPU reported utilization. Polling is
-unprivileged and may wake a suspended GPU. Some drivers, notably Intel, may
-need access to other users' GPU process counters to report utilization.
+utilization across NVTOP, `nvidia-smi`, and AMD's `gpu_busy_percent` counter.
+Missing
+readings are skipped; `--` means no GPU reported utilization. Polling may
+wake a suspended GPU. On NixOS hosts with `smind.hw.intel.gpu.enable`, a
+host sampler reads GPU counters and publishes only the aggregate percentage.
+tmux reads that value without sudo; when it is missing or stale, it falls back
+to unprivileged sampling. Standalone Intel homes without the host sampler may
+not see utilization from workloads running as other users.
 
 Click the icon to open NVTOP as root in a tmux window; click it again to close
 that window. It always uses the host's `sudo` (with a prompt in the window if

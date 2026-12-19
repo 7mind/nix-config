@@ -29,11 +29,14 @@ let
       trap "" TERM
       ${lib.getExe' pkgs.coreutils "sleep"} 6
     fi
-    printf '%s\n' "$GPU_SAMPLE"
+    printf '%s' "$GPU_SAMPLE"
     exit "$GPU_EXIT"
   '';
   nvtopSnapshot = pkgs.writeShellScriptBin "nvtop" ''
     [[ $# == 1 && $1 == --snapshot ]] || exit 64
+    if [[ $NVTOP_FLOOD == 1 ]]; then
+      ${lib.getExe' pkgs.coreutils "head"} -c 2097152 /dev/zero || exit 1
+    fi
     printf '%s\n' "$NVTOP_SAMPLE"
     exit "$NVTOP_EXIT"
   '';
@@ -92,6 +95,13 @@ let
   samplerNext = sampler.overrideAttrs (_: {
     name = "tmux-status-sampler-next";
   });
+  gpuProbe = sampleFile: fixtures.mkGpuUsage {
+    nvtop = nvtopSnapshot;
+    nvidiaSmiPaths = [ notExecutable (lib.getExe nvidiaSmi) ];
+    inherit sampleFile;
+    drmDirectory = "./drm";
+  };
+  gpuPublisher = fixtures.mkGpuUsagePublisher (gpuProbe null);
 in
 pkgs.runCommand "tmux-status" { } ''
   expect() {
@@ -115,14 +125,7 @@ pkgs.runCommand "tmux-status" { } ''
   NET_SAMPLE=$'0 0\n1 1' expect '↓   ? ↑   ?' "$network"
   NET_SAMPLE='0 0' NET_EXIT=1 expect '↓   ? ↑   ?' "$network"
 
-  gpu=${
-    lib.getExe (
-      fixtures.mkGpuUsage {
-        nvtop = nvtopSnapshot;
-        nvidiaSmiPaths = [ notExecutable (lib.getExe nvidiaSmi) ];
-      }
-    )
-  }
+  gpu=${lib.getExe (gpuProbe null)}
   export GPU_EXIT=0 GPU_HANG=0 NVTOP_EXIT=0 NVTOP_SAMPLE='[]' GPU_SAMPLE='N/A'
   GPU_SAMPLE=$' 72\n0\nN/A\n42\n101\n100 4' expect ' 72%' "$gpu"
   GPU_SAMPLE=$'2\n100' expect '100%' "$gpu"
@@ -130,13 +133,56 @@ pkgs.runCommand "tmux-status" { } ''
   GPU_SAMPLE=$'N/A\n1000\n-1\n1.5\n40%' expect '  --' "$gpu"
   GPU_SAMPLE=99 GPU_EXIT=1 expect '  --' "$gpu"
   GPU_SAMPLE=99 GPU_HANG=1 expect '  --' "$gpu"
-  expect '  --' ${lib.getExe (fixtures.mkGpuUsage { nvtop = nvtopSnapshot; nvidiaSmiPaths = [ notExecutable ]; })}
+  expect '  --' ${lib.getExe (fixtures.mkGpuUsage { nvtop = nvtopSnapshot; nvidiaSmiPaths = [ notExecutable ]; sampleFile = null; drmDirectory = "./drm"; })}
   NVTOP_SAMPLE='[{"device_name":"Intel Arc","gpu_util":"37%"},{"device_name":"AMD Radeon","gpu_util":"58%"},{"gpu_util":null}]' GPU_SAMPLE=23 expect ' 58%' "$gpu"
   NVTOP_SAMPLE='[{"device_name":"AMD Radeon","gpu_util":"58%"}]' GPU_SAMPLE=87 expect ' 87%' "$gpu"
   NVTOP_SAMPLE='[{"gpu_util":"0%"}]' expect '  0%' "$gpu"
   NVTOP_SAMPLE='[{"gpu_util":"41%"},{"gpu_util":"120%"}]' GPU_SAMPLE=99 GPU_EXIT=1 expect ' 41%' "$gpu"
   NVTOP_SAMPLE='not JSON' GPU_SAMPLE=33 expect ' 33%' "$gpu"
   NVTOP_SAMPLE='[{"gpu_util":"97%"}]' NVTOP_EXIT=1 GPU_SAMPLE=33 expect ' 33%' "$gpu"
+  NVTOP_FLOOD=1 GPU_SAMPLE=34 expect ' 34%' "$gpu"
+  mkdir -p drm/card0/device drm/card2/device
+  printf '%s\n' 62 > drm/card0/device/gpu_busy_percent
+  printf '%s\n' 103 > drm/card2/device/gpu_busy_percent
+  expect ' 62%' "$gpu"
+  GPU_SAMPLE=71 NVTOP_SAMPLE='[{"gpu_util":"81%"}]' expect ' 81%' "$gpu"
+  GPU_SAMPLE=87 expect ' 87%' "$gpu"
+  TMPDIR="$PWD/missing-temp" expect '  --' "$gpu"
+  rm -r drm
+
+  cached_gpu=${lib.getExe (gpuProbe "./gpu-sample")}
+  (
+    NVTOP_SAMPLE='[{"gpu_util":"86%","processes":[{"command":"do not publish"}]}]' \
+      ${lib.getExe gpuPublisher} ./gpu-sample &
+    publisher=$!
+    trap 'kill "$publisher" 2>/dev/null || true; wait "$publisher" 2>/dev/null || true' EXIT
+    for _ in {1..50}; do
+      [[ -f ./gpu-sample ]] && break
+      sleep 0.1
+    done
+    expect ' 86%' "$cached_gpu"
+    [[ $(<./gpu-sample) == ' 86%' ]]
+  )
+  touch -d @1 ./gpu-sample
+  NVTOP_SAMPLE='[{"gpu_util":"21%"}]' expect ' 21%' "$cached_gpu"
+  printf '%s\n' '--' > ./gpu-sample
+  GPU_SAMPLE=33 expect ' 33%' "$cached_gpu"
+  printf '%s\n' '235%' > ./gpu-sample
+  GPU_SAMPLE=47 expect ' 47%' "$cached_gpu"
+  printf '%s\n' ' 86%' 'extra record' > ./gpu-sample
+  GPU_SAMPLE=48 expect ' 48%' "$cached_gpu"
+  printf ' 86%%\0\n' > ./gpu-sample
+  GPU_SAMPLE=49 expect ' 49%' "$cached_gpu"
+  (
+    ${lib.getExe gpuPublisher} ./gpu-sample &
+    publisher=$!
+    trap 'kill "$publisher" 2>/dev/null || true; wait "$publisher" 2>/dev/null || true' EXIT
+    for _ in {1..50}; do
+      [[ ! -e ./gpu-sample ]] && break
+      sleep 0.1
+    done
+    [[ ! -e ./gpu-sample ]]
+  )
 
   viewer=${lib.getExe nvtopView}
   SUDO_DENIED=0 expect 'selected NVTOP' "$viewer"

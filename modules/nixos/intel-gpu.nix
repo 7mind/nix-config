@@ -2,6 +2,17 @@
 
 let
   cfg = config.smind.hw.intel.gpu;
+  inherit (import ../../lib/tmux-status.nix {
+    inherit pkgs;
+    inherit (pkgs) coreutils;
+    fastfetch = pkgs.fastfetch-minimal;
+  }) gpuSampleDirectory gpuSampleFile gpuNvidiaSmiPaths mkGpuUsage mkGpuUsagePublisher;
+  gpuUsagePublisher = mkGpuUsagePublisher (mkGpuUsage {
+    nvtop = pkgs.nvtop;
+    nvidiaSmiPaths = gpuNvidiaSmiPaths;
+    sampleFile = null;
+    drmDirectory = "/sys/class/drm";
+  });
 
   # Script: bring SR-IOV VFs up. Iterates over all PCI devices bound to the
   # xe driver and writes numVfs to sriov_numvfs (clamped to sriov_totalvfs).
@@ -208,6 +219,27 @@ in
         clinfo
         level-zero
       ];
+
+      # Intel utilization reads DRM fdinfo for workloads owned by other users.
+      systemd.services.smind-gpu-usage = {
+        description = "Publish aggregate GPU utilization for local status indicators";
+        wantedBy = [ "multi-user.target" ];
+        environment.TMPDIR = "/run/${gpuSampleDirectory}";
+        serviceConfig = {
+          ExecStart = "${lib.getExe gpuUsagePublisher} ${lib.escapeShellArg gpuSampleFile}";
+          RuntimeDirectory = gpuSampleDirectory;
+          Restart = "on-failure";
+          RestartSec = 5;
+          CapabilityBoundingSet = [ "CAP_DAC_READ_SEARCH" "CAP_SYS_PTRACE" "CAP_PERFMON" ];
+          NoNewPrivileges = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+        };
+      };
 
       # Userspace tooling for IPEX/PyTorch finds Level Zero through
       # /run/opengl-driver/lib via NixOS' addOpenGLRunpath; no LD_LIBRARY_PATH

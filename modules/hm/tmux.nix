@@ -8,7 +8,7 @@ let
     inherit pkgs;
     fastfetch = pkgs.fastfetch-minimal;
     inherit (pkgs) coreutils;
-  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace mkGpuUsage mkStatusSampler;
+  }) cpuUsageConfig memoryUsageConfig networkTraffic diskSpace gpuSampleFile gpuNvidiaSmiPaths mkGpuUsage mkStatusSampler;
   bandwhichWrapper = "/run/wrappers/bin/bandwhich";
   toggleStatusWindow = { name, command }: pkgs.writeShellApplication {
     name = "tmux-toggle-${name}";
@@ -80,10 +80,9 @@ let
   gpuStatusMinWidth = 112;
   gpuUsage = mkGpuUsage {
     nvtop = defaultNvtop;
-    nvidiaSmiPaths = [
-      "/run/current-system/sw/bin/nvidia-smi"
-      "/usr/bin/nvidia-smi"
-    ];
+    nvidiaSmiPaths = gpuNvidiaSmiPaths;
+    sampleFile = gpuSampleFile;
+    drmDirectory = "/sys/class/drm";
   };
   gpuStatus = lib.optionalString gpuEnabled "#{?#{e|<|:#{client_width},${toString gpuStatusMinWidth}},, | #[range=control|4]󰢮 #{@_smind_gpu_usage}#[norange]}";
   statusIntervalSeconds = 5;
