@@ -1,0 +1,653 @@
+#!/usr/bin/env -S python3 -IBS
+"""GNOME Shell 51.1 on NixOS: inspect the GJS / GSettings deadlock.
+
+Maintenance guide for the next operator or agent
+================================================
+Inspection is the default. LLDB briefly stops Shell, but inspection does
+not step threads or write memory. A responsive pointer and a frozen clock
+are not a diagnosis. Confirm both stacks and the shared locks.
+
+DANGER: forced recovery changes process memory and thread execution.
+It can crash the compositor, lose every Wayland window, or leave Shell in
+an inconsistent state. There is NO reliable rollback, even on interruption.
+The script does not restart Shell. Consider recovery only as a last resort
+when the operator accepts losing the session. Never retry automatically.
+
+Use and interpretation
+----------------------
+Run as the desktop user, not root. Get explicit approval for each
+privileged attachment. Old PIDs, process start ticks and previous
+approvals are not reusable. Review the script before running it: the LLDB
+interpreter executes this file with elevated privileges. The digest checks
+that the debugger reads the same bytes as the launcher, not that those
+bytes are trustworthy.
+
+    gnome-shell-unfreeze --help
+    gnome-shell-unfreeze
+
+With no PID, busctl asks the user bus at /run/user/UID/bus for the owner
+of org.gnome.Shell. The broker answers, so Shell itself need not respond.
+No service is started and no process name is guessed. If the bus or name
+is unavailable, stop or supply a separately verified PID as a positional
+argument. The explicit PID skips discovery, not validation.
+
+The second command uses sudo -n and the pinned LLDB. The launcher checks
+process ownership, executable, user service, mapped libraries, start time,
+worker identity and debugger state. The privileged side checks identity
+again around the attach. Inspection runs while stopped; an ordinary detach
+is requested in finally. The launcher rechecks identity and thread status.
+If detach cannot be verified, report that first. Do not retry blindly.
+
+The inspection prints PID:START, using the process start tick from Linux
+/proc/PID/stat, not clock time or the worker's start tick. This identifies
+the target; it is not authorization. Inspection intentionally refuses any
+overlap after reporting the counts. A failed read is not a zero count.
+
+Only an explicitly authorized last-resort attempt uses both --force and
+--recover PID:START. The positional PID remains optional; the confirmation
+must match the independently resolved process. Either flag alone is an
+error. The pair selects the exact four-of-six procedure described
+below. It does not relax identity, build, stack, lock, queue or callback
+checks. A fresh check must match the rehearsed state while Shell is stopped.
+A clean inspection with zero overlaps is NOT eligible for that procedure.
+
+LLDB batch mode can hide Python exceptions and still exit zero. Preserve
+both the error marker and the mode-specific success marker. An ordinary
+detach can resume even a partially changed process. If a handoff started
+but did not finish, assume state may be inconsistent, even if detached.
+A completed handoff does not establish that the desktop works. Verify the
+same windows respond and save important work immediately.
+
+What is stuck
+-------------
+The main thread holds the GJS toggle queue lock while SpiderMonkey sweeps
+weak wrappers. Releasing a GSettings object enters
+g_settings_backend_watch_weak_notify, which needs the backend mutex.
+The dconf worker holds that mutex in g_settings_backend_dispatch_signal.
+While walking the watches, g_weak_ref_get can trigger a GObject toggle
+notification. The worker spins in ToggleQueue::lock waiting for the main
+thread. The ordinary session bus can still answer while Shell cannot.
+The worker is inside Shell, not the separate dconf service.
+
+How to read the counts
+----------------------
+The release cursor has already advanced past the object being destroyed.
+Pending objects are the later wrappers, matched by native object identity
+against the worker's current and subsequent watches. The active callback
+is also checked against the entire release list. Repeated watches do not
+multiply the object count. Already queued counts distinct wrappers in the
+GJS queue before any handoff, not the notifications the worker might add.
+
+For overlapping objects only, toggle and non-toggle count wrappers by the
+GJS m_uses_toggle_ref flag. Single-reference counts native GObjects whose
+observed reference count is one. Single-reference toggles are the intersection,
+not another group to add. Never infer the flag from the reference count:
+both kinds of wrapper had a count of one in the original case. The optional
+g_object_remove_toggle_ref frame refers only to the current release.
+
+When a toggle reference is the last reference, taking a new strong reference
+can queue a request to keep the JS wrapper alive (a toggle-up). This can race
+with release of that wrapper. GJS has a fatal branch for a pending up without
+a matching down at disassociation. The counts are a snapshot, not a
+prediction of event order. Even zero toggles must not waive the inspection
+refusal when objects overlap.
+
+Evidence and limits
+-------------------
+The original live inspection found 1,331 pending objects, 280 remaining
+watches, six overlaps, and an empty queue. A separate read-only diagnostic
+found four toggle and two non-toggle objects, all six with a single reference.
+These observations set the narrow eligibility limits for forced recovery,
+not defaults for missing measurements. One authorized live recovery with
+an explicit PID restored the same Shell process's D-Bus response and stopped
+the worker's CPU spin. Window survival and long-term stability were not
+independently verified. Never reuse that incident's process identity.
+
+In disposable GJS processes, a no-overlap control and a six-overlap case
+without toggles recovered and delivered both settings changes to surviving
+listeners. With two or six toggles out of six, the debugger stopped at the
+fatal branch before abort. A later four-of-six control with the same counts
+as the original session also reached the fatal branch. None of these trials
+ran inside GNOME Shell. Matching counts do not establish matching object
+lifetimes or thread schedules.
+
+Four-of-six procedure and disposable rehearsals
+-----------------------------------------------
+The ordinary rehearsal entry point requires a disposable sandbox. Only the
+paired flags select a separate live entry, using the same tested handoff:
+while the collector is held, omit only the four toggle-up callbacks for
+wrappers already in the pending release set. Do not drop the settings
+change, the worker's entire dispatch or callbacks for surviving wrappers.
+This is an experiment, not a fix for GJS. The fixture cannot establish that
+other native owners in a desktop would never need a skipped notification.
+
+The harness launches its own gjs-console or a headless test Shell under
+asynchronous LLDB in unprivileged bwrap with a private PID namespace,
+bus and dconf database, no external network or host runtime directory, a
+read-only Nix store and RAM-only scratch. It installs a stop at the fatal branch before the trial.
+Use 1,325 extra collectible objects and seven transient settings wrappers
+(four connected). Standalone GJS used 273 surviving listeners. In Shell,
+measure the existing watches before choosing the synthetic listener count.
+Only accept runs stopped at the exact deadlock with the expected counts.
+The current release is not one of the six remaining overlaps. Discard the
+child at an unexpected stop, never resume it to see what happens.
+
+The prototype passed twice. The packaged alternative then passed five
+matching trials: all 273 surviving listeners received both changes exactly
+once, collection continued for 60 more rounds and each child exited normally.
+A run with only three toggle references was refused before handoff, as were
+a zero-toggle fixture and a run without the fatal-branch stop. Refusals are
+not successful recoveries. Always verify delivery per listener, not just a
+heartbeat or an empty queue. These tests do not rule out delayed failures.
+The temporary harness is not bundled. The script does not launch a fixture.
+
+Three matching GNOME Shell 51.1 trials passed using a synthetic extension,
+a software-rendered virtual display and one GTK Wayland client. Shell's
+version query timed out while frozen and answered again after the handoff.
+The same window kept its stable sequence, changed title and completed a
+Wayland round trip. All 136 synthetic listeners received both changes once,
+and 60 more garbage collections completed. The third trial detached LLDB
+before checking the window and second notification. This did not test a
+GPU-backed desktop, the user's extensions, multiple applications, or the
+privileged live attachment path.
+
+LLDB rejected a stopped detach. In a separate test, a queued stop signal
+followed by normal detach let a counter keep advancing. The breakpoint on
+the fatal path is a diagnostic tripwire, not protection against a crash.
+
+Maintaining the build-specific checks
+-------------------------------------
+The x86-64 register assignments, frame slots, spin-loop range, container
+layouts and field offsets are properties of the pinned binaries, not stable
+APIs. A matching version string is insufficient. Revalidate against the
+actual binaries and matching sources after any rebuild. In particular,
+check ObjectInstance::release_native_object for the wrapper flag and native
+refcount access, remove_wrapped_gobjects_if for the cursor, and the GIO
+watch walk for the target and next fields. Keep reads bounded. Do not dump
+object contents, addresses, application data or full process memory.
+
+Use synthetic inputs first. Vary toggle flags and reference counts separately,
+include duplicate watches and invalid identities, and verify refusals as well
+as counts. Any real rehearsal needs separate approval and a disposable
+process, private bus, private settings and no access to the user's session.
+Never treat this document as permission to run a command.
+
+Upstream issue: https://gitlab.gnome.org/GNOME/gjs/-/work_items/696
+Related proposal (closed, not merged): https://gitlab.gnome.org/GNOME/gjs/-/merge_requests/1134
+"""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import time
+from typing import NamedTuple
+
+
+STORE = Path('/nix/store')
+LLDB = STORE / 'zkdgzy159gisq9jxkgzjx9q4spray4w4-lldb-21.1.8/bin/lldb'
+SHELL = STORE / 'vqnmrcl44r255p7wkggi4j2fzi4c7zys-gnome-shell-51.1/bin/.gnome-shell-wrapped'
+GJS = STORE / 'sq8g5ak8dm6j3n668lygmw6fc3jb2026-gjs-1.90.1/lib/libgjs.so.0.0.0'
+GLIB = STORE / '72hvf71q0vfmbyms50qgf59cnzabawm9-glib-2.90.1/lib'
+LIBRARIES = (
+    GJS, GLIB / 'libgio-2.0.so.0.9000.1', GLIB / 'libgobject-2.0.so.0.9000.1',
+    GLIB / 'libglib-2.0.so.0.9000.1',
+    STORE / 'kibqm8qcdcxx8lwpd61szq8yaag4pd65-dconf-51.0-lib/lib/gio/modules/libdconfsettings.so',
+    STORE / '0740fkn9c9b5xzrfki5j33fccy02d9pa-spidermonkey-140.17.0/lib/libmozjs-140.so',
+    STORE / '754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57/lib/libc.so.6',
+)
+MAX_OBJECTS = 16384
+POINTER = 8
+QUEUE_RVA = 0x1D6F00
+LOCK_SPIN = range(0xC4D8D, 0xC4DA9)
+FATAL_RELEASE_RVA = 0x90A4C
+WORKER_STACK = (
+    'ToggleQueue::lock', 'ObjectInstance::wrapped_gobj_toggle_notify', 'g_weak_ref_get',
+    'g_settings_backend_dispatch_signal', 'dconf_engine_handle_dbus_signal',
+)
+OWNER = 0x60
+DEPTH = 0x68
+WRAPPED_OBJECT = 8
+WRAPPER_FLAGS = 0x38
+USES_TOGGLE_REF = 0x08
+GOBJECT_REF_COUNT = 8
+WATCH_OBJECT = 8
+NEXT_WATCH = 32
+DISPATCH_BACKEND_SLOT = 0x38
+RELEASE_VECTOR_SLOT = 0x58
+BLOCK_SIZE = 512
+ITEM_SIZE = 16
+STEP_TIMEOUT = 5
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def discover_shell_pid(uid: int) -> int:
+    command = [
+        '/run/current-system/sw/bin/busctl', f'--address=unix:path=/run/user/{uid}/bus',
+        '--auto-start=no', '--timeout=3s', '--no-pager', 'call',
+        'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+        'GetConnectionUnixProcessID', 's', 'org.gnome.Shell',
+    ]
+    try:
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, timeout=5, env={'LC_ALL': 'C'})
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('Timed out locating GNOME Shell on the user bus') from error
+    require(result.returncode == 0, f'Cannot locate GNOME Shell on the user bus: {result.stderr.strip()}')
+    fields = result.stdout.split()
+    require(len(fields) == 2 and fields[0] == 'u' and fields[1].isascii() and fields[1].isdecimal(),
+            'Unexpected PID reply from the user bus')
+    return int(fields[1])
+
+
+def identity(pid, uid):
+    root = Path('/proc') / str(pid)
+    require(platform.machine() == 'x86_64' and root.stat().st_uid == uid != 0, 'Wrong architecture or user')
+    require((root / 'exe').readlink() == SHELL, 'Not the supported GNOME Shell 51.1 executable')
+    require((root / 'cgroup').read_text().strip().endswith('/session.slice/org.gnome.Shell@user.service'), 'Not a user Shell service')
+    maps = [line.split(maxsplit=5) for line in (root / 'maps').read_text().splitlines()]
+    for lib in LIBRARIES:
+        entries = [r for r in maps if len(r) == 6 and 'x' in r[1] and r[5] == str(lib)]
+        require(len(entries) == 1 and int(entries[0][4]) == lib.stat().st_ino, f'Unsupported mapping: {lib.name}')
+    base = next(int(r[0].split('-')[0], 16) for r in maps if len(r) == 6 and r[5] == str(GJS) and int(r[2], 16) == 0)
+    workers = []
+    for task in (root / 'task').iterdir():
+        if (task / 'comm').read_text().strip() == 'dconf worker':
+            workers.append(int(task.name))
+    require(len(workers) == 1, 'Expected exactly one dconf worker')
+    start = (root / 'stat').read_text().rsplit(') ', 1)[1].split()[19]
+    return f'{pid}:{start}', workers[0], base
+
+
+def check_detached(pid):
+    for task in (Path('/proc') / str(pid) / 'task').iterdir():
+        try:
+            status = dict(line.split(':', 1) for line in (task / 'status').read_text().splitlines())
+        except FileNotFoundError:
+            continue
+        require(int(status['TracerPid']) == 0, f'Thread {task.name} has a tracer')
+        require(status['State'].strip()[0] not in 'TtXZ', f'Thread {task.name} is stopped or exited')
+
+
+def function(frame):
+    return (frame.GetFunctionName() or '').split('(')[0]
+
+
+def register(frame, name):
+    value = frame.FindRegister(name)
+    require(value.IsValid() and value.GetValue(), f'Cannot read {name} in {function(frame)}')
+    return value.GetValueAsUnsigned()
+
+
+def bounded(start, end, size, limit):
+    require(start > 0 and 0 <= end - start <= limit * size and (end - start) % size == 0, 'Invalid collection bounds')
+    return range(start, end, size)
+
+
+class OverlapCounts(NamedTuple):
+    total: int
+    toggles: int
+    single_references: int
+    single_reference_toggles: int
+
+
+class Inspection:
+    def __init__(self, process, worker_id, base):
+        self.process = process
+        self.main = process.GetThreadByID(process.GetProcessID())
+        self.worker = process.GetThreadByID(worker_id)
+        self.queue = base + QUEUE_RVA
+        self.base = base
+
+    def read(self, address, width=POINTER):
+        import lldb
+        error = lldb.SBError()
+        result = self.process.ReadUnsignedFromMemory(address, width, error)
+        require(error.Success(), f'Cannot inspect data: {error}')
+        return result
+
+    def queued(self):
+        read = self.read
+        first, last = read(self.queue + 40), read(self.queue + 72)
+        nodes = bounded(first, last + POINTER, POINTER, MAX_OBJECTS // (BLOCK_SIZE // ITEM_SIZE) + 2)
+        require(nodes, 'Invalid queue')
+        items = set()
+        for node in nodes:
+            block = read(node)
+            lo = read(self.queue + 16) if node == first else block
+            hi = read(self.queue + 48) if node == last else block + BLOCK_SIZE
+            require(block <= lo <= hi <= block + BLOCK_SIZE, 'Inconsistent queue block')
+            items.update(read(slot) for slot in bounded(lo, hi, ITEM_SIZE, BLOCK_SIZE // ITEM_SIZE))
+        return items
+
+    def overlap_counts(self, pending: dict[int, int], remaining: set[int]) -> OverlapCounts:
+        overlaps = pending.keys() & remaining
+        self.retiring_toggles = set()
+        singles = single_toggles = 0
+        for obj in overlaps:
+            flags = self.read(pending[obj] + WRAPPER_FLAGS, 1)
+            refs = self.read(obj + GOBJECT_REF_COUNT, 4)
+            require(refs > 0, 'Invalid reference count on overlapping object')
+            singles += refs == 1
+            if flags & USES_TOGGLE_REF:
+                self.retiring_toggles.add(pending[obj])
+                single_toggles += refs == 1
+        return OverlapCounts(len(overlaps), len(self.retiring_toggles), singles, single_toggles)
+
+    def check(self):
+        counts = self._inspect()
+        require(not counts.total, 'Notification conflicts with garbage collection')
+
+    def _inspect(self) -> OverlapCounts:
+        main = [self.main.GetFrameAtIndex(i) for i in range(10)]
+        worker = [self.worker.GetFrameAtIndex(i) for i in range(5)]
+        names = [function(frame) for frame in main]
+        require(names[:5] == ['syscall', 'g_mutex_lock_slowpath', 'g_settings_backend_watch_weak_notify',
+                              'g_object_weak_release_all', 'g_object_unref'], 'Main thread is not blocked on GSettings cleanup')
+        self.sweep = 8 if names[5] == 'g_object_remove_toggle_ref' else 7
+        require(names[self.sweep - 2:self.sweep + 2] == [
+            'ObjectInstance::disassociate_js_gobject', 'ObjectInstance::remove_wrapped_gobjects_if',
+            'ObjectInstance::update_heap_wrapper_weak_pointers', 'js::gc::GCRuntime::callWeakPointerCompartmentCallbacks',
+        ], 'Unexpected garbage collector stack')
+        require(tuple(map(function, worker)) == WORKER_STACK, 'Unexpected dconf stack')
+        require(worker[0].GetPC() - self.base in LOCK_SPIN, 'Worker is not in the expected spin loop')
+        require(register(main[self.sweep], 'rbx') == self.queue == register(worker[0], 'rbx'), 'Queue identity mismatch')
+        self.main_owner = register(main[0], 'fs_base')
+        self.worker_owner = register(worker[0], 'fs_base')
+        require(self.main_owner and self.worker_owner and self.main_owner != self.worker_owner, 'Invalid thread identities')
+        require(self.read(self.queue + OWNER) == self.main_owner and self.read(self.queue + DEPTH, 4) == 1, 'Unexpected lock ownership')
+        require(self.read(self.queue + 0x50, 1) == 0, 'Queue shutting down')
+        dispatch = worker[3]
+        require(self.read(register(dispatch, 'rbp') - DISPATCH_BACKEND_SLOT) == register(main[2], 'r13'), 'Different settings backends')
+        release = main[self.sweep - 1]
+        first = self.read(register(release, 'rbp') - RELEASE_VECTOR_SLOT)
+        current = register(release, 'r13') - POINTER
+        end = register(release, 'r12')
+        require(first <= current < end and (current - first) % POINTER == 0, 'Unknown cleanup cursor')
+        slots = bounded(first, end, POINTER, MAX_OBJECTS)
+        wrappers = [self.read(slot) for slot in slots]
+        self.releasing = set(wrappers)
+        require(0 not in self.releasing and len(self.releasing) == len(slots), 'Invalid release list')
+        pending = {}
+        for wrapper in wrappers[slots.index(current) + 1:]:
+            obj = self.read(wrapper + WRAPPED_OBJECT)
+            require(obj and obj not in pending, 'Missing or ambiguous pending object identity')
+            pending[obj] = wrapper
+        self.active = register(worker[1], 'r13')
+        watch = register(dispatch, 'r12')
+        target = self.read(self.active + WRAPPED_OBJECT)
+        require(target and target == self.read(watch + WATCH_OBJECT), 'Callback target is unavailable or no longer matches')
+        visited, remaining = set(), set()
+        while watch:
+            require(watch not in visited and len(visited) < MAX_OBJECTS, 'Invalid watch list')
+            visited.add(watch)
+            remaining.add(self.read(watch + WATCH_OBJECT))
+            watch = self.read(watch + NEXT_WATCH)
+        self.pending_count = len(pending)
+        self.watch_count = len(visited)
+        counts = self.overlap_counts(pending, remaining)
+        queued = self.queued()
+        print(f'Matching deadlock. Pending objects: {len(pending)}; remaining watches: {len(visited)}; '
+              f'overlap: {counts.total}; already queued: {len(queued)}.', flush=True)
+        print(f'Overlapping objects: toggle={counts.toggles}, non-toggle={counts.total - counts.toggles}, '
+              f'single-reference={counts.single_references}, single-reference toggles={counts.single_reference_toggles}.', flush=True)
+        require(self.active not in self.releasing, 'Active callback conflicts with garbage collection')
+        require(not queued, 'Nonempty toggle queue')
+        return counts
+
+
+class RehearsalRecovery(Inspection):
+    def require_fixture(self):
+        require(os.getuid() == os.geteuid() != 0 and Path('/proc/1/comm').read_text().strip() == 'bwrap',
+                'Rehearsal requires an unprivileged bwrap PID namespace')
+        require(not Path('/run/user').exists() and not Path('/home').exists(), 'Unexpected desktop mounts')
+        pid = self.process.GetProcessID()
+        root = Path('/proc') / str(pid)
+        require(pid > 1 and root.stat().st_uid == os.getuid(), 'Unexpected test process owner')
+        executable = (root / 'exe').readlink()
+        if executable == SHELL:
+            args = (root / 'cmdline').read_bytes().split(b'\0')[1:]
+            require(args == [b'--headless', b'--wayland', b'--virtual-monitor', b'1024x768',
+                             b'--wayland-display', b'wayland-test', b'--no-x11', b''], 'Not the headless Shell fixture')
+            require((root / 'cwd').readlink() == Path('/tmp/home') and Path.home() == Path('/tmp/home'),
+                    'Expected the disposable Shell home')
+            require(Path('/tmp/run/wayland-test').is_socket(), 'Private Wayland socket missing')
+        else:
+            require(executable == GJS.parent.parent / 'bin/gjs-console', 'Not the disposable GJS build')
+    def require_debugger(self):
+        import lldb
+        require(self.process.GetState() == lldb.eStateStopped and lldb.debugger.GetAsync(), 'Expected a stopped asynchronous target')
+        require(self.process.GetAddressByteSize() == POINTER, 'Unexpected pointer size')
+        target = self.process.GetTarget()
+        require(any(bp.IsEnabled() and loc.IsEnabled() and loc.GetAddress().GetLoadAddress(target) == self.base + FATAL_RELEASE_RVA
+                    for bp in target.breakpoint_iter() for loc in bp), 'Missing fatal-branch stop')
+
+    def change_owner(self, expected, replacement):
+        import lldb
+        require(self.read(self.queue + OWNER) == expected and self.read(self.queue + DEPTH, 4) == 1, 'Lock state changed')
+        error = lldb.SBError()
+        written = self.process.WriteMemory(self.queue + OWNER, replacement.to_bytes(POINTER, 'little'), error)
+        require(error.Success() and written == POINTER and self.read(self.queue + OWNER) == replacement, 'Owner update failed')
+
+    def finish_frame(self, thread, index, caller):
+        import lldb
+        previous = self.process.GetStopID()
+        error = lldb.SBError()
+        thread.StepOutOfFrame(thread.GetFrameAtIndex(index), error)
+        require(error.Success(), f'Step failed: {error}')
+        deadline = time.monotonic() + STEP_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.process.GetState() == lldb.eStateStopped and self.process.GetStopID() != previous:
+                require(thread.GetStopReason() == lldb.eStopReasonPlanComplete and function(thread.GetFrameAtIndex(0)) == caller,
+                        'Unexpected debugger stop')
+                return
+            time.sleep(0.01)
+        raise RuntimeError('Step timed out')
+
+    def finish_dispatch(self):
+        self.finish_frame(self.worker, 3, WORKER_STACK[-1])
+
+    def handoff(self):
+        self.require_fixture()
+        self.check()
+        self._handoff_checked()
+
+    def _handoff_checked(self):
+        self.require_debugger()
+        require(self.main.Suspend(), 'Could not hold main thread')
+        self.change_owner(self.main_owner, self.worker_owner)
+        self.finish_dispatch()
+        require(self.main.IsSuspended(), 'Main thread not held')
+        self.change_owner(self.worker_owner, self.main_owner)
+        queued = self.queued()
+        require(self.active in queued and not queued & self.releasing, 'Unsafe notifications after handoff')
+        require(self.worker.Suspend() and self.main.Resume(), 'Could not isolate collection')
+        self.finish_frame(self.main, self.sweep, 'js::gc::GCRuntime::callWeakPointerCompartmentCallbacks')
+        require(self.read(self.queue + OWNER) == 0 and self.read(self.queue + DEPTH, 4) == 0, 'Queue did not unlock')
+        require(self.worker.Resume(), 'Could not release worker')
+
+
+class FourOfSixRehearsal(RehearsalRecovery):
+    EXPECTED_WATCHES = 280
+    EXPECTED_PENDING = 1331
+    EXPECTED_COUNTS = OverlapCounts(6, 4, 6, 4)
+
+    def check(self):
+        counts = self._inspect()
+        require(self.sweep == 7 and self.pending_count == self.EXPECTED_PENDING and
+                self.watch_count == self.EXPECTED_WATCHES and counts == self.EXPECTED_COUNTS,
+                'State does not match the rehearsed four-of-six case')
+
+    def next_worker_stop(self):
+        import lldb
+        previous = self.process.GetStopID()
+        error = self.process.Continue()
+        require(error.Success(), f'Could not advance settings worker: {error}')
+        deadline = time.monotonic() + STEP_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.process.GetState() == lldb.eStateStopped and self.process.GetStopID() != previous:
+                require(self.main.IsSuspended() and self.worker.GetStopReason() == lldb.eStopReasonBreakpoint,
+                        'Unexpected stop during settings dispatch')
+                return self.worker.GetStopReasonDataAtIndex(0)
+            time.sleep(0.005)
+        raise RuntimeError('Settings worker did not stop')
+
+    def finish_dispatch(self):
+        import lldb
+        target = self.process.GetTarget()
+        caller = self.worker.GetFrameAtIndex(4).GetPC()
+        done = target.BreakpointCreateByAddress(caller)
+        lock = target.BreakpointCreateByName(WORKER_STACK[0])
+        skipped = set()
+        try:
+            for bp in (done, lock):
+                require(bp.GetNumLocations() > 0, 'Unresolved dispatch breakpoint')
+                bp.SetThreadID(self.worker.GetThreadID())
+            for _ in range(self.EXPECTED_WATCHES + 1):
+                stop = self.next_worker_stop()
+                if stop == done.GetID():
+                    require(function(self.worker.GetFrameAtIndex(0)) == WORKER_STACK[-1] and
+                            skipped == self.retiring_toggles, 'Incomplete settings dispatch')
+                    return
+                frames = [self.worker.GetFrameAtIndex(i) for i in range(len(WORKER_STACK))]
+                require(stop == lock.GetID() and tuple(map(function, frames)) == WORKER_STACK and
+                        frames[-1].GetPC() == caller, 'Unexpected settings callback stack')
+                callback = frames[1]
+                wrapper = register(callback, 'r13')
+                if wrapper not in self.retiring_toggles:
+                    continue
+                require(wrapper not in skipped and register(callback, 'r14') == 0 and
+                        self.read(self.queue + OWNER) == self.worker_owner and self.read(self.queue + DEPTH, 4) == 1,
+                        'Ambiguous or repeated toggle-up')
+                result = self.worker.ReturnFromFrame(callback, lldb.SBValue())
+                require(result.Success(), f'Could not omit retiring wrapper callback: {result}')
+                skipped.add(wrapper)
+            raise RuntimeError('Unexpected number of settings callbacks')
+        finally:
+            removed = [target.BreakpointDelete(bp.GetID()) for bp in (lock, done)]
+            require(all(removed), 'Could not remove dispatch breakpoints')
+
+
+def check_mode(force, recover, expected):
+    if force is False and recover is None:
+        return
+    require(force is True and recover == expected[0], 'Both --force and the exact --recover PID:START are required')
+
+
+def debug(pid, uid, expected, force, recover):
+    import lldb
+    check_mode(force, recover, expected)
+    require(uid == int(os.environ['SUDO_UID']) and identity(pid, uid) == expected, 'Process identity changed before attach')
+    check_detached(pid)
+    debugger = lldb.debugger
+    debugger.SetAsync(False)
+    target = debugger.CreateTarget(str(SHELL))
+    require(target.IsValid(), 'Cannot create LLDB target')
+    error = lldb.SBError()
+    process = target.AttachToProcessWithID(lldb.SBListener(), pid, error)
+    require(error.Success() and process.IsValid(), f'Attach failed: {error}')
+    try:
+        require(process.GetState() == lldb.eStateStopped and process.GetProcessID() == pid, 'Unexpected attach state')
+        require(identity(pid, uid) == expected, 'Process identity changed at attach')
+        _, worker_id, base = expected
+        if not force:
+            Inspection(process, worker_id, base).check()
+        else:
+            trial = FourOfSixRehearsal(process, worker_id, base)
+            trial.check()
+            debugger.SetAsync(True)
+            fatal = target.BreakpointCreateByAddress(base + FATAL_RELEASE_RVA)
+            try:
+                require(fatal.IsValid() and fatal.GetNumLocations() == 1, 'Cannot monitor fatal branch')
+                trial.require_debugger()
+                print('HANDOFF_STARTED', flush=True)
+                trial._handoff_checked()
+                require(fatal.GetHitCount() == 0, 'Reached fatal release path')
+            finally:
+                debugger.SetAsync(False)
+                if process.GetState() == lldb.eStateRunning:
+                    require(process.Stop().Success(), 'Unable to stop after incomplete handoff')
+                require(target.BreakpointDelete(fatal.GetID()), 'Cannot remove fatal-branch breakpoint')
+    finally:
+        detached = process.Detach(False)
+        require(detached.Success(), f'Detach failed: {detached}')
+    print('HANDOFF_FINISHED' if force else 'INSPECTION_PASSED', flush=True)
+
+
+def report(pid, uid, expected, force, recover):
+    try:
+        debug(pid, uid, expected, force, recover)
+    except Exception as error:
+        print(f'RESCUE_ERROR: {type(error).__name__}: {error}', flush=True)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False, description='Inspect a frozen NixOS GNOME Shell 51.1. Only the exact rehearsed library builds are supported. Run as the desktop user; uses sudo -n for LLDB.')
+    parser.add_argument('pid', nargs='?', type=int, help='GNOME Shell PID (default: discover via the user D-Bus broker)')
+    parser.add_argument('--recover', metavar='PID:START', help='Use the exact process identity printed during inspection. Requires --force.')
+    parser.add_argument('--force', action='store_true', help='Last resort only, with --recover. May lose the entire Wayland session. No reliable rollback.')
+    args = parser.parse_args(argv)
+    if args.force != (args.recover is not None):
+        parser.error('--force and --recover PID:START must be used together')
+    return args
+
+
+def main():
+    args = parse_args(sys.argv[1:])
+    uid = os.getuid()
+    require(uid != 0, 'Run as the desktop user, not root')
+    pid = discover_shell_pid(uid) if args.pid is None else args.pid
+    require(pid > 1, 'Invalid Shell PID')
+    expected = identity(pid, uid)
+    check_mode(args.force, args.recover, expected)
+    token, worker_id, _ = expected
+    check_detached(pid)
+    source = Path(__file__).resolve(strict=True)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    script = (f'import hashlib; data=open({str(source)!r}, "rb").read(); '
+              f'ns={{"__name__":"rescue"}}; '
+              f'exec(compile(data, "rescue", "exec"),ns) if hashlib.sha256(data).hexdigest()=={digest!r} else None; '
+              f'ns["report"]({pid},{uid},{expected!r},{args.force!r},{args.recover!r})')
+    if args.force:
+        print('DANGER: forced recovery may lose the entire session. No reliable rollback. Do not interrupt.', flush=True)
+    print(f'{"Recovery" if args.force else "Inspection"}: Shell {pid}, worker {worker_id}. PID:START = {token}', flush=True)
+    command = ['/run/wrappers/bin/sudo', '-n', 'HOME=/nonexistent', 'PYTHONNOUSERSITE=1',
+               'PYTHONDONTWRITEBYTECODE=1', 'DEBUGINFOD_URLS=', str(LLDB), '-x', '-b', '--no-use-colors',
+               '-O', 'settings set target.load-script-from-symbol-file false',
+               '-O', 'settings set symbols.enable-external-lookup false', '-o', 'script ' + script]
+    result = subprocess.run(command, cwd='/', env={'PATH': '/run/current-system/sw/bin'},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = result.stdout.splitlines()
+    failure = None
+    for line in lines:
+        if line.startswith('RESCUE_ERROR: '):
+            failure = line.removeprefix('RESCUE_ERROR: ')
+        elif line.startswith(('Matching deadlock.', 'Overlapping objects:', 'sudo:', 'error:')):
+            print(line)
+    if args.force and 'HANDOFF_STARTED' in lines and 'HANDOFF_FINISHED' not in lines:
+        print('DANGER: incomplete handoff. Shell may be inconsistent. Do not retry.', flush=True)
+    check_detached(pid)
+    require(identity(pid, uid) == expected, 'Process identity changed after detach')
+    print('Verified: same Shell process, no tracer or stopped threads.', flush=True)
+    if failure:
+        raise RuntimeError(failure)
+    marker = 'HANDOFF_FINISHED' if args.force else 'INSPECTION_PASSED'
+    require(result.returncode == 0 and marker in lines, 'No verified success; see diagnostics above')
+    if args.force:
+        print('Handoff completed. Verify the desktop responds and save work immediately.')
+    else:
+        print('Inspection passed. No recovery attempted.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(f'STOP: {error}')

@@ -12,6 +12,7 @@
     (import ../../pkg/gsconnect/overlay.nix)
     (import ../../pkg/touchpad-gesture-customization/overlay.nix inputs.touchpad-gesture-customization-app-expose)
     (final: prev: {
+      gnome-shell-unfreeze = prev.callPackage ../../pkg/gnome-shell-unfreeze { };
       hyprwhspr = prev.callPackage ../../pkg/hyprwhspr { src = inputs.hyprwhspr; };
 
       # Standalone ghostty terminfo, avoiding the full GUI app (gtk4, libadwaita,

@@ -296,7 +296,7 @@
         file-roller
         gnome-connections
         gnome-randr
-      ]);
+      ]) ++ lib.optional (pkgs.stdenv.hostPlatform.system == "x86_64-linux") pkgs.gnome-shell-unfreeze;
 
     services.gnome = {
       gnome-settings-daemon.enable = true;

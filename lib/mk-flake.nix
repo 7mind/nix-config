@@ -167,6 +167,7 @@ in
       }).system-manager;
     }
     // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+      gnome-shell-unfreeze = pkgs.callPackage ../pkg/gnome-shell-unfreeze { };
       hyprwhspr = pkgs.callPackage ../pkg/hyprwhspr { src = inputs.hyprwhspr; };
       jabracli = pkgs.callPackage ../pkg/jabracli/package.nix { };
     }
