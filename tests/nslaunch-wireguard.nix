@@ -275,7 +275,11 @@ pkgs.testers.runNixOSTest {
     machine.wait_until_succeeds(launch + curl + url + " | grep -Fx first")
     before_host_routes = host_routes()
     namespace = machine.succeed("stat -Lc %i /run/netns/wg-work").strip()
-    assert {link["ifname"] for link in json.loads(machine.succeed("ip -n wg-work -j link"))} == {"lo", "wg-1"}
+    links = json.loads(machine.succeed("ip -n wg-work -d -j link"))
+    assert {link["ifname"] for link in links} == {"lo", "id0", "wg-1"}, links
+    id0 = next(link for link in links if link["ifname"] == "id0")
+    assert id0["linkinfo"]["info_kind"] == "dummy" and id0["address"].startswith("02:"), id0
+    assert json.loads(machine.succeed("ip -n wg-work -j addr show dev id0"))[0]["addr_info"] == []
     machine.fail("ip link show wg-1")
     machine.fail("runuser -u nobody -- nslaunch wg work true")
     machine.fail("runuser -u browser -- nsmaint wg work apply-exit")

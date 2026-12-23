@@ -23,10 +23,10 @@ HOST_SOCKET = "NSLAUNCH_LINK_SOCKET"
 LINK_URI = "NSLAUNCH_LINK_URI"
 APP_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 SLACK_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*slack\.com")
-ZOOM_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*(?:zoom\.us|zoom\.com|zoomgov\.com)")
+ZOOM_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*(?:zoom\.us|zoom\.com|zoomgov\.com)|accounts\.google\.com")
 POLICIES = ("slack-web", "zoom-web", "slack-callback", "zoom-callback")
 BACKENDS = ("ts", "wg", "nb", "ssh")
-URI_LIMIT = 8192
+URI_LIMIT = 16384
 IO_TIMEOUT = 2
 POLL_INTERVAL = 0.2
 PENDING_LIMIT = 4
@@ -70,7 +70,8 @@ def allowed_uri(uri: str, policy: str) -> bool:
         if policy == "slack-callback":
             return uri.startswith("slack://") and bool(parsed.netloc) and parsed.username is None
         if policy == "zoom-callback":
-            return ((uri.startswith("zoommtg://") or uri.startswith("zoomus://"))
+            return (parsed.scheme in ("zoommtg", "zoomus")
+                    and uri[:len(parsed.scheme) + 3].lower() == f"{parsed.scheme}://"
                     and bool(parsed.netloc) and parsed.username is None)
         return False
     except ValueError:
@@ -109,7 +110,8 @@ def read_request(connection: socket.socket, uid: int, routes: tuple[LinkRoute, .
     uri = line[:-1].decode("ascii")
     target = select_target(uri, routes, runtime, backend, profile)
     if target is None:
-        raise ValueError("invalid link")
+        parsed = urlsplit(uri)
+        raise ValueError(f"invalid link scheme={parsed.scheme!r} host={parsed.hostname!r}")
     return uri, target
 
 
@@ -147,8 +149,9 @@ def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
                                                         env={**os.environ, LINK_URI: uri},
                                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                         stderr=subprocess.DEVNULL))
-                    except (OSError, ValueError):
+                    except (OSError, ValueError) as error:
                         reply = b"denied\n"
+                        print(f"nslaunch: denied sandbox link ({error})", file=sys.stderr)
                     else:
                         reply = b"ok\n"
                     try:

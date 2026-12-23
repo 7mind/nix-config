@@ -452,6 +452,8 @@ class DesktopLinksTest(unittest.TestCase):
         self.assertTrue(desktop_links.allowed_uri("https://zoom.us/client_apple_signin?reqId=abc", "zoom-web"))
         self.assertTrue(desktop_links.allowed_uri("https://acme.zoomgov.com/saml/login", "zoom-web"))
         self.assertTrue(desktop_links.allowed_uri("https://zoom.com/signin", "zoom-web"))
+        self.assertTrue(desktop_links.allowed_uri("https://accounts.google.com/o/oauth2/v2/auth?client_id=1", "zoom-web"))
+        self.assertFalse(desktop_links.allowed_uri("https://accounts.google.com/o/oauth2/v2/auth?client_id=1", "slack-web"))
         self.assertFalse(desktop_links.allowed_uri("http://", "zoom-web"))
         self.assertFalse(desktop_links.allowed_uri("http://zoom.us/signin", "zoom-web"))
         self.assertFalse(desktop_links.allowed_uri("https://zoom.us.evil.invalid/signin", "zoom-web"))
@@ -461,6 +463,7 @@ class DesktopLinksTest(unittest.TestCase):
 
         self.assertTrue(desktop_links.allowed_uri("zoommtg://zoom.us/google?code=abc", "zoom-callback"))
         self.assertTrue(desktop_links.allowed_uri("zoomus://zoom.us/router?page=x", "zoom-callback"))
+        self.assertTrue(desktop_links.allowed_uri("Zoomus://zoom.us/router?page=x", "zoom-callback"))
         self.assertFalse(desktop_links.allowed_uri("https://zoom.us/signin", "zoom-callback"))
         self.assertFalse(desktop_links.allowed_uri("slack://open?code=1", "zoom-callback"))
         self.assertFalse(desktop_links.allowed_uri("file:///etc/passwd", "zoom-callback"))
@@ -468,6 +471,15 @@ class DesktopLinksTest(unittest.TestCase):
         self.assertTrue(desktop_links.allowed_uri("https://app.slack.com/signin", "slack-web"))
         self.assertTrue(desktop_links.allowed_uri("slack://open?code=1", "slack-callback"))
         self.assertFalse(desktop_links.allowed_uri("zoommtg://zoom.us/google", "slack-callback"))
+
+    def test_namespace_mac_is_deterministic_locally_administered_and_distinct(self):
+        mac_a = dynamicd.namespace_mac("wg-nord")
+        mac_b = dynamicd.namespace_mac("wg-nord")
+        mac_c = dynamicd.namespace_mac("tsbrave")
+        self.assertEqual(mac_a, mac_b)
+        self.assertNotEqual(mac_a, mac_c)
+        self.assertRegex(mac_a, r"^02:[0-9a-f]{2}(:[0-9a-f]{2}){4}$")
+        self.assertRegex(mac_c, r"^02:[0-9a-f]{2}(:[0-9a-f]{2}){4}$")
 
     def test_select_target_routes_multi_callbacks_and_prefers_running_browser(self):
         with tempfile.TemporaryDirectory() as td:

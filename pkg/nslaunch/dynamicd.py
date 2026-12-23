@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -45,6 +46,11 @@ networks: files
 services: files
 protocols: files
 """
+
+
+def namespace_mac(namespace: str) -> str:
+    digest = hashlib.sha256(f"nslaunch-mac:{namespace}".encode("utf-8")).hexdigest()
+    return f"02:{digest[0:2]}:{digest[2:4]}:{digest[4:6]}:{digest[6:8]}:{digest[8:10]}"
 
 
 def _load_sibling(module_name: str, filename: str):
@@ -289,7 +295,8 @@ table inet nslaunch_ts {{
 }}
 """
         run_cmd("ip", "netns", "exec", ns, "nft", "-f", "-", input_text=nft_rules)
-        run_cmd("ip", "link", "add", host_if, "type", "veth", "peer", "name", "uplink", "netns", ns)
+        run_cmd("ip", "link", "add", host_if, "type", "veth", "peer", "name", "uplink",
+                "address", namespace_mac(ns), "netns", ns)
         run_cmd("ip", "addr", "add", f"{layout['host_addr']}/30", "dev", host_if)
         run_cmd("ip", "link", "set", host_if, "up")
         run_cmd("ip", "-n", ns, "addr", "add", f"{layout['ns_addr']}/30", "dev", "uplink")
@@ -496,6 +503,9 @@ class SshDriver:
 
         run_cmd("ip", "netns", "add", ns)
         run_cmd("ip", "-n", ns, "link", "set", "lo", "up")
+        run_cmd("ip", "-n", ns, "link", "add", "id0", "address", namespace_mac(ns), "type", "dummy")
+        run_cmd("ip", "-n", ns, "link", "set", "id0", "addrgenmode", "none")
+        run_cmd("ip", "-n", ns, "link", "set", "id0", "up")
         run_cmd("ip", "-n", ns, "tuntap", "add", "dev", tun, "mode", "tun")
         run_cmd("ip", "-n", ns, "addr", "add", ns_addr, "dev", tun)
         run_cmd("ip", "-n", ns, "link", "set", tun, "mtu", "1500", "up")

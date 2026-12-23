@@ -4,6 +4,8 @@ let
   inherit (pkgs) lib;
   inherit (layout) namespace namespaceService hostInterface tunnelInterface hostAddress namespaceAddress firewallTable;
   uplink = "uplink";
+  macHash = builtins.hashString "sha256" "nslaunch-mac:${namespace}";
+  namespaceMac = "02:${builtins.substring 0 2 macHash}:${builtins.substring 2 2 macHash}:${builtins.substring 4 2 macHash}:${builtins.substring 6 2 macHash}:${builtins.substring 8 2 macHash}";
 in
 {
   networking.nat = {
@@ -56,7 +58,7 @@ in
       }
       NFT
 
-      ip link add ${hostInterface} type veth peer name ${uplink} netns ${namespace}
+      ip link add ${hostInterface} type veth peer name ${uplink} address ${namespaceMac} netns ${namespace}
       ip addr add ${hostAddress}/30 dev ${hostInterface}
       ip link set ${hostInterface} up
       ip -n ${namespace} addr add ${namespaceAddress}/30 dev ${uplink}

@@ -4,6 +4,7 @@
 import argparse
 import base64
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -94,6 +95,11 @@ def run(*command, input_text=None):
                           stdout=subprocess.PIPE, text=True).stdout
 
 
+def namespace_mac(namespace: str) -> str:
+    digest = hashlib.sha256(f"nslaunch-mac:{namespace}".encode("utf-8")).hexdigest()
+    return f"02:{digest[0:2]}:{digest[2:4]}:{digest[4:6]}:{digest[6:8]}:{digest[8:10]}"
+
+
 class Tunnel:
     def __init__(self, path, *, key_file: Path | None):
         config = json.loads(path.read_text())
@@ -175,6 +181,11 @@ class Tunnel:
         run("ip", "netns", "add", self.namespace)
         self.owner_file.write_text(str(self.namespace_path.stat().st_ino))
         self.ip("link", "set", "lo", "up")
+        # Provide a deterministic locally-administered MAC so apps deriving a device ID
+        # (e.g. Zoom) stay stable across reboots without adding any routable interface.
+        self.ip("link", "add", "id0", "address", namespace_mac(self.namespace), "type", "dummy")
+        self.ip("link", "set", "id0", "addrgenmode", "none")
+        self.ip("link", "set", "id0", "up")
         # The link is registered in the target netns; its UDP socket is born in the host.
         run("ip", "link", "add", "name", self.interface, "netns", self.namespace, "type", "wireguard")
         run("ip", "netns", "exec", self.namespace, "nft", "-f", "-", input_text=f"""

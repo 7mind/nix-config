@@ -4,6 +4,7 @@ from contextlib import ExitStack, nullcontext
 import fcntl
 import os
 import pwd
+import secrets
 import stat
 import struct
 import subprocess
@@ -24,6 +25,9 @@ LINK_BIN_DIR = "/run/nslaunch/bin"
 LINK_OPENER_PATH = f"{LINK_BIN_DIR}/xdg-open"
 LINK_XDG_DIR = "/run/nslaunch/xdg"
 LINK_HANDLER_SCHEMES = ("slack", "zoommtg", "zoomus")
+MACHINE_ID_FILE = "machine-id"
+MACHINE_ID_PATTERN = re.compile(rb"^[0-9a-f]{32}\n$")
+HOSTS_CONTENT = b"127.0.0.1 localhost\n::1 localhost\n"
 GNOME_DCONF_PROFILE = "/etc/dconf/profile/nslaunch-gnome"
 GNOME_DCONF_DATABASE = "/etc/dconf/db/nslaunch-gnome"
 BUTTON_LAYOUT = re.compile(r"'[a-zA-Z0-9_, -]*(?::[a-zA-Z0-9_, -]*)?'")
@@ -249,13 +253,38 @@ def lock_file(directory: int, name: str, uid: int, stack: ExitStack) -> int:
     return fd
 
 
-def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitStack) -> int:
+def profile_machine_id(directory: int, uid: int) -> bytes:
+    try:
+        fd = os.open(MACHINE_ID_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        generated = f"{secrets.token_hex(16)}\n".encode("ascii")
+        fd = os.open(MACHINE_ID_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+        try:
+            os.write(fd, generated)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return generated
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077 or info.st_nlink != 1:
+            raise ValueError(f"{MACHINE_ID_FILE} must be a private regular file owned by the desktop user")
+        raw = os.read(fd, 64)
+    finally:
+        os.close(fd)
+    if not MACHINE_ID_PATTERN.fullmatch(raw):
+        raise ValueError(f"{MACHINE_ID_FILE} must contain 32 lowercase hex characters followed by a newline")
+    return raw
+
+
+def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitStack) -> tuple[int, bytes]:
     # The lock lives beside the home, so desktop sessions with different
     # runtime dirs cannot use the same persistent home in different VPNs.
     temp = os.fstat(temp_dir)
     identity = f"{namespace} {temp.st_dev}:{temp.st_ino}\n".encode()
     with ExitStack() as coordination:
         fcntl.flock(lock_file(directory, "launch.lock", uid, coordination), fcntl.LOCK_EX)
+        machine_id = profile_machine_id(directory, uid)
         fd = lock_file(directory, "active.lock", uid, stack)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -266,7 +295,7 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
             os.ftruncate(fd, 0)
             os.write(fd, identity)
         fcntl.flock(fd, fcntl.LOCK_SH)
-        return fd
+        return fd, machine_id
 
 
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
@@ -287,12 +316,16 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
         profile_fd = private_directory(home.parent, uid, stack)
         home_fd = private_directory(Path(home.name), uid, stack, dir_fd=profile_fd)
         tmp_fd = private_directory(temporary, uid, stack)
-        lease_fd = lease(profile_fd, expected_netns, tmp_fd, uid, stack)
+        lease_fd, machine_id = lease(profile_fd, expected_netns, tmp_fd, uid, stack)
         passwd = data_file("sandbox-passwd", f"{user}:x:{uid}:{gid}::{GUEST_HOME}:/bin/sh\n".encode())
         stack.callback(os.close, passwd)
         group = data_file("sandbox-group", f"{user}:x:{gid}:\n".encode())
         stack.callback(os.close, group)
-        pass_fds = [home_fd, tmp_fd, lease_fd, passwd, group]
+        machine_id_fd = data_file("sandbox-machine-id", machine_id)
+        stack.callback(os.close, machine_id_fd)
+        hosts_fd = data_file("sandbox-hosts", HOSTS_CONTENT)
+        stack.callback(os.close, hosts_fd)
+        pass_fds = [home_fd, tmp_fd, lease_fd, passwd, group, machine_id_fd, hosts_fd]
         desktop = wayland_mount(runtime, stack, pass_fds)
         args = [str(bwrap), "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "nslaunch",
                 "--new-session", "--die-with-parent", "--sync-fd", str(lease_fd), "--cap-drop", "ALL", "--clearenv",
@@ -301,8 +334,11 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 "--ro-bind", str(namespace_config / "resolv.conf"), "/etc/resolv.conf",
                 "--ro-bind", str(namespace_config / "nsswitch.conf"), "/etc/nsswitch.conf",
                 "--ro-bind", "/etc/os-release", "/etc/os-release",
+                "--ro-bind-try", "/etc/localtime", "/etc/localtime", "--ro-bind-try", "/etc/zoneinfo", "/etc/zoneinfo",
                 "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--ro-bind-try", "/etc/fonts", "/etc/fonts",
                 "--ro-bind-data", str(passwd), "/etc/passwd", "--ro-bind-data", str(group), "/etc/group",
+                "--ro-bind-data", str(hosts_fd), "/etc/hosts", "--ro-bind-data", str(machine_id_fd), "/etc/machine-id",
+                "--dir", "/var/lib/dbus", "--symlink", "/etc/machine-id", "/var/lib/dbus/machine-id",
                 "--symlink", str(bin_path / "sh"), "/bin/sh", "--symlink", str(bin_path / "env"), "/usr/bin/env",
                 "--perms", "0700", "--dir", str(runtime), "--setenv", "XDG_RUNTIME_DIR", str(runtime),
                 "--setenv", "HOME", str(GUEST_HOME), "--setenv", "USER", user, "--setenv", "LOGNAME", user,

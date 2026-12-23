@@ -270,6 +270,45 @@ Path('/mnt/shared/rw/created').write_text('read-write fixture')
         result = self.run_app("raise SystemExit(43)")
         self.assertEqual(result.returncode, 43, result.stderr)
 
+    def test_profile_machine_id_and_hosts_persist_and_stay_isolated(self):
+        probe = """
+import errno, re
+from pathlib import Path
+mid = Path('/etc/machine-id').read_text()
+assert re.fullmatch(r'[0-9a-f]{32}\\n', mid), repr(mid)
+assert Path('/var/lib/dbus/machine-id').read_text() == mid
+assert 'localhost' in Path('/etc/hosts').read_text()
+for target in ('/etc/machine-id', '/etc/hosts'):
+    try:
+        Path(target).write_text('tampered\\n')
+    except OSError as error:
+        assert error.errno in (errno.EROFS, errno.EACCES), error
+    else:
+        raise AssertionError(f'{target} was writable')
+print(mid.strip())
+"""
+        first = self.run_app(probe)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self.run_app(probe)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        host_mid = Path("/etc/machine-id")
+        if host_mid.is_file():
+            self.assertNotEqual(first.stdout.strip(), host_mid.read_text().strip())
+
+        other_root = self.root / "other-profile"
+        other_home = other_root / "home"
+        other_root.mkdir(mode=0o700)
+        other_home.mkdir(mode=0o700)
+        other = self.run_app(probe, home=other_home)
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertNotEqual(first.stdout, other.stdout)
+
+        (other_root / "machine-id").unlink()
+        (other_root / "machine-id").symlink_to("/etc/os-release")
+        bad = self.run_app("print('started')", home=other_home)
+        self.assertEqual((bad.returncode, bad.stdout), (1, ""), bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
