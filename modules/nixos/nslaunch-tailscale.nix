@@ -20,20 +20,31 @@ let
     text = ''
       socket=${lib.escapeShellArg socketPath}
       key_file=${lib.escapeShellArg cfg.authKeyFile}
+      backend_state=""
       for _ in $(seq 60); do
-        [[ -S $socket ]] && break
+        if [[ -S $socket ]]; then
+          if status_json=$(tailscale --socket="$socket" status --json 2>/dev/null); then
+            backend_state=$(jq -r '.BackendState // empty' <<< "$status_json" || true)
+            if [[ -n $backend_state && $backend_state != NoState ]]; then
+              break
+            fi
+          fi
+        fi
         sleep 0.5
       done
       if [[ ! -S $socket ]]; then
         echo "The namespaced Tailscale daemon socket $socket did not appear." >&2
         exit 1
       fi
-      backend_state=$(tailscale --socket="$socket" status --json | jq -r .BackendState)
-      if [[ $backend_state == Running || $backend_state == Stopped ]]; then
+      if [[ -z $backend_state || $backend_state == NoState ]]; then
+        echo "The namespaced Tailscale daemon did not leave NoState in time." >&2
+        exit 1
+      fi
+      if [[ $backend_state == Running || $backend_state == Stopped || $backend_state == Starting ]]; then
         exit 0
       fi
       if [[ ! -r $key_file ]]; then
-        echo "The namespaced Tailscale client is not enrolled and the auth key file $key_file is not readable." >&2
+        echo "The namespaced Tailscale client is not enrolled (state: $backend_state) and the auth key file $key_file is not readable." >&2
         exit 1
       fi
       # Only the key's path reaches the command line.

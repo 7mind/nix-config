@@ -318,11 +318,17 @@ table inet nslaunch_ts {{
         if not key_file or not os.access(key_file, os.R_OK):
             return
         client = self._ts_mod.Tailscale(self.tailscale_bin, str(layout["socket"]))
-        try:
-            status = client.status()
-        except self._ts_mod.ControlError:
-            return
-        if status.get("BackendState") in ("Running", "Stopped"):
+        state = ""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                state = str(client.status().get("BackendState") or "")
+            except self._ts_mod.ControlError:
+                state = ""
+            if state and state != "NoState":
+                break
+            time.sleep(0.25)
+        if not state or state in ("NoState", "Running", "Stopped", "Starting"):
             return
         run_cmd(
             self.tailscale_bin,
