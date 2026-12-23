@@ -5,7 +5,7 @@ let
     printf '%s\n' "$*" >> "$NSLAUNCH_TEST_LOG"
     case "$*" in
       desktop-profiles)
-        echo '[{"name":"work","source":"declarative","trayColor":"#3584E4","tailscale":true,"netbird":false,"wireguard":false,"nordvpn":false,"apps":[{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","trayColor":"#3584E4"}]},{"name":"travel","source":"dynamic","trayColor":"#26A269","tailscale":false,"netbird":false,"wireguard":true,"nordvpn":true,"apps":[{"profile":"travel","backend":"wg","appId":"brave","app":"Brave","icon":"web-browser-symbolic","trayColor":"#26A269"}]}]' ;;
+        echo '[{"name":"work","source":"declarative","trayColor":"#3584E4","tailscale":true,"netbird":false,"wireguard":false,"nordvpn":false,"apps":[{"profile":"work","backend":"ts","appId":"slack","app":"Slack","icon":"utilities-terminal-symbolic","trayColor":"#3584E4"}]},{"name":"travel","source":"dynamic","trayColor":"#26A269","tailscale":false,"netbird":false,"wireguard":true,"nordvpn":true,"apps":[{"profile":"travel","backend":"wg","appId":"brave","app":"Brave","icon":"web-browser-symbolic","trayColor":"#26A269"},{"profile":"travel","backend":"wg","appId":"zoom","app":"Zoom","icon":"camera-video-symbolic","trayColor":"#26A269"}]}]' ;;
       catalog)
         echo '{"dynamicEnabled":true,"backends":[{"id":"ts","label":"Tailscale"},{"id":"wg","label":"NordVPN (WireGuard)"}],"palette":["#3584E4","#26A269"],"apps":[{"id":"brave","name":"Brave","icon":"web-browser-symbolic","defaultEnabled":true}]}' ;;
       stop-app\ *)
@@ -14,11 +14,11 @@ let
         shift
         running=() windows=()
         report_app() {
-          local marker=$1 profile=$2 backend=$3 app_id=$4 app=$5 icon=$6 reopen=$7 persistent=$8 source=$9 start_hidden=''${10} pid target
-          shift 10
+          local marker=$1 profile=$2 backend=$3 app_id=$4 app=$5 icon=$6 reopen=$7 persistent=$8 source=$9 start_hidden=''${10} color=''${11} pid target
+          shift 11
           [[ -s $marker ]] && read -r pid < "$marker" && kill -0 "$pid" 2>/dev/null || return 0
-          target=$(printf '{"profile":"%s","backend":"%s","appId":"%s","app":"%s","icon":"%s","pid":%s,"instance":"fixture:%s","panelIcon":true,"reopenHidden":%s,"showWhileVisible":%s,"trayColor":"#3584E4","source":"%s","startHidden":%s}' \
-            "$profile" "$backend" "$app_id" "$app" "$icon" "$pid" "$pid" "$reopen" "$persistent" "$source" "$start_hidden")
+          target=$(printf '{"profile":"%s","backend":"%s","appId":"%s","app":"%s","icon":"%s","pid":%s,"instance":"fixture:%s","panelIcon":true,"reopenHidden":%s,"showWhileVisible":%s,"trayColor":"%s","source":"%s","startHidden":%s}' \
+            "$profile" "$backend" "$app_id" "$app" "$icon" "$pid" "$pid" "$reopen" "$persistent" "$color" "$source" "$start_hidden")
           running+=("$target")
           for candidate in "$@"; do
             if [[ $candidate == "$pid" ]]; then
@@ -27,8 +27,9 @@ let
             fi
           done
         }
-        report_app "$NSLAUNCH_TEST_RESTORE_PID" work ts slack Slack utilities-terminal-symbolic true "$NSLAUNCH_TEST_KEEP_ICON" declarative false "$@"
-        report_app "$NSLAUNCH_TEST_BROWSER_PID" travel wg brave Brave web-browser-symbolic false true dynamic "''${NSLAUNCH_TEST_START_HIDDEN:-false}" "$@"
+        report_app "$NSLAUNCH_TEST_RESTORE_PID" work ts slack Slack utilities-terminal-symbolic true "$NSLAUNCH_TEST_KEEP_ICON" declarative false '#3584E4' "$@"
+        report_app "$NSLAUNCH_TEST_BROWSER_PID" travel wg brave Brave web-browser-symbolic false true dynamic "''${NSLAUNCH_TEST_START_HIDDEN:-false}" '#26A269' "$@"
+        report_app "$NSLAUNCH_TEST_SECOND_PID" travel wg zoom Zoom camera-video-symbolic false true dynamic false '#26A269' "$@"
         IFS=,
         printf '{"running":[%s],"windows":[%s]}\n' "''${running[*]}" "''${windows[*]}"
         ;;
@@ -43,6 +44,9 @@ let
       'wg travel brave')
         printf '%s\n' "$$" > "$NSLAUNCH_TEST_BROWSER_PID"
         exec ${pkgs.foot}/bin/foot --title='Launched browser fixture' sleep infinity ;;
+      'wg travel zoom')
+        printf '%s\n' "$$" > "$NSLAUNCH_TEST_SECOND_PID"
+        exec ${pkgs.foot}/bin/foot --title='Launched second fixture' sleep infinity ;;
       *) exit 2 ;;
     esac
   '';

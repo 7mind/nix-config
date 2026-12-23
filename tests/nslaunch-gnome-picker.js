@@ -1,5 +1,7 @@
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import SandboxExtension from './implementation.js';
 
@@ -233,12 +235,107 @@ export default class SandboxExtensionFixture extends SandboxExtension {
         check(!win.minimized, 'A restored startHidden window was unexpectedly minimized again');
         check(browserWindow() === win, 'The menu replaced the running window');
 
-        // 3. Quitting closes window and removes panel icon
+        // 3. Launching a second app in the same sandbox merges both icons into one sandbox icon
+        const secondApp = view.appRows[1].item;
+        const secondIcon = () => Main.panel.statusArea['nslaunch-restore/travel/wg/zoom'];
+        const groupIcon = () => Main.panel.statusArea['nslaunch-restore/sandbox/travel'];
+        const secondWindow = () => global.get_window_actors().map(actor => actor.meta_window)
+            .find(window => window?.get_title() === 'Launched second fixture');
+        const collectLabels = (actor, out = []) => {
+            if (actor instanceof St.Label && actor.text)
+                out.push(actor.text);
+            for (const child of actor.get_children?.() ?? [])
+                collectLabels(child, out);
+            return out;
+        };
+        const findButton = (actor, name) => {
+            if (actor instanceof St.Button && actor.accessible_name === name)
+                return actor;
+            for (const child of actor.get_children?.() ?? []) {
+                const found = findButton(child, name);
+                if (found)
+                    return found;
+            }
+            return null;
+        };
+        const allMenuItems = menu => menu._getMenuItems().flatMap(item =>
+            typeof item._getMenuItems === 'function' ? allMenuItems(item) : [item]);
+        const menuItemByText = (menu, text) => allMenuItems(menu)
+            .find(item => item.label?.text === text || collectLabels(item).includes(text)) ?? null;
+
+        openMenu();
+        secondApp.activate(null);
+        await waitFor(() => groupIcon() && !browserIcon() && !secondIcon() && secondWindow(),
+            'Running two apps in one sandbox did not merge their panel icons');
+        const win2 = secondWindow();
+        const groupPanel = groupIcon();
+        const groupBox = groupPanel.get_first_child().get_child();
+        const groupBadgeIcon = groupBox.get_first_child();
+        const groupCount = groupBox.get_last_child();
+        const groupColor = groupBadgeIcon.get_theme_node().get_background_color();
+        check(groupCount.text === '2', `Expected merged icon count "2", got "${groupCount.text}"`);
+        check(groupColor.red === 0x26 && groupColor.green === 0xa2 && groupColor.blue === 0x69,
+            'Merged sandbox icon did not use the sandbox trayColor');
+
+        // Left-clicking the merged icon opens the sandbox menu listing both apps
+        groupPanel.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+        check(groupPanel.menu.isOpen, 'Left-clicking the merged sandbox icon did not open its menu');
+        const groupLabels = collectLabels(groupPanel.menu.box);
+        check(groupLabels.includes('travel') && groupLabels.includes('Brave') && groupLabels.includes('Zoom'),
+            `Merged menu missing expected labels: ${JSON.stringify(groupLabels)}`);
+        check(groupLabels.some(l => l.includes('WireGuard') && l.includes('2 running')),
+            `Merged menu subtitle missing backend/count: ${JSON.stringify(groupLabels)}`);
+
+        // Inline Hide button minimizes only Brave
+        const hideBraveBtn = findButton(groupPanel.menu.box, 'Hide Brave');
+        check(hideBraveBtn && hideBraveBtn.visible, 'Inline Hide Brave button missing');
+        hideBraveBtn.emit('clicked', Clutter.BUTTON_PRIMARY);
+        await waitFor(() => win.minimized && !win2.minimized,
+            'Inline Hide button did not minimize only the selected app');
+
+        // Reopen merged menu, verify Brave shows Minimized, click Brave row to restore it
+        groupPanel.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+        check(collectLabels(groupPanel.menu.box).includes('Minimized'),
+            'Merged menu did not show Minimized status for hidden app');
+        const braveRow = menuItemByText(groupPanel.menu, 'Brave');
+        check(braveRow, 'Brave row missing from merged menu');
+        braveRow.activate(null);
+        check(!groupPanel.menu.isOpen, 'Activating an app row did not close the merged menu');
+        await waitFor(() => !win.minimized && global.display.focus_window === win,
+            () => `Clicking Brave in the merged menu did not restore and focus its window (minimized=${win.minimized}, focus=${global.display.focus_window?.get_title()}, menuOpen=${groupPanel.menu.isOpen})`);
+
+        // Hide All minimizes both windows in the sandbox
+        groupPanel.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+        const hideAllItem = menuItemByText(groupPanel.menu, 'Hide All');
+        check(hideAllItem?.sensitive, 'Hide All should be sensitive while windows are visible');
+        hideAllItem.activate(null);
+        await waitFor(() => win.minimized && win2.minimized,
+            'Hide All did not minimize every app window in the sandbox');
+
+        // Manage "<sandbox>"… opens Manager for travel
+        groupPanel.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+        check(!menuItemByText(groupPanel.menu, 'Hide All').sensitive,
+            'Hide All should be insensitive when all sandbox windows are minimized');
+        const manageTravel = menuItemByText(groupPanel.menu, 'Manage "travel"…');
+        check(manageTravel?.sensitive, 'Manage "travel"… missing from merged menu');
+        manageTravel.activate(null);
+        await waitFor(() => commands().includes('manager: --sandbox travel'),
+            'Manage "travel"… in merged menu did not launch Manager for travel');
+
+        // Inline Quit Zoom closes Zoom and unmerges back into the single Brave icon
+        groupPanel.get_first_child().emit('clicked', Clutter.BUTTON_PRIMARY);
+        const quitZoomBtn = findButton(groupPanel.menu.box, 'Quit Zoom');
+        check(quitZoomBtn, 'Inline Quit Zoom button missing');
+        quitZoomBtn.emit('clicked', Clutter.BUTTON_PRIMARY);
+        await waitFor(() => !secondWindow() && !groupIcon() && browserIcon(),
+            'Quitting the second app did not unmerge back to a single app panel icon');
+
+        // 4. Quitting the last remaining app removes its panel icon
         win.delete(global.get_current_time());
-        await waitFor(() => !browserIcon() && browser.label.text === stoppedLabel,
+        await waitFor(() => !browserIcon() && !groupIcon() && browser.label.text === stoppedLabel,
             'A quitting app kept its panel icon or running marker');
 
-        // 4. Footer action "New Dynamic Sandbox…" opens Manager with --new
+        // 5. Footer action "New Dynamic Sandbox…" opens Manager with --new
         openMenu();
         this._newItem.activate(null);
         await waitFor(() => commands().includes('manager: --new'),

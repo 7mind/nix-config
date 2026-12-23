@@ -16,7 +16,7 @@ export XDG_CONFIG_DIRS="$work/config" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKT
 export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" GSETTINGS_BACKEND=keyfile
 export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 NSLAUNCH_TEST_LOG="$work/commands.log"
 export NSLAUNCH_TEST_RESTORE_PID="$XDG_RUNTIME_DIR/nslaunch/running/fixture.json" NSLAUNCH_TEST_RESTORED="$work/restored"
-export NSLAUNCH_TEST_BROWSER_PID="$XDG_RUNTIME_DIR/nslaunch/running/browser.json" NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
+export NSLAUNCH_TEST_BROWSER_PID="$XDG_RUNTIME_DIR/nslaunch/running/browser.json" NSLAUNCH_TEST_SECOND_PID="$XDG_RUNTIME_DIR/nslaunch/running/second.json" NSLAUNCH_TEST_RESTORE_SOCKET="$work/restore.sock"
 unset DISPLAY WAYLAND_DISPLAY
 staged_extension="$XDG_DATA_DIRS/gnome-shell/extensions/$uuid"
 mkdir -m 700 -p "$HOME" "$XDG_RUNTIME_DIR" "$staged_extension"
@@ -89,8 +89,10 @@ for ((try=0; try<60; try++)); do
                         if [[ $NSLAUNCH_TEST_KEEP_ICON == true ]]; then
                             grep -Fqx 'manager: --sandbox work' "$NSLAUNCH_TEST_LOG"
                         fi
+                        grep -Fqx 'manager: --sandbox travel' "$NSLAUNCH_TEST_LOG"
                         test "$(grep -Fxc 'launch: ts work slack' "$NSLAUNCH_TEST_LOG")" -eq 1
                         test "$(grep -Fxc 'launch: wg travel brave' "$NSLAUNCH_TEST_LOG")" -eq 1
+                        test "$(grep -Fxc 'launch: wg travel zoom' "$NSLAUNCH_TEST_LOG")" -eq 1
                     fi
                     gdbus call --session --timeout 2 --dest org.gnome.Shell --object-path /org/gnome/Shell \
                         --method org.gnome.Shell.Extensions.DisableExtension "$uuid" | grep -q true

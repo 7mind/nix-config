@@ -18,10 +18,15 @@ class TrayAppButton extends PanelMenu.Button {
 const ACTIVITY_REFRESH_SECONDS = 2;
 const START_HIDDEN_GRACE_US = 8 * GLib.USEC_PER_SEC;
 const MAX_ATTENTION_RESUPPRESS = 8;
+const SANDBOX_ICON = 'security-high-symbolic';
 const BACKEND_NAMES = {ts: 'Tailscale', wg: 'WireGuard', nb: 'NetBird', ssh: 'SSH Proxy'};
 
 export function appKey(target) {
     return `${target.profile}/${target.backend}/${target.appId}`;
+}
+
+export function sandboxIconKey(profile) {
+    return `sandbox/${profile}`;
 }
 
 export function appIcon(target, styleClass) {
@@ -31,14 +36,27 @@ export function appIcon(target, styleClass) {
     return new St.Icon({gicon, style_class: styleClass});
 }
 
-function applyTrayColor(icon, trayColor) {
+function applyTrayColor(icon, trayColor, {symbolic = false} = {}) {
     if (/^#[0-9a-f]{6}$/i.test(trayColor ?? '')) {
-        icon.set_style(`background-color: ${trayColor}; border-radius: 999px; padding: 2px;`);
+        const fg = symbolic ? ' color: #ffffff;' : '';
+        icon.set_style(`background-color: ${trayColor}; border-radius: 999px; padding: 2px;${fg}`);
         icon.set_x_align(Clutter.ActorAlign.CENTER);
         icon.set_y_align(Clutter.ActorAlign.CENTER);
     } else {
         icon.set_style('');
     }
+}
+
+function compareEntries(left, right) {
+    return left.target.app.localeCompare(right.target.app) ||
+        left.target.appId.localeCompare(right.target.appId) ||
+        left.target.backend.localeCompare(right.target.backend);
+}
+
+function formatBackends(entries) {
+    const names = [...new Set(entries.map(({target}) =>
+        BACKEND_NAMES[target.backend] ?? target.backend.toUpperCase()))];
+    return names.join(' · ');
 }
 
 export class SandboxApps {
@@ -226,26 +244,59 @@ export class SandboxApps {
             }
         }
         this._pollActivity(this._runningMonitor === null || apps.size > 0);
-        const shown = new Map([...apps].filter(([, {target, windows}]) => target.panelIcon &&
-            (target.showWhileVisible || windows.length === 0 || windows.some(window => window.minimized))));
+        const shownApps = [...apps.entries()].filter(([, {target, windows}]) => target.panelIcon &&
+            (target.showWhileVisible || windows.length === 0 || windows.some(window => window.minimized)));
+        const byProfile = new Map();
+        for (const [key, entry] of shownApps) {
+            const list = byProfile.get(entry.target.profile) ?? [];
+            list.push({key, ...entry});
+            byProfile.set(entry.target.profile, list);
+        }
+        const shownIcons = new Map();
+        for (const [profile, entries] of byProfile) {
+            entries.sort(compareEntries);
+            if (entries.length === 1) {
+                const [{key, target, windows}] = entries;
+                shownIcons.set(key, {kind: 'app', target, windows});
+            } else {
+                shownIcons.set(sandboxIconKey(profile), {kind: 'group', profile, entries});
+            }
+        }
         for (const [key, {panel}] of this._icons) {
-            if (!shown.has(key)) {
+            if (!shownIcons.has(key)) {
                 panel.destroy();
                 this._icons.delete(key);
             }
         }
-        for (const [key, {target, windows}] of shown) {
-            const item = this._icons.get(key) ?? this._addIcon(key, target);
-            item.target = target;
-            item.windows = windows;
-            if (item.trayColor !== target.trayColor) {
-                item.trayColor = target.trayColor;
-                applyTrayColor(item.icon, target.trayColor);
+        for (const [key, spec] of shownIcons) {
+            if (spec.kind === 'app') {
+                const {target, windows} = spec;
+                const item = this._icons.get(key) ?? this._addIcon(key, target);
+                item.target = target;
+                item.windows = windows;
+                if (item.trayColor !== target.trayColor) {
+                    item.trayColor = target.trayColor;
+                    applyTrayColor(item.icon, target.trayColor);
+                }
+                item.button.reactive = item.button.can_focus = true;
+                item.canToggle = windows.length > 0 || target.reopenHidden;
+                if (item.panel.menu?.isOpen)
+                    this._syncMenuItems(item);
+            } else {
+                const {profile, entries} = spec;
+                const trayColor = entries.find(entry => entry.target.trayColor)?.target.trayColor ?? null;
+                const item = this._icons.get(key) ?? this._addGroupIcon(key, profile, trayColor, entries);
+                item.entries = entries;
+                if (item.trayColor !== trayColor) {
+                    item.trayColor = trayColor;
+                    applyTrayColor(item.icon, trayColor, {symbolic: true});
+                }
+                item.countLabel.text = String(entries.length);
+                item.button.accessible_name = `${profile} (${entries.length} apps)`;
+                item.button.reactive = item.button.can_focus = true;
+                if (item.panel.menu?.isOpen)
+                    this._syncGroupMenuItems(item);
             }
-            item.button.reactive = item.button.can_focus = true;
-            item.canToggle = windows.length > 0 || target.reopenHidden;
-            if (item.panel.menu?.isOpen)
-                this._syncMenuItems(item);
         }
         this._onActivity(new Map([...apps].map(([key, {target, windows}]) =>
             [key, windows.length > 0 || target.reopenHidden])));
@@ -299,6 +350,218 @@ export class SandboxApps {
 
         Main.panel.addToStatusArea(`nslaunch-restore/${key}`, panel, 0, 'right');
         return item;
+    }
+
+    _addGroupIcon(key, profile, trayColor, entries) {
+        const name = `${profile} (${entries.length} apps)`;
+        const panel = new TrayAppButton(0.0, name, false);
+        const box = new St.BoxLayout({
+            orientation: Clutter.Orientation.HORIZONTAL,
+            style: 'spacing: 4px;',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        const icon = new St.Icon({icon_name: SANDBOX_ICON, style_class: 'system-status-icon'});
+        applyTrayColor(icon, trayColor, {symbolic: true});
+        const countLabel = new St.Label({
+            text: String(entries.length),
+            style: 'font-size: 0.78em; font-weight: bold;',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        box.add_child(icon);
+        box.add_child(countLabel);
+        const button = new St.Button({
+            accessible_name: name,
+            child: box,
+            button_mask: St.ButtonMask.PRIMARY | St.ButtonMask.SECONDARY,
+        });
+        panel.add_child(button);
+
+        const item = {
+            kind: 'group',
+            profile,
+            panel,
+            button,
+            icon,
+            countLabel,
+            entries,
+            trayColor,
+            rowSignature: null,
+            rows: new Map(),
+        };
+        this._buildGroupMenu(item);
+        this._icons.set(key, item);
+
+        button.connect('clicked', () => {
+            this._syncGroupMenuItems(item);
+            panel.menu.toggle();
+        });
+        button.connect('key-press-event', (_actor, event) => {
+            const sym = event.get_key_symbol();
+            if (sym === Clutter.KEY_Menu ||
+                (sym === Clutter.KEY_F10 && (event.get_state() & Clutter.ModifierType.SHIFT_MASK))) {
+                this._syncGroupMenuItems(item);
+                panel.menu.toggle();
+                return Clutter.EVENT_STOP;
+            }
+            return Clutter.EVENT_PROPAGATE;
+        });
+
+        Main.panel.addToStatusArea(`nslaunch-restore/${key}`, panel, 0, 'right');
+        return item;
+    }
+
+    _buildGroupMenu(item) {
+        const menu = item.panel.menu;
+        const header = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        const headerBox = new St.BoxLayout({
+            orientation: Clutter.Orientation.HORIZONTAL,
+            x_expand: true,
+            style: 'spacing: 10px;',
+        });
+        const headerIcon = new St.Icon({icon_name: SANDBOX_ICON, style_class: 'popup-menu-icon'});
+        applyTrayColor(headerIcon, item.trayColor, {symbolic: true});
+        const textBox = new St.BoxLayout({
+            orientation: Clutter.Orientation.VERTICAL,
+            x_expand: true,
+            style: 'spacing: 2px;',
+        });
+        const titleLabel = new St.Label({text: item.profile, style: 'font-weight: bold;'});
+        const subLabel = new St.Label({text: '', style: 'font-size: 0.85em; opacity: 0.78;'});
+        textBox.add_child(titleLabel);
+        textBox.add_child(subLabel);
+        headerBox.add_child(headerIcon);
+        headerBox.add_child(textBox);
+        header.add_child(headerBox);
+        menu.addMenuItem(header);
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const appsSection = new PopupMenu.PopupMenuSection();
+        menu.addMenuItem(appsSection);
+
+        menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        const hideAllItem = new PopupMenu.PopupMenuItem('Hide All');
+        hideAllItem.connect('activate', () => {
+            this.hideAll(item.entries.map(entry => entry.target));
+        });
+        menu.addMenuItem(hideAllItem);
+
+        let manageItem = null;
+        if (this._onManage) {
+            manageItem = new PopupMenu.PopupMenuItem(`Manage "${item.profile}"…`);
+            manageItem.connect('activate', () => {
+                this._onManage(item.profile);
+            });
+            menu.addMenuItem(manageItem);
+        }
+
+        const quitAllItem = new PopupMenu.PopupMenuItem('Quit All');
+        quitAllItem.connect('activate', () => {
+            this.quitAll(item.entries.map(entry => entry.target));
+        });
+        menu.addMenuItem(quitAllItem);
+
+        item.menuParts = {headerIcon, titleLabel, subLabel, appsSection, hideAllItem, manageItem, quitAllItem};
+        this._syncGroupMenuItems(item);
+    }
+
+    _syncGroupMenuItems(item) {
+        const {profile, entries, trayColor, menuParts} = item;
+        if (!menuParts)
+            return;
+        const backendsLabel = formatBackends(entries);
+        const sourceTag = entries.some(entry => entry.target.source === 'dynamic') ? ' · Dynamic' : '';
+        menuParts.titleLabel.text = profile;
+        menuParts.subLabel.text = `${backendsLabel}${sourceTag} · ${entries.length} running`;
+        applyTrayColor(menuParts.headerIcon, trayColor, {symbolic: true});
+
+        const backends = new Set(entries.map(entry => entry.target.backend));
+        const signature = entries.map(entry => `${entry.key}:${entry.target.icon}:${backends.size > 1 ? 1 : 0}`).join('|');
+        if (signature !== item.rowSignature) {
+            item.rowSignature = signature;
+            item.rows.clear();
+            menuParts.appsSection.removeAll();
+            for (const entry of entries) {
+                const {key, target} = entry;
+                const row = new PopupMenu.PopupBaseMenuItem();
+                const icon = appIcon(target, 'popup-menu-icon');
+                const titleText = backends.size > 1
+                    ? `${target.app} (${target.backend.toUpperCase()})`
+                    : target.app;
+                const label = new St.Label({
+                    text: titleText,
+                    x_expand: true,
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                const statusLabel = new St.Label({
+                    text: '',
+                    style: 'font-size: 0.85em; opacity: 0.72;',
+                    y_align: Clutter.ActorAlign.CENTER,
+                });
+                const hideBtn = new St.Button({
+                    child: new St.Icon({icon_name: 'window-minimize-symbolic', icon_size: 14}),
+                    accessible_name: `Hide ${target.app}`,
+                    style: 'padding: 2px 4px; border-radius: 4px;',
+                    y_align: Clutter.ActorAlign.CENTER,
+                    can_focus: true,
+                });
+                const quitBtn = new St.Button({
+                    child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 14}),
+                    accessible_name: `Quit ${target.app}`,
+                    style: 'padding: 2px 4px; border-radius: 4px;',
+                    y_align: Clutter.ActorAlign.CENTER,
+                    can_focus: true,
+                });
+                row.add_child(icon);
+                row.add_child(label);
+                row.add_child(statusLabel);
+                row.add_child(hideBtn);
+                row.add_child(quitBtn);
+
+                const record = {row, label, statusLabel, hideBtn, quitBtn, entry};
+                row.connect('activate', () => {
+                    const current = record.entry;
+                    const timestamp = global.get_current_time();
+                    item.panel.menu.close();
+                    if (current.windows.length > 0 || current.target.reopenHidden)
+                        this.activate(current.target, timestamp, {toggle: true, launchIfStopped: false});
+                });
+                hideBtn.connect('clicked', () => {
+                    item.panel.menu.close();
+                    this.hide(record.entry.target);
+                });
+                quitBtn.connect('clicked', () => {
+                    item.panel.menu.close();
+                    this.quit(record.entry.target);
+                });
+                menuParts.appsSection.addMenuItem(row);
+                item.rows.set(key, record);
+            }
+        }
+
+        let anyVisible = false;
+        for (const entry of entries) {
+            const record = item.rows.get(entry.key);
+            if (!record)
+                continue;
+            record.entry = entry;
+            const {target, windows} = entry;
+            const hasVisible = windows.some(w => !w.minimized && w.can_minimize());
+            if (hasVisible)
+                anyVisible = true;
+            if (windows.length === 0) {
+                record.statusLabel.text = target.reopenHidden ? 'Hidden' : 'No window';
+            } else if (windows.every(w => w.minimized)) {
+                record.statusLabel.text = 'Minimized';
+            } else {
+                record.statusLabel.text = '';
+            }
+            record.statusLabel.visible = record.statusLabel.text.length > 0;
+            record.hideBtn.visible = hasVisible;
+            record.label.opacity = (windows.length > 0 || target.reopenHidden) ? 255 : 150;
+        }
+        menuParts.hideAllItem.setSensitive(anyVisible);
     }
 
     _buildIconMenu(item) {
@@ -381,20 +644,28 @@ export class SandboxApps {
     }
 
     async hide(target) {
-        const key = appKey(target);
+        return this.hideAll([target]);
+    }
+
+    async hideAll(targets) {
+        if (targets.length === 0)
+            return;
         try {
             const state = await this._queryWindows();
             if (this._lifetime.is_cancelled())
                 return;
-            const running = this._runningApps(state).get(key);
-            if (!running)
-                return;
-            for (const window of running.windows) {
-                if (!window.minimized && window.can_minimize())
-                    window.minimize();
+            const apps = this._runningApps(state);
+            for (const target of targets) {
+                const running = apps.get(appKey(target));
+                if (!running)
+                    continue;
+                for (const window of running.windows) {
+                    if (!window.minimized && window.can_minimize())
+                        window.minimize();
+                }
             }
         } catch (_error) {
-            this._notifyFailure(target);
+            this._notifyFailure(targets[0]);
         } finally {
             if (!this._lifetime.is_cancelled())
                 this._schedule();
@@ -402,21 +673,29 @@ export class SandboxApps {
     }
 
     async quit(target) {
-        const key = appKey(target);
+        return this.quitAll([target]);
+    }
+
+    async quitAll(targets) {
+        if (targets.length === 0)
+            return;
         const timestamp = global.get_current_time();
         try {
             const state = await this._queryWindows();
             if (this._lifetime.is_cancelled())
                 return;
-            const running = this._runningApps(state).get(key);
-            if (running && running.windows.length > 0) {
-                for (const window of running.windows)
-                    window.delete(timestamp);
-            } else if (this._onStopApp) {
-                await this._onStopApp(target);
+            const apps = this._runningApps(state);
+            for (const target of targets) {
+                const running = apps.get(appKey(target));
+                if (running && running.windows.length > 0) {
+                    for (const window of running.windows)
+                        window.delete(timestamp);
+                } else if (this._onStopApp) {
+                    await this._onStopApp(target);
+                }
             }
         } catch (_error) {
-            this._notifyFailure(target);
+            this._notifyFailure(targets[0]);
         } finally {
             if (!this._lifetime.is_cancelled())
                 this._schedule();
