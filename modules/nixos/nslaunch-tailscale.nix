@@ -83,7 +83,7 @@ in
         fi
         exec ${lib.getExe exitNode} --force
         ;;
-      login|up)
+      login)
         shift
         exec ${lib.getExe pkgs.tailscale} --socket=${lib.escapeShellArg socketPath} up \
           --hostname=${lib.escapeShellArg hostname} --accept-dns "$@"

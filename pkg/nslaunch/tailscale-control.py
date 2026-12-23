@@ -31,7 +31,13 @@ class Tailscale:
         try:
             return subprocess.run([*self.command, *args], check=True, timeout=COMMAND_TIMEOUT,
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+        except subprocess.CalledProcessError as error:
+            detail = (error.stderr or error.stdout or "").strip()
+            if detail:
+                print(f"tailscale {' '.join(args)} failed (rc={error.returncode}): {detail}", file=sys.stderr)
+            raise ControlError("The sandbox Tailscale operation failed or timed out") from error
         except (OSError, subprocess.SubprocessError) as error:
+            print(f"tailscale {' '.join(args)} failed: {error}", file=sys.stderr)
             raise ControlError("The sandbox Tailscale operation failed or timed out") from error
 
     def status(self) -> dict:
@@ -80,14 +86,14 @@ def operation(request: dict, client: Tailscale, default_exit: str, lock_path: Pa
         state = status["BackendState"]
         if op == "connect":
             if state == "Stopped":
-                client.run("up", "--timeout=5s")
+                client.run("up")
             elif state != "Running":
                 raise ControlError("Tailscale is not ready to connect; check enrollment")
         elif op == "reconnect":
             if state != "Running":
                 raise ControlError("Tailscale is not connected")
             client.run("down")
-            client.run("up", "--timeout=5s")
+            client.run("up")
         elif op == "disconnect" and state != "Stopped":
             if state not in ("Running", "Starting"):
                 raise ControlError("Tailscale is not connected")

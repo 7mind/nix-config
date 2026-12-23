@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
+import contextlib
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import socket
@@ -37,7 +39,11 @@ class FakeClient:
 
     def run(self, *args):
         self.commands.append(args)
-        if args == ("up", "--timeout=5s"):
+        if args and args[0] == "up":
+            if len(args) > 1:
+                raise control.ControlError(
+                    "changing settings via 'tailscale up' requires mentioning all non-default flags"
+                )
             if self.fail_up:
                 raise control.ControlError("test up failed")
             self.observed["BackendState"] = "Running"
@@ -71,12 +77,12 @@ class ControlTest(unittest.TestCase):
     def test_connect_and_disconnect_return_fresh_observed_state(self):
         self.assertEqual(self.invoke("connect")["state"], "Running")
         self.assertEqual(self.invoke("disconnect")["state"], "Stopped")
-        self.assertEqual(self.client.commands, [("up", "--timeout=5s"), ("down",)])
+        self.assertEqual(self.client.commands, [("up",), ("down",)])
 
     def test_reconnect_cycles_only_the_connected_sandbox_and_preserves_exit(self):
         self.client.observed.update(BackendState="Running", ExitNodeStatus={"ID": "one", "Online": True})
         result = self.invoke("reconnect")
-        self.assertEqual(self.client.commands, [("down",), ("up", "--timeout=5s")])
+        self.assertEqual(self.client.commands, [("down",), ("up",)])
         self.assertEqual(result["state"], "Running")
         self.assertEqual(result["exit"], {"id": "one", "online": True})
 
@@ -118,6 +124,19 @@ class ControlTest(unittest.TestCase):
                 source.shutdown(socket.SHUT_WR)
                 with self.assertRaises((control.ControlError, ValueError)):
                     control.read_message(target, control.REQUEST_LIMIT)
+
+    def test_tailscale_run_logs_stderr_without_exposing_it_to_caller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failing = Path(directory) / "fake-tailscale"
+            failing.write_text("#!/bin/sh\necho 'secret diagnostic detail' >&2\nexit 1\n")
+            failing.chmod(0o755)
+            client = control.Tailscale(str(failing), "/nonexistent.sock")
+            stderr_capture = io.StringIO()
+            with contextlib.redirect_stderr(stderr_capture):
+                with self.assertRaises(control.ControlError) as raised:
+                    client.run("up")
+            self.assertNotIn("secret diagnostic detail", str(raised.exception))
+            self.assertIn("secret diagnostic detail", stderr_capture.getvalue())
 
 
 if __name__ == "__main__":
