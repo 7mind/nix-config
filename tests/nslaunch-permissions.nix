@@ -28,7 +28,13 @@ let
     if [[ $destination == network-check ]]; then
       exec ${pkgs.lib.getExe networkProbe} "$@"
     fi
-    test -z "''${DBUS_SESSION_BUS_ADDRESS:-}"
+    if [[ -n ''${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
+      test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$XDG_RUNTIME_DIR/portal.sock"
+      test -S "$XDG_RUNTIME_DIR/portal.sock"
+      test ! -e "$XDG_RUNTIME_DIR/nslaunch-link.sock"
+    else
+      test -S "$XDG_RUNTIME_DIR/nslaunch-link.sock"
+    fi
     read -r zone < '/mnt/read only/country'
     test "$zone" = 'fixture readonly'
     case "$destination" in
@@ -269,11 +275,13 @@ pkgs.testers.runNixOSTest {
     assert work_browser != "/home/${owner}/.config/BraveSoftware/Brave-Browser", work_browser
     machine.succeed("test -d " + shlex.quote(work_browser))
     machine.succeed(user + "nslaunch wg work invocation default")
-    machine.succeed(user + "nslaunch wg work slack sign-in")
-    machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
-    machine.succeed(user + "nslaunch wg work zoom zoom-sign-in")
-    machine.succeed("grep -Fx 'same sandbox zoom callback' ${home}/zoom-callback")
-    machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -print)\"")
+    for flags in ("", "--portal-urls "):
+        machine.succeed(user + "rm -f ${home}/callback ${home}/zoom-callback")
+        machine.succeed(user + "nslaunch " + flags + "wg work slack sign-in")
+        machine.succeed("grep -Fx 'same sandbox callback' ${home}/callback")
+        machine.succeed(user + "nslaunch " + flags + "wg work zoom zoom-sign-in")
+        machine.succeed("grep -Fx 'same sandbox zoom callback' ${home}/zoom-callback")
+        machine.wait_until_succeeds("test -z \"$(find ${runtime} -maxdepth 1 -name 'nslaunch-link-*' -o -name 'nslaunch-portal-*')\"")
     inode = machine.succeed("stat -Lc %i /run/netns/wg-hostfs").strip()
     host_env = user + "NSLAUNCH_EXPECTED_NETNS=" + inode
     host = host_env + " nslaunch wg hostfs "

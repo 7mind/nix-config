@@ -80,6 +80,21 @@ Set `apps.<app>.permissions` (or `brave.permissions`) on the profile. Each grant
 
 With `apps.slack.browserSignIn = "slack"` or `apps.zoom.browserSignIn = "zoom"`, the app’s sign-in buttons open its HTTPS sign-in link in an available browser in the same profile and VPN (preferring an already-running browser in that sandbox, otherwise launching Brave, Chromium, or Firefox). Returning from the browser sends `slack://` callbacks to Slack and `zoommtg://` / `zoomus://` callbacks to Zoom in the same sandbox. The link handler rejects unrelated URLs, `http://`, local files, and other schemes. It does not expose the host desktop bus or pass the login to the host browser. Fully quit the sandboxed apps after enabling the option so older instances do not receive links without the handler.
 
+### Try the portal experiments
+
+Both switches are off by default. Put either or both before the backend. Fully quit the app **and** the profile browser before switching URL modes; relaunching into a running instance does not change its sandbox.
+
+```bash
+nslaunch wg work zoom                         # existing URL and file policy
+nslaunch --portal-urls wg work zoom           # same routes through the private OpenURI portal
+nslaunch --portal-files wg work firefox       # FileChooser.OpenFile, if the app uses the portal
+nslaunch --portal-urls --portal-files wg work zoom
+```
+
+`--portal-urls` changes the browser-opening transport, not the destinations. Both `xdg-open` and direct `OpenURI` requests use the same allowlisted router. The browser and the callback app are launched in the originating profile and VPN; arbitrary links are denied rather than sent to the host browser. Use it on apps and browsers that have declared sign-in routes.
+
+`--portal-files` gives a portal-aware app read-only snapshots of regular files selected in the desktop file chooser. It refuses paths containing symlinks and caps copied data at 64 MiB per launch. Edits to the originals are not reflected in the snapshots. This does not allow save/export, folder selection, or drag-and-drop. For a test with no Downloads grant, use a profile with **Share Downloads** off and no app-level Downloads override. Portal support varies by app; a file dialog drawn by an app itself does not have host access. The launcher stages copies in its private runtime directory and removes them on normal teardown. File selection requires the normal desktop bus at `$XDG_RUNTIME_DIR/bus`. Missing portal services, failed setup, or a mount overlapping private portal state refuse the experimental launch. Neither switch exposes the host session bus. Both require filesystem isolation.
+
 ### Desktop settings
 
 Brave and apps with `gnomeAppearance = true` read GNOME's title-bar layout at startup, including button order and side. They use Adwaita's dark GTK variant when GNOME prefers dark. The launcher does not share the host settings database or track live changes.

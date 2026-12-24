@@ -14,7 +14,8 @@ from pathlib import Path, PurePosixPath
 import re
 import tempfile
 
-from desktop_links import DIRECTORY_PREFIX, HOST_SOCKET, LINK_URI, SOCKET_NAME
+from desktop_links import DIRECTORY_PREFIX, HOST_SOCKET, LINK_URI, POLICIES, SOCKET_NAME, callback_schemes, parse_routes
+import desktop_portal_paths as portal
 from nslaunch_status import running_app
 
 
@@ -24,7 +25,7 @@ CWD_MOUNT = MOUNT_ROOT / "cwd"
 LINK_BIN_DIR = "/run/nslaunch/bin"
 LINK_OPENER_PATH = f"{LINK_BIN_DIR}/xdg-open"
 LINK_XDG_DIR = "/run/nslaunch/xdg"
-LINK_HANDLER_SCHEMES = ("slack", "zoommtg", "zoomus")
+LINK_HANDLER_SCHEMES = callback_schemes(tuple(POLICIES))
 MACHINE_ID_FILE = "machine-id"
 MACHINE_ID_PATTERN = re.compile(rb"^[0-9a-f]{32}\n$")
 HOSTS_CONTENT = b"127.0.0.1 localhost\n::1 localhost\n"
@@ -157,19 +158,29 @@ def shared_mounts(grants: list[MountGrant], mount_cwd: bool, stack: ExitStack, p
     return args
 
 
-def link_mount(opener: Path, runtime: Path, uid: int, stack: ExitStack, pass_fds: list[int]) -> list[str]:
-    host_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
-    address = Path(os.environ.get(HOST_SOCKET, ""))
-    if (not opener.is_absolute() or not host_runtime.is_absolute() or address.name != SOCKET_NAME
-            or address.parent.parent != host_runtime or not address.parent.name.startswith(DIRECTORY_PREFIX)):
-        raise ValueError("invalid sign-in link broker path")
-    directory = private_directory(address.parent, uid, stack)
-    source_fd = os.open(address.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
-    stack.callback(os.close, source_fd)
-    info = os.fstat(source_fd)
-    if info.st_uid != uid or not stat.S_ISSOCK(info.st_mode) or info.st_mode & 0o077:
-        raise ValueError("invalid sign-in link broker socket")
-    mime_types = [f"x-scheme-handler/{scheme}" for scheme in LINK_HANDLER_SCHEMES]
+def link_mount(opener: Path, runtime: Path, uid: int, schemes: tuple[str, ...], expose_legacy_socket: bool,
+               stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    if not opener.is_absolute():
+        raise ValueError("invalid sign-in link opener path")
+    # Keep the shim below /run so nested buildFHSEnv apps see it too.
+    args = ["--symlink", str(opener), LINK_OPENER_PATH]
+    if expose_legacy_socket:
+        host_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+        address = Path(os.environ.get(HOST_SOCKET, ""))
+        if (not host_runtime.is_absolute() or address.name != SOCKET_NAME
+                or address.parent.parent != host_runtime or not address.parent.name.startswith(DIRECTORY_PREFIX)):
+            raise ValueError("invalid sign-in link broker path")
+        directory = private_directory(address.parent, uid, stack)
+        source_fd = os.open(address.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+        stack.callback(os.close, source_fd)
+        info = os.fstat(source_fd)
+        if info.st_uid != uid or not stat.S_ISSOCK(info.st_mode) or info.st_mode & 0o077:
+            raise ValueError("invalid sign-in link broker socket")
+        pass_fds.append(source_fd)
+        args += ["--ro-bind-fd", str(source_fd), str(runtime / SOCKET_NAME)]
+    if not schemes:
+        return args
+    mime_types = [f"x-scheme-handler/{scheme}" for scheme in schemes]
     desktop_entry = (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -190,14 +201,61 @@ def link_mount(opener: Path, runtime: Path, uid: int, stack: ExitStack, pass_fds
     stack.callback(os.close, mimeapps_fd)
     mimeinfo_fd = data_file("nslaunch-link-mimeinfo", mimeinfo)
     stack.callback(os.close, mimeinfo_fd)
-    pass_fds.extend((source_fd, desktop_fd, mimeapps_fd, mimeinfo_fd))
-    # Mount under /run/nslaunch rather than /usr so nested buildFHSEnv apps (e.g. Zoom) keep xdg-open.
-    return ["--ro-bind-fd", str(source_fd), str(runtime / SOCKET_NAME),
-            "--symlink", str(opener), LINK_OPENER_PATH,
-            "--ro-bind-data", str(desktop_fd), f"{LINK_XDG_DIR}/applications/nslaunch-link-opener.desktop",
+    pass_fds.extend((desktop_fd, mimeapps_fd, mimeinfo_fd))
+    return [*args, "--ro-bind-data", str(desktop_fd), f"{LINK_XDG_DIR}/applications/nslaunch-link-opener.desktop",
             "--ro-bind-data", str(mimeapps_fd), f"{LINK_XDG_DIR}/applications/mimeapps.list",
             "--ro-bind-data", str(mimeinfo_fd), f"{LINK_XDG_DIR}/applications/mimeinfo.cache",
             "--setenv", "XDG_DATA_DIRS", LINK_XDG_DIR]
+
+
+def file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def portal_mount(runtime: Path, uid: int, files: bool, shared_fds: list[int],
+                 stack: ExitStack, pass_fds: list[int]) -> list[str]:
+    host_runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    source = Path(os.environ.get(portal.HOST_PORTAL_SOCKET, ""))
+    if (not host_runtime.is_absolute() or source.parent.parent != host_runtime
+            or not source.parent.name.startswith(portal.DIRECTORY_PREFIX) or source.name != portal.SOCKET):
+        raise ValueError("invalid private portal socket path")
+    protected = [path.resolve() for path in (source.parent, host_runtime / "bus", host_runtime / "doc")]
+    protected_objects = {file_identity(path) for path in protected} - {None}
+    covering_objects = {file_identity(p) for path in protected for p in (path, *path.parents)} - {None}
+    for fd in shared_fds:
+        # Check the object bwrap will actually mount, not a second lookup of its supplied path.
+        info = os.fstat(fd)
+        identity = (info.st_dev, info.st_ino)
+        resolved = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if (not resolved.is_absolute() or file_identity(resolved) != identity
+                or any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in protected)
+                or identity in covering_objects
+                or any(file_identity(parent) in protected_objects for parent in resolved.parents)):
+            raise ValueError("a shared path overlaps private portal or desktop bus state")
+    parent = private_directory(source.parent, uid, stack)
+    socket_fd = os.open(source.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, socket_fd)
+    info = os.fstat(socket_fd)
+    if info.st_uid != uid or not stat.S_ISSOCK(info.st_mode) or info.st_mode & 0o077:
+        raise ValueError("invalid private portal socket")
+    pass_fds.append(socket_fd)
+    guest_socket = runtime / portal.SOCKET
+    args = ["--ro-bind-fd", str(socket_fd), str(guest_socket),
+            "--setenv", "DBUS_SESSION_BUS_ADDRESS", f"unix:path={guest_socket}"]
+    if files:
+        view = Path(os.environ.get(portal.HOST_DOCUMENT_VIEW, ""))
+        if view.parent != host_runtime / "doc/by-app" or not re.fullmatch(
+                re.escape(portal.APP_ID_PREFIX) + r"[0-9a-f]{32}", view.name):
+            raise ValueError("invalid scoped document portal view")
+        view_fd = os.open(view, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, view_fd)
+        pass_fds.append(view_fd)
+        args += ["--ro-bind-fd", str(view_fd), str(portal.guest_documents(uid))]
+    return args
 
 
 def data_file(name: str, data: bytes) -> int:
@@ -318,7 +376,7 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
            audio: bool, camera: bool, downloads: Path | None, downloads_optional: bool, link_opener: Path | None,
            mounts: list[MountGrant], mount_cwd: bool, app_tag: list[str] | None, start_hidden: bool,
-           command: list[str]) -> int:
+           portal_routes: str | None, portal_files: bool, command: list[str]) -> int:
     uid, gid = os.getuid(), os.getgid()
     if uid == 0:
         raise ValueError("app sandbox must run as an unprivileged user")
@@ -376,10 +434,16 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
             desktop += audio_mount(runtime, uid, stack, pass_fds)
         if camera:
             desktop += camera_mounts()
+        grant_start = len(pass_fds)
         if downloads is not None:
             desktop += downloads_mount(downloads, home_fd, uid, stack, pass_fds, optional=downloads_optional)
+        shared_files = shared_mounts(mounts, mount_cwd, stack, pass_fds)
+        if portal_routes is not None or portal_files:
+            desktop += portal_mount(runtime, uid, portal_files, [home_fd, tmp_fd, *pass_fds[grant_start:]], stack, pass_fds)
         if link_opener is not None:
-            desktop += link_mount(link_opener, runtime, uid, stack, pass_fds)
+            schemes = (LINK_HANDLER_SCHEMES if portal_routes is None
+                       else callback_schemes(tuple(route.policy for route in parse_routes(portal_routes))))
+            desktop += link_mount(link_opener, runtime, uid, schemes, portal_routes is None, stack, pass_fds)
             desktop += ["--setenv", "PATH", f"{LINK_BIN_DIR}:{bin_path}"]
             if (uri := os.environ.get(LINK_URI)) is not None:
                 # Avoid leaving an OAuth URL in the long-lived wrapper and bwrap command lines.
@@ -388,7 +452,6 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 pass_fds.append(uri_fd)
                 desktop += ["--args", str(uri_fd)]
                 command = [sys.executable, str(Path(__file__).with_name("desktop_links.py")), "exec", "--", *command]
-        shared_files = shared_mounts(mounts, mount_cwd, stack, pass_fds)
         if app_tag is not None:
             args += ["--setenv", "NSLAUNCH_PROFILE", app_tag[0],
                      "--setenv", "NSLAUNCH_BACKEND", app_tag[1],
@@ -424,6 +487,8 @@ def main() -> int:
     parser.add_argument("--downloads", type=Path)
     parser.add_argument("--downloads-try", type=Path)
     parser.add_argument("--link-opener", type=Path)
+    parser.add_argument("--portal-url-routes")
+    parser.add_argument("--portal-files", action="store_true")
     parser.add_argument("--ro-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
     parser.add_argument("--rw-mount", nargs=2, action="append", default=[], metavar=("SOURCE", "TARGET"))
     parser.add_argument("--mount-cwd", action="store_true")
@@ -439,7 +504,8 @@ def main() -> int:
         return launch(args.bwrap, args.home, args.tmp, args.netns_inode, args.namespace_config,
                       args.bin_path, args.certificate_archive, args.gnome_title_bar, args.gnome_dark,
                       args.audio, args.camera, downloads, downloads_optional, args.link_opener, mounts,
-                      args.mount_cwd, args.app_tag, args.start_hidden, args.command)
+                      args.mount_cwd, args.app_tag, args.start_hidden, args.portal_url_routes, args.portal_files,
+                      args.command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"nslaunch: {error}", file=sys.stderr)
         return 1

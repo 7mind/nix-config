@@ -50,6 +50,9 @@ let
       ../../pkg/nslaunch/app-sandbox.py
       ../../pkg/nslaunch/nslaunch_status.py
       ../../pkg/nslaunch/desktop_links.py
+      ../../pkg/nslaunch/desktop_portal.py
+      ../../pkg/nslaunch/desktop_portal_paths.py
+      ../../pkg/nslaunch/desktop_files.py
       ../../pkg/nslaunch/nslaunch_state.py
       ../../pkg/nslaunch/dynamicd.py
       ../../pkg/nslaunch/ssh_tunnel.py
@@ -59,6 +62,12 @@ let
     ];
   };
   desktopLinks = "${lib.getExe pkgs.python3} ${sandboxSources}/desktop_links.py";
+  portalPython = pkgs.python3.withPackages (ps: [ ps.pygobject3 ]);
+  desktopPortal = "${lib.getExe portalPython} ${sandboxSources}/desktop_portal.py";
+  portalLinkOpener = pkgs.writeShellScript "nslaunch-portal-link-opener" ''
+    unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
+    exec ${desktopPortal} open -- "$@"
+  '';
   linkOpener = pkgs.writeShellScript "nslaunch-link-opener" ''
     unset LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH
     exec ${desktopLinks} open -- "$@"
@@ -412,6 +421,10 @@ let
           timeout 2s ${lib.getExe' pkgs.glib.bin "gsettings"} --schemadir ${gnomeSchemas} get "$@"
         }
         run_network() {
+          if [[ $portal_urls == true || $portal_files == true ]]; then
+            echo 'nslaunch: portal experiments require an isolated app' >&2
+            exit 2
+          fi
           export PATH="${isolatedSsh}/bin:$PATH"
           exec "$@"
         }
@@ -428,10 +441,27 @@ let
         }
         run_app() (
           local profile=$1 backend=$2 namespace=$3 app_id=$4 app=$5 gnome_appearance=$6 link_routes=$7
-          local profile_home app_tmp expected_netns scheme button_layout
-          local -a desktop_args=() broker=()
+          local profile_home app_tmp expected_netns scheme button_layout opener
+          local -a desktop_args=() broker=() portal_wrapper=() link_flags=() portal_flags=()
           shift 7
           umask 077
+          if [[ $portal_urls == true ]]; then
+            if [[ $link_routes == none ]]; then
+              echo 'nslaunch: URL portal requires a declared sign-in route' >&2
+              return 2
+            fi
+            link_flags+=(--portal-urls)
+            portal_flags+=(--urls)
+            desktop_args+=(--portal-url-routes "$link_routes")
+          fi
+          if [[ $portal_files == true ]]; then
+            portal_flags+=(--files)
+            desktop_args+=(--portal-files)
+          fi
+          if (( ''${#portal_flags[@]} )); then
+            portal_wrapper=(${desktopPortal} run --daemon ${lib.getExe' pkgs.dbus "dbus-daemon"} \
+              --proxy ${lib.getExe pkgs.xdg-dbus-proxy} "''${portal_flags[@]}" --display-name "$app — $profile ($backend)" --)
+          fi
           if [[ $start_hidden == true ]]; then
             desktop_args+=(--start-hidden)
           fi
@@ -456,10 +486,12 @@ let
           mkdir -p -- "$app_tmp" "$profile_home"
           expected_netns=$(stat -Lc %i "/run/netns/$namespace")
           if [[ $link_routes != none ]]; then
-            broker=(${desktopLinks} run "$0" "$backend" "$profile" "$link_routes" --)
-            desktop_args+=(--link-opener ${linkOpener})
+            broker=(${desktopLinks} run "''${link_flags[@]}" "$0" "$backend" "$profile" "$link_routes" --)
+            opener=${linkOpener}
+            if [[ $portal_urls == true ]]; then opener=${portalLinkOpener}; fi
+            desktop_args+=(--link-opener "$opener")
           fi
-          exec "''${broker[@]}" ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
+          exec "''${broker[@]}" "''${portal_wrapper[@]}" ${config.security.wrapperDir}/nslaunch-enter-netns "$namespace" \
             ${lib.getExe pkgs.python3} ${sandboxSources}/app-sandbox.py \
             --bwrap ${lib.getExe pkgs.bubblewrap} --home "$profile_home" --tmp "$app_tmp" \
             --netns-inode "$expected_netns" --namespace-config "/etc/netns/$namespace" \
@@ -469,18 +501,24 @@ let
         printf '%s\n' 'Usage: nslaunch [OPTIONS] ts|wg|nb|ssh PROFILE COMMAND [ARGS...]' \
           '  --unsandboxed               Use the VPN namespace and host filesystem' \
           '  --start-hidden              Start the application hidden/minimized to its panel icon' \
+          '  --portal-urls               Try same-profile OpenURI for an app with sign-in routes' \
+          '  --portal-files              Try read-only file selection through the desktop portal' \
           '  --ro-mount SOURCE TARGET    Share a host path read-only under /mnt' \
           '  --rw-mount SOURCE TARGET    Share a host path read-write under /mnt' \
           '  --mount-cwd                 Share the working directory at /mnt/cwd and start there'
       }
       network_only=false
       start_hidden=false
+      portal_urls=false
+      portal_files=false
       invocation_mounts=()
       while (( $# )); do
         case "$1" in
           --help|-h) usage; exit 0 ;;
           --unsandboxed) network_only=true; shift ;;
           --start-hidden) start_hidden=true; shift ;;
+          --portal-urls) portal_urls=true; shift ;;
+          --portal-files) portal_files=true; shift ;;
           --mount-cwd) invocation_mounts+=("$1"); shift ;;
           --ro-mount|--rw-mount)
             if (( $# < 3 )) || [[ $2 != /* || $3 != /* ]]; then

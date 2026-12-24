@@ -24,7 +24,6 @@ LINK_URI = "NSLAUNCH_LINK_URI"
 APP_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,23}$")
 SLACK_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*slack\.com")
 ZOOM_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*(?:zoom\.us|zoom\.com|zoomgov\.com)|accounts\.google\.com")
-POLICIES = ("slack-web", "zoom-web", "slack-callback", "zoom-callback")
 BACKENDS = ("ts", "wg", "nb", "ssh")
 URI_LIMIT = 16384
 IO_TIMEOUT = 2
@@ -33,9 +32,29 @@ PENDING_LIMIT = 4
 
 
 @dataclass(frozen=True)
+class LinkPolicy:
+    schemes: tuple[str, ...]
+    web_host: re.Pattern[str] | None
+    case_sensitive_prefix: bool
+
+
+POLICIES = {
+    "slack-web": LinkPolicy(("https",), SLACK_HOST, False),
+    "zoom-web": LinkPolicy(("https",), ZOOM_HOST, False),
+    "slack-callback": LinkPolicy(("slack",), None, True),
+    "zoom-callback": LinkPolicy(("zoommtg", "zoomus"), None, False),
+}
+
+
+@dataclass(frozen=True)
 class LinkRoute:
     policy: str
     target: str
+
+
+def callback_schemes(policies: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(scheme for name in policies if POLICIES[name].web_host is None
+                               for scheme in POLICIES[name].schemes))
 
 
 def parse_routes(spec: str) -> tuple[LinkRoute, ...]:
@@ -61,19 +80,15 @@ def allowed_uri(uri: str, policy: str) -> bool:
         return False
     try:
         parsed = urlsplit(uri)
-        if policy == "slack-web":
-            return (parsed.scheme == "https" and parsed.username is None and parsed.port in (None, 443)
-                    and SLACK_HOST.fullmatch(parsed.hostname or "") is not None)
-        if policy == "zoom-web":
-            return (parsed.scheme == "https" and parsed.username is None and parsed.port in (None, 443)
-                    and ZOOM_HOST.fullmatch(parsed.hostname or "") is not None)
-        if policy == "slack-callback":
-            return uri.startswith("slack://") and bool(parsed.netloc) and parsed.username is None
-        if policy == "zoom-callback":
-            return (parsed.scheme in ("zoommtg", "zoomus")
-                    and uri[:len(parsed.scheme) + 3].lower() == f"{parsed.scheme}://"
-                    and bool(parsed.netloc) and parsed.username is None)
-        return False
+        rule = POLICIES.get(policy)
+        if rule is None or parsed.scheme not in rule.schemes or parsed.username is not None:
+            return False
+        if rule.web_host is not None:
+            return parsed.port in (None, 443) and rule.web_host.fullmatch(parsed.hostname or "") is not None
+        prefix = uri[:len(parsed.scheme) + 3]
+        if not rule.case_sensitive_prefix:
+            prefix = prefix.lower()
+        return prefix == f"{parsed.scheme}://" and bool(parsed.netloc)
     except ValueError:
         return False
 
@@ -116,7 +131,7 @@ def read_request(connection: socket.socket, uid: int, routes: tuple[LinkRoute, .
 
 
 def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
-                 routes: tuple[LinkRoute, ...], command: list[str]) -> int:
+                 routes: tuple[LinkRoute, ...], portal_urls: bool, command: list[str]) -> int:
     info = runtime.stat(follow_symlinks=False)
     uid = os.getuid()
     if uid == 0 or not runtime.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
@@ -132,6 +147,7 @@ def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
         listener.settimeout(POLL_INTERVAL)
         child = subprocess.Popen(command, env={**os.environ, HOST_SOCKET: address})
         pending = []
+        launch_command = [launcher, *(["--portal-urls"] if portal_urls else []), backend, profile]
         try:
             while child.poll() is None:
                 pending = [process for process in pending if process.poll() is None]
@@ -145,7 +161,7 @@ def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
                         uri, target = read_request(connection, uid, routes, runtime, backend, profile)
                         if len(pending) >= PENDING_LIMIT:
                             raise ValueError("too many pending launches")
-                        pending.append(subprocess.Popen([launcher, backend, profile, target],
+                        pending.append(subprocess.Popen([*launch_command, target],
                                                         env={**os.environ, LINK_URI: uri},
                                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                         stderr=subprocess.DEVNULL))
@@ -165,10 +181,9 @@ def run_launcher(runtime: Path, launcher: str, backend: str, profile: str,
         return child.returncode if child.returncode >= 0 else 128 - child.returncode
 
 
-def request_open(uri: str) -> int:
+def send_link_request(address: Path, uri: str) -> None:
     if not uri.isascii() or len(uri) > URI_LIMIT or any(ord(char) <= 32 or ord(char) == 127 for char in uri):
         raise ValueError("invalid link")
-    address = Path(os.environ["XDG_RUNTIME_DIR"]) / SOCKET_NAME
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(IO_TIMEOUT + POLL_INTERVAL)
         connection.connect(str(address))
@@ -176,13 +191,13 @@ def request_open(uri: str) -> int:
         with connection.makefile("rb") as stream:
             if stream.readline(8) != b"ok\n":
                 raise ValueError("link not accepted")
-    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
     host = commands.add_parser("run")
+    host.add_argument("--portal-urls", action="store_true")
     host.add_argument("launcher")
     host.add_argument("backend", choices=BACKENDS)
     host.add_argument("profile")
@@ -193,13 +208,14 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.operation == "open":
-            return request_open(args.uri)
+            send_link_request(Path(os.environ["XDG_RUNTIME_DIR"]) / SOCKET_NAME, args.uri)
+            return 0
         if args.operation == "exec":
             uri = os.environ.pop(LINK_URI)
             os.execv(args.command[0], [*args.command, uri])
         routes = parse_routes(args.routes)
         return run_launcher(Path(os.environ["XDG_RUNTIME_DIR"]),
-                            args.launcher, args.backend, args.profile, routes, args.command)
+                            args.launcher, args.backend, args.profile, routes, args.portal_urls, args.command)
     except (OSError, KeyError, ValueError):
         print("nslaunch: could not route sign-in link within this sandbox", file=sys.stderr)
         return 1

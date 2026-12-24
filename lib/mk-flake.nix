@@ -217,6 +217,7 @@ in
             nslaunch-gnome = import ../tests/nslaunch-gnome.nix { inherit pkgs; };
             nslaunch-wireguard = import ../tests/nslaunch-wireguard.nix { inherit pkgs; };
             nslaunch-permissions = import ../tests/nslaunch-permissions.nix { inherit pkgs; };
+            nslaunch-portals = import ../tests/nslaunch-portals.nix { inherit pkgs; };
             nslaunch-dynamic = import ../tests/nslaunch-dynamic.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };

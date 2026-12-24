@@ -101,6 +101,60 @@ print(datetime.fromtimestamp(1782907200).astimezone().strftime('%z'))
         override = self.run_app(probe, host_prefix=host)
         self.assertEqual((override.returncode, override.stdout.splitlines()), (0, [zone, "+0545"]), override.stderr)
 
+    def test_portal_mounts_only_the_selected_view_and_sets_the_private_bus(self):
+        portal = self.runtime / "nslaunch-portal-fixture"
+        portal.mkdir(mode=0o700)
+        docs = self.runtime / "doc"
+        own = docs / "by-app" / ("io.smind.Nslaunch.Portal.p" + "0" * 32)
+        own.mkdir(parents=True)
+        (own / "selected").write_text("selected fixture")
+        (docs / "unselected").touch()
+        self.env.update(NSLAUNCH_PORTAL_SOCKET=str(portal / "portal.sock"), NSLAUNCH_PORTAL_DOCUMENT_VIEW=str(own))
+        probe = """
+import os, socket, sys
+from pathlib import Path
+runtime = Path(os.environ['XDG_RUNTIME_DIR'])
+address = os.environ['DBUS_SESSION_BUS_ADDRESS']
+assert address == 'unix:path=' + str(runtime / 'portal.sock')
+assert not (runtime / 'bus').exists()
+assert not (runtime / 'doc/unselected').exists()
+assert not (runtime / 'doc/by-app').exists()
+if sys.argv[1] == 'files':
+    selected = runtime / 'doc/selected'
+    assert selected.read_text() == 'selected fixture'
+    try:
+        selected.write_text('mutated')
+    except OSError:
+        pass
+    else:
+        raise AssertionError('document was mounted writable')
+else:
+    assert not (runtime / 'doc').exists()
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect(address.removeprefix('unix:path='))
+    connection.sendall(sys.argv[1].encode())
+"""
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(self.env["NSLAUNCH_PORTAL_SOCKET"])
+            (portal / "portal.sock").chmod(0o600)
+            listener.listen()
+            listener.settimeout(1)
+            alias = self.root / "runtime-alias"
+            alias.mkdir()
+            aliased_host = (BWRAP, "--dev-bind", "/", "/", "--bind", self.runtime, alias, "--")
+            for source, host in ((self.runtime, ()), (alias, aliased_host)):
+                overlap = self.run_app("print('started')", host_prefix=host,
+                                       sandbox_options=("--portal-files", "--ro-mount", source, "/mnt/runtime"))
+                self.assertEqual((overlap.returncode, overlap.stdout), (1, ""), overlap.stderr)
+                self.assertIn("shared path overlaps", overlap.stderr)
+            for mode, option in (("files", ("--portal-files",)), ("urls", ("--portal-url-routes", "slack-web:firefox"))):
+                result = self.run_app(probe, mode, sandbox_options=option)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                peer, _ = listener.accept()
+                with peer:
+                    self.assertEqual(peer.recv(16), mode.encode())
+        self.assertEqual((own / "selected").read_text(), "selected fixture")
+
     def test_wayland_grant_only_exposes_named_socket(self):
         self.env["WAYLAND_DISPLAY"] = "wayland-test"
         with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as private:
