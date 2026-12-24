@@ -298,6 +298,22 @@ def lease(directory: int, namespace: int, temp_dir: int, uid: int, stack: ExitSt
         return fd, machine_id
 
 
+def timezone_args() -> list[str]:
+    zoneinfo = Path("/etc/zoneinfo")
+    localtime = Path("/etc/localtime")
+    args = ["--ro-bind-try", str(zoneinfo), str(zoneinfo), "--setenv", "TZDIR", str(zoneinfo)]
+    localtime_args = ["--ro-bind-try", str(localtime), str(localtime)]
+    if localtime.is_symlink():
+        target = Path(os.path.normpath(localtime.parent / localtime.readlink()))
+        if target.is_relative_to(zoneinfo) and target.is_file() and target.resolve() == localtime.resolve():
+            # A bind dereferences localtime, losing the zone ID that ICU reads from the link.
+            localtime_args = ["--symlink", str(target), str(localtime)]
+    args += localtime_args
+    if "TZ" in os.environ:
+        args += ["--setenv", "TZ", os.environ["TZ"]]
+    return args
+
+
 def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namespace_config: Path,
            bin_path: Path, certificate_archive: Path | None, title_bar: list[str] | None, gnome_dark: bool,
            audio: bool, camera: bool, downloads: Path | None, downloads_optional: bool, link_opener: Path | None,
@@ -334,7 +350,7 @@ def launch(bwrap: Path, home: Path, temporary: Path, expected_netns: int, namesp
                 "--ro-bind", str(namespace_config / "resolv.conf"), "/etc/resolv.conf",
                 "--ro-bind", str(namespace_config / "nsswitch.conf"), "/etc/nsswitch.conf",
                 "--ro-bind", "/etc/os-release", "/etc/os-release",
-                "--ro-bind-try", "/etc/localtime", "/etc/localtime", "--ro-bind-try", "/etc/zoneinfo", "/etc/zoneinfo",
+                *timezone_args(),
                 "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--ro-bind-try", "/etc/fonts", "/etc/fonts",
                 "--ro-bind-data", str(passwd), "/etc/passwd", "--ro-bind-data", str(group), "/etc/group",
                 "--ro-bind-data", str(hosts_fd), "/etc/hosts", "--ro-bind-data", str(machine_id_fd), "/etc/machine-id",

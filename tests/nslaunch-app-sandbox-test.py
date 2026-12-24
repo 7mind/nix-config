@@ -11,7 +11,7 @@ from pathlib import Path
 
 RUNNER = Path(__file__).resolve().parents[1] / "pkg/nslaunch/app-sandbox.py"
 PYTHON = Path(sys.executable).resolve()
-BWRAP = shutil.which("bwrap")
+BWRAP = Path(shutil.which("bwrap")).resolve()
 BIN_PATH = PYTHON.parent
 NETNS = Path("/proc/self/ns/net").stat().st_ino
 PIDNS = Path("/proc/self/ns/pid").stat().st_ino
@@ -32,8 +32,8 @@ class SandboxTest(unittest.TestCase):
                         DBUS_SESSION_BUS_ADDRESS="host-session-bus", PULSE_SERVER="host-pulse", DISPLAY=":0", WAYLAND_DISPLAY="",
                         XDG_SESSION_TYPE="x11")
 
-    def run_app(self, code, *args, home=None, netns=NETNS, pass_fds=(), sandbox_options=()):
-        return subprocess.run([PYTHON, RUNNER, "--bwrap", BWRAP, "--home", home or self.home,
+    def run_app(self, code, *args, home=None, netns=NETNS, pass_fds=(), sandbox_options=(), host_prefix=()):
+        return subprocess.run([*host_prefix, PYTHON, RUNNER, "--bwrap", BWRAP, "--home", home or self.home,
                                "--tmp", self.tmp, "--netns-inode", str(netns), "--namespace-config", "/etc",
                                "--bin-path", BIN_PATH, *sandbox_options, "--", PYTHON, "-c", code, *map(str, args)],
                               capture_output=True, text=True, env=self.env, pass_fds=pass_fds, timeout=10)
@@ -77,6 +77,29 @@ Path('/tmp/rendezvous').write_text('private temporary data')
         self.assertEqual((self.tmp / "rendezvous").read_text(), "private temporary data")
         again = self.run_app("from pathlib import Path; print(Path('/tmp/rendezvous').read_text())")
         self.assertEqual((again.returncode, again.stdout), (0, "private temporary data\n"), again.stderr)
+
+    def test_app_keeps_the_host_timezone_name_and_honors_tz_override(self):
+        zone = "America/New_York"
+        zoneinfo = next(path for path in (Path("/etc/zoneinfo"), Path("/usr/share/zoneinfo")) if path.is_dir())
+        host = [BWRAP, "--dev-bind", "/", "/", "--tmpfs", "/etc", "--ro-bind", str(zoneinfo), "/etc/zoneinfo",
+                "--symlink", f"../etc/zoneinfo/{zone}", "/etc/localtime"]
+        for path in ("/etc/passwd", "/etc/nsswitch.conf", "/etc/resolv.conf", "/etc/os-release"):
+            host += ["--ro-bind", path, path]
+        host += ["--"]
+        probe = """
+from datetime import datetime
+from pathlib import Path
+print(Path('/etc/localtime').resolve().relative_to('/etc/zoneinfo'))
+print(datetime.fromtimestamp(1782907200).astimezone().strftime('%z'))
+"""
+        self.env.pop("TZ", None)
+        self.env.pop("TZDIR", None)
+        default = self.run_app(probe, host_prefix=host)
+        self.assertEqual((default.returncode, default.stdout.splitlines()), (0, [zone, "-0400"]), default.stderr)
+
+        self.env["TZ"] = "Asia/Kathmandu"
+        override = self.run_app(probe, host_prefix=host)
+        self.assertEqual((override.returncode, override.stdout.splitlines()), (0, [zone, "+0545"]), override.stderr)
 
     def test_wayland_grant_only_exposes_named_socket(self):
         self.env["WAYLAND_DISPLAY"] = "wayland-test"
