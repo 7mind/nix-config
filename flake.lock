@@ -144,11 +144,11 @@
     "codegraph": {
       "flake": false,
       "locked": {
-        "lastModified": 1797128863,
-        "narHash": "sha256-sCn47+NWTDAmd5OhfV7C1EVPiVMtFeCPN79K21k7qM4=",
+        "lastModified": 1798122610,
+        "narHash": "sha256-WVMnlYYIqdmHlpIyo7K0E5syeAcCqz/wQGm1I9DogvE=",
         "owner": "colbymchenry",
         "repo": "codegraph",
-        "rev": "6b9839fe13e62d8ea2836f49dbd043b0ef05b398",
+        "rev": "decc07ca0b31b9f32f68953aabff4ed97c85ddbf",
         "type": "github"
       },
       "original": {
@@ -205,16 +205,16 @@
     "crawl4ai": {
       "flake": false,
       "locked": {
-        "lastModified": 1795167914,
-        "narHash": "sha256-BIh8FuJglv2dD1PPOja59hDwrTY2+8uHvJKZPklnCLU=",
+        "lastModified": 1798113327,
+        "narHash": "sha256-i2yYPBF5R+HIjsb3GUwBbOz0IksZLBU6Q4PcA4KMWNk=",
         "owner": "unclecode",
         "repo": "crawl4ai",
-        "rev": "7fc14a5a715636cebb0cb1620be55b292f3db910",
+        "rev": "2bcbc0d03bbe6c5be99212f5eba4b24e98e83068",
         "type": "github"
       },
       "original": {
         "owner": "unclecode",
-        "ref": "v0.9.6",
+        "ref": "v0.9.7",
         "repo": "crawl4ai",
         "type": "github"
       }
@@ -1118,11 +1118,11 @@
         "squish": "squish"
       },
       "locked": {
-        "lastModified": 1798140664,
-        "narHash": "sha256-Q6KnFiScQxyqH1Ox2vHhm+Y2ezG+yZYCiwnIkhu0xZM=",
+        "lastModified": 1798142657,
+        "narHash": "sha256-tfFCo7OMxvKihZTelORiWjBWBiKgpE9fsSVXEH3zgrw=",
         "owner": "7mind",
         "repo": "ponygirls",
-        "rev": "8d6a5da407c5886158f28bca64fe3c587422168d",
+        "rev": "b72cef63743a401c16916dfb1997ff035ba97448",
         "type": "github"
       },
       "original": {
