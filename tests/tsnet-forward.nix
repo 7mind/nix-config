@@ -1,6 +1,7 @@
-{ pkgs, home-manager }:
+{ pkgs, inputs }:
 let
-  home = home-manager.lib.homeManagerConfiguration {
+  lib = pkgs.lib;
+  home = inputs.home-manager.lib.homeManagerConfiguration {
     inherit pkgs;
     extraSpecialArgs.cfg-meta.isLinux = pkgs.stdenv.hostPlatform.isLinux;
     modules = [
@@ -58,12 +59,44 @@ let
       };
     } ];
   }).config;
+  system = (import (pkgs.path + "/nixos/lib/eval-config.nix") {
+    inherit pkgs;
+    system = pkgs.stdenv.hostPlatform.system;
+    specialArgs = { inherit inputs; cfg-meta.isLinux = true; };
+    modules = [
+      ../modules/nix-generic/env-settings.nix
+      ../modules/nixos/ssh.nix
+      ({ lib, ... }: {
+        options.smind.isDesktop = lib.mkEnableOption "desktop fixture";
+        config = {
+          smind.ssh.mode = "safe";
+          system.stateVersion = "26.05";
+        };
+      })
+    ];
+  }).config;
+  systemPortDirectives = builtins.filter (match: match != null) (map
+    (builtins.match "[[:blank:]]*#!![[:blank:]]+TsshdPort[[:blank:]]+([0-9]+)-([0-9]+)")
+    (lib.splitString "\n" system.environment.etc."ssh/ssh_config".text));
+  systemPorts = lib.range
+    (lib.toInt (builtins.elemAt (builtins.head systemPortDirectives) 0))
+    (lib.toInt (builtins.elemAt (builtins.head systemPortDirectives) 1));
+  exposed = home.config.smind.hm.tsnetForward;
+  firewall = system.networking.firewall;
+  acceptsUdp = port: builtins.elem port firewall.allowedUDPPorts
+    || builtins.any (range: range.from <= port && port <= range.to) firewall.allowedUDPPortRanges;
   sshConfig = pkgs.writeText "tsnet-forward-ssh.config" home.config.home.file.".ssh/config".text;
   execStartFor = config: pkgs.lib.concatStringsSep " " (pkgs.lib.toList config.systemd.user.services.tsnet-forward.Service.ExecStart);
   execStart = execStartFor home.config;
   argsFile = pkgs.writeText "tsnet-forward-args" (builtins.concatStringsSep "\n" (pkgs.lib.splitString " " execStart));
   existingHas = flag: target: pkgs.lib.hasInfix " ${flag} ${target} " " ${execStartFor existing} ";
 in
+assert lib.assertMsg (builtins.length systemPortDirectives == 1) "The system SSH config must select a tsshd port range";
+assert lib.assertMsg (systemPorts == lib.range exposed.shellPorts.exposeTsshd.from exposed.shellPorts.exposeTsshd.to
+  && builtins.all (port: exposed.exposeUdp."udp-${toString port}".port == port) systemPorts)
+  "The system tssh range must agree with the default UDP forwards";
+assert lib.assertMsg (builtins.all acceptsUdp systemPorts) "The native firewall must accept every managed tsshd port";
+assert lib.assertMsg (builtins.all acceptsUdp (lib.range 61001 61999)) "The firewall must keep the upstream tsshd range during rollout";
 assert home.config.systemd.user.services ? etserver;
 assert !(existing.systemd.user.services ? etserver);
 assert !(builtins.elem pkgs.eternal-terminal existing.home.packages);

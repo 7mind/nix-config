@@ -210,7 +210,7 @@ in
               pkgs.runCommand "home-configurations" { } "touch $out";
             home-shell = import ../tests/home-shell.nix { inherit pkgs; home-manager = inputs.home-manager; };
             home-ssh = import ../tests/home-ssh.nix { inherit pkgs; home-manager = inputs.home-manager; };
-            tsnet-forward = import ../tests/tsnet-forward.nix { inherit pkgs; home-manager = inputs.home-manager; };
+            tsnet-forward = import ../tests/tsnet-forward.nix { inherit pkgs inputs; };
             nix-access-tokens = import ../tests/nix-access-tokens.nix { inherit pkgs; home-manager = inputs.home-manager; };
             gnome-extensions = import ../tests/gnome-extensions.nix { inherit pkgs inputs; home-manager = inputs.home-manager; };
             gnome-extension-refresh = import ../tests/gnome-extension-refresh.nix { inherit pkgs; };

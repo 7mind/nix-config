@@ -1,5 +1,8 @@
 { config, lib, pkgs, cfg-meta, inputs, ... }:
 
+let
+  tsshdPorts = import ../../lib/tsshd-ports.nix;
+in
 {
   options = {
     smind.environment.sane-defaults.enable = lib.mkOption {
@@ -52,6 +55,7 @@
       ssh.extraConfig = lib.mkAfter ''
         Host *
           #!! UdpMode yes
+          #!! TsshdPort ${toString tsshdPorts.from}-${toString tsshdPorts.to}
       '';
     } // lib.optionalAttrs cfg-meta.isLinux {
       mtr.enable = true;

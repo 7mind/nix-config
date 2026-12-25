@@ -203,7 +203,7 @@ in
       };
       tsshd = lib.mkOption {
         type = portRangeType;
-        default = { from = 61000; to = 61009; };
+        default = import ../../lib/tsshd-ports.nix;
         description = "UDP ports forwarded to remote tsshd servers; above the kernel's ephemeral range.";
       };
       exposeTsshd = lib.mkOption {

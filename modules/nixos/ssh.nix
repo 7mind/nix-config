@@ -2,6 +2,8 @@
 
 let
   cfg = config.smind.ssh;
+  tsshdPorts = import ../../lib/tsshd-ports.nix;
+  upstreamTsshdPorts = { from = 61001; to = 61999; };
   permitTty = config.services.openssh.settings.PermitTTY or true;
   allowsTty = permitTty == true || (builtins.isString permitTty && lib.toLower permitTty == "yes");
 in
@@ -51,8 +53,11 @@ in
 
     (lib.mkIf (cfg.mode == "safe" && allowsTty) {
       environment.systemPackages = [ pkgs.tsshd ];
-      # tsshd is started over SSH and selects a UDP port from this range by default.
-      networking.firewall.allowedUDPPortRanges = [{ from = 61001; to = 61999; }];
+      # Keep the upstream range reachable for clients that have not switched yet.
+      networking.firewall.allowedUDPPortRanges = [ upstreamTsshdPorts ];
+      networking.firewall.allowedUDPPorts = builtins.filter
+        (port: port < upstreamTsshdPorts.from || port > upstreamTsshdPorts.to)
+        (lib.range tsshdPorts.from tsshdPorts.to);
 
       # Eternal Terminal alongside tsshd: a reconnecting remote shell on its
       # default TCP port. Telemetry is hard-disabled twice over: the shared
