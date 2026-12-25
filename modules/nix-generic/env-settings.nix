@@ -47,11 +47,16 @@
       dev.enable = true;
     } else { });
 
-    programs =
-      if cfg-meta.isLinux then {
-        mtr.enable = true;
-        trippy.enable = true;
-      } else { };
+    programs = {
+      # tssh reads #!! directives; OpenSSH ignores them as comments.
+      ssh.extraConfig = lib.mkAfter ''
+        Host *
+          #!! UdpMode yes
+      '';
+    } // lib.optionalAttrs cfg-meta.isLinux {
+      mtr.enable = true;
+      trippy.enable = true;
+    };
 
     environment.systemPackages = with pkgs; [
       flurry
