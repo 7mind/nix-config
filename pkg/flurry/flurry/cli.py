@@ -141,8 +141,12 @@ def _plan(run: Invocation) -> int:
     console = run.console
     options = _options(run.args, run.config.excludes)
     plan = plan_sync(run.config, run.runner, run.nix, options)
+    current_pins = plan.current_pins(run.nix)
     if run.args.json:
-        console.document(plan.to_dict())
+        console.document(plan.to_dict() | {"current_pins": [
+            target.to_dict() | {"current": pin.to_dict() if pin is not None else None}
+            for target, pin in current_pins.items()
+        ]})
         return 0
     console.line(plan.to_dict()["notice"], Tone.WARNING)
     for target in plan.targets:
@@ -159,6 +163,8 @@ def _plan(run: Invocation) -> int:
             console.line(f"Pin {', '.join(map(str, update.inputs))}: {resolution}", Tone.INFO)
         else:
             console.line(f"Pin {update.name}: {resolution}; flakes: {', '.join(update.consumers)}", Tone.INFO)
+    for target, pin in current_pins.items():
+        console.line(f"Current pin {target}: {pin or 'not locked'} → unresolved", Tone.MUTED)
     for skip in plan.input_update_skips:
         console.line(str(skip), Tone.MUTED)
     if "*" in options.update_inputs and not plan.input_updates:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .process import FlurryError, Runner, command_line, error_context, redact
@@ -24,6 +25,50 @@ class Input:
     @property
     def can_refresh(self) -> bool:
         return self.explicit_git and self.source is not None and not self.fixed
+
+
+@dataclass(frozen=True)
+class LockedRevision:
+    revision: str
+    last_modified: str | None
+
+    @classmethod
+    def from_lock(cls, value: object) -> LockedRevision | None:
+        if not isinstance(value, dict) or value.get("type") not in ("git", "github", "gitlab"):
+            return None
+        revision = value.get("rev")
+        if not is_full_revision(revision):
+            return None
+        seconds = value.get("lastModified")
+        timestamp = None
+        if type(seconds) is int:
+            try:
+                timestamp = datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+            except (OverflowError, OSError, ValueError):
+                pass  # The date is informational; an unusable date is not a failed pin.
+        return cls(revision, timestamp)
+
+    @classmethod
+    def from_record(cls, value: object) -> LockedRevision:
+        if isinstance(value, dict):
+            revision, timestamp = value.get("revision"), value.get("last_modified")
+            if is_full_revision(revision):
+                if timestamp is None:
+                    return cls(revision, None)
+                if isinstance(timestamp, str):
+                    try:
+                        parsed = datetime.fromisoformat(timestamp)
+                        if parsed.utcoffset() == timezone.utc.utcoffset(None) and parsed.isoformat() == timestamp:
+                            return cls(revision, timestamp)
+                    except ValueError:
+                        pass
+        raise FlurryError("Malformed locked revision in run journal")
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {"revision": self.revision, "last_modified": self.last_modified}
+
+    def __str__(self) -> str:
+        return f"{self.revision[:12]} ({self.last_modified or 'source date unavailable'})"
 
 
 @dataclass(frozen=True)
@@ -80,6 +125,14 @@ class LockGraph:
             with error_context(f"input {name!r} of lock node {key!r}"):
                 resolved[name] = self._resolve(reference, frozenset())
         return resolved
+
+    def git_revisions(self) -> dict[str, LockedRevision]:
+        revisions = {}
+        for name, reference in self._inputs(self.root).items():
+            # A follows alias has no lock of its own.
+            if isinstance(reference, str) and (pin := LockedRevision.from_lock(self.node(reference).get("locked"))) is not None:
+                revisions[name] = pin
+        return revisions
 
 
 class Nix:
@@ -200,6 +253,10 @@ class Nix:
             # Runner failures already end with the command; test doubles and other errors may not.
             reproduction = "" if command in str(error) else f"\n  command: {command}"
             raise FlurryError(redact(f"Nix check failed in {path}: {error}{reproduction}")) from error
+
+    def locked_revisions(self, path: Path) -> dict[str, LockedRevision]:
+        lock = self._preflight(path) / "flake.lock"
+        return LockGraph.read(lock).git_revisions() if lock.exists() else {}
 
     def locked_inputs(self, path: Path) -> Mapping[str, Source]:
         path = self._preflight(path)

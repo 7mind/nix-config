@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -915,6 +916,41 @@ class InputUpdateTests(SyncFixture, unittest.TestCase):
         self.assertFalse((self.root / ".flurry").exists())
         self.assertEqual(snapshots, {name: self.remote_head(name) for name in self.repos})
 
+    def test_plan_and_sync_report_the_actual_git_pin_changes(self):
+        def pin(locked):
+            return {"revision": locked["rev"],
+                    "last_modified": datetime.fromtimestamp(locked["lastModified"], timezone.utc).isoformat()}
+
+        self.runner.environment.update(GIT_AUTHOR_DATE="2024-01-02T03:04:05Z", GIT_COMMITTER_DATE="2024-01-02T03:04:05Z")
+        self.add_repo("external", {}, workspace=False)
+        self.add_repo("provider", {})
+        app = self.add_repo("app", {"external": "external", "local": "provider"})
+        old = {name: pin(node["locked"]) for name, node in self.lock_nodes(app).items()}
+        self.runner.environment.update(GIT_AUTHOR_DATE="2024-02-03T04:05:06Z", GIT_COMMITTER_DATE="2024-02-03T04:05:06Z")
+        self.advance("external", "external change")
+        self.advance("provider", "provider change")
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, self.env), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            result = main(["plan", "--root", str(self.root), "--json", "--verbose", "--update-input", "external"])
+        self.assertEqual(result, 0, errors.getvalue())
+        self.assertEqual({row["input"]: row["current"] for row in json.loads(output.getvalue())["current_pins"]
+                          if row["repository"] == "app"}, old)
+        self.assertNotRegex(errors.getvalue(), r" (?:--refresh|prefetch|ls-remote|fetch|push)( |\n)")
+
+        options = SyncOptions("preserve", None, None, "eval", (), ("external",))
+        journal = self.run_sync(options).document
+        actual = {name: pin(node["locked"]) for name, node in self.lock_nodes(app).items()}
+        self.assertNotEqual(old, actual)
+        self.assertEqual(journal["repositories"]["app"]["input_changes"], [
+            {"input": name, "before": old[name], "after": actual[name]} for name in sorted(actual)
+        ])
+        for name in actual:
+            self.assertTrue(any(f"app.{name}" in line and old[name]["revision"][:12] in line
+                                and actual[name]["revision"][:12] in line and actual[name]["last_modified"] in line
+                                for line in self.events), self.events)
+        unchanged = self.run_sync(options).document
+        self.assertFalse(unchanged["repositories"]["app"].get("input_changes"))
+
     def test_wildcard_plan_skips_ineligible_inputs_and_excluded_providers(self):
         self.add_repo("frozen", {})
         self.add_repo("external", {}, workspace=False)
@@ -1035,11 +1071,28 @@ class InputUpdateTests(SyncFixture, unittest.TestCase):
         failed = json.loads(next(self.root.glob(".flurry/runs/*/run.json")).read_text())
         self.assertEqual(failed["options"]["update_inputs"], list(expected))
         self.assertEqual({name: pin["revision"] for name, pin in failed["input_pins"].items()}, expected)
+        self.assertNotIn("input_changes", failed["repositories"]["b"])
+        self.assertFalse(any("Published pin b." in message for message in self.events))
 
         hook.write_text("#!/bin/sh\nexit 0\n")
         a_head = self.remote_head("a")
-        resumed = self.sync.resume(load_config(self.root, ()), failed["id"])
+        # A transient verification failure before a retry reaches publication must not erase the old pin.
+        paths = set(self.root.glob(".flurry/runs/*/run.json"))
+        with patch.object(self.sync.nix, "check", side_effect=FlurryError("fixture check rejected")):
+            with self.assertRaisesRegex(FlurryError, "fixture check rejected"):
+                self.sync.resume(load_config(self.root, ()), failed["id"])
+        retry_path, = set(self.root.glob(".flurry/runs/*/run.json")) - paths
+        retry = json.loads(retry_path.read_text())
+        self.assertEqual(self.remote_head("b"), old_b)
+        self.assertNotIn("input_changes", retry["repositories"]["b"])
+        resumed = self.sync.resume(load_config(self.root, ()), retry["id"])
         self.assertEqual(resumed.document["status"], "complete")
+        announced = resumed.document["repositories"]["b"]["input_changes"]
+        self.assertEqual({change["input"]: change["after"]["revision"] for change in announced},
+                         {name: node["locked"]["rev"] for name, node in self.lock_nodes(b).items()})
+        self.assertTrue(all(change["before"] is None for change in announced))
+        self.assertTrue(all(any(f"Published pin b.{name}:" in message and revision[:12] in message
+                                for message in self.events) for name, revision in expected.items()))
         self.assertEqual(self.remote_head("a"), a_head)
         for repo in (a, b):
             self.assertEqual(self.remote_head(repo.name), self.git(repo, "rev-parse", "HEAD"))

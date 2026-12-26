@@ -11,8 +11,8 @@ from typing import Callable
 
 from .clean import CleanCheckout, Context, clean_checkout, config_values, physical_file, settings
 from .git import Git, Prepared, Recovery
-from .input_updates import InputUpdate, SkippedInput, select_input_updates
-from .nix import Input, LockGraph, Nix
+from .input_updates import InputTarget, InputUpdate, SkippedInput, select_input_updates
+from .nix import Input, LockedRevision, LockGraph, Nix
 from .process import FlurryError, Runner, error_context, printable, redact, remote_head, shown_url
 from .source import Source, is_full_revision, parse_source
 from .state import Journal, config_digest, full_checkpoint, matches_checkpoint, load_journal, workspace_lock
@@ -123,6 +123,19 @@ class SyncPlan:
             "input_updates": [update.to_dict() for update in self.input_updates],
         } | ({"input_update_skips": [skip.to_dict() for skip in self.input_update_skips]}
              if "*" in self.options.update_inputs else {})
+
+    def current_pins(self, nix: Nix) -> dict[InputTarget, LockedRevision | None]:
+        selected = {target for update in self.input_updates for target in update.inputs}
+        selected.update(InputTarget(edge.consumer.name, edge.input.name) for edge in self.graph.edges
+                        if not edge.consumer.excluded and not edge.provider.excluded and not edge.input.fixed)
+        result = {}
+        for target in self.targets:
+            repo = target.repository
+            names = sorted(item.name for item in selected if item.repository == repo.name)
+            if names:
+                current = nix.locked_revisions(repo.path)
+                result.update((InputTarget(repo.name, name), current.get(name)) for name in names)
+        return result
 
 
 def target_for(repo: Repository, runner: Runner, config: bytes | None = None) -> Target:
@@ -314,11 +327,30 @@ def frozen_lock(path: Path, identities: set[str]) -> FrozenLock:
 
 
 @dataclass(frozen=True)
+class InputChange:
+    name: str
+    before: LockedRevision | None
+    after: LockedRevision
+
+    def to_dict(self) -> dict[str, object]:
+        return {"input": self.name, "before": self.before.to_dict() if self.before else None, "after": self.after.to_dict()}
+
+    @classmethod
+    def from_record(cls, value: object) -> InputChange:
+        if not isinstance(value, dict) or not isinstance(value.get("input"), str) or "before" not in value:
+            raise FlurryError("Malformed input change in run journal")
+        before = value["before"]
+        return cls(value["input"], LockedRevision.from_record(before) if before is not None else None,
+                   LockedRevision.from_record(value.get("after")))
+
+
+@dataclass(frozen=True)
 class ResumeGuard:
     configuration: str
     checkpoints: tuple[tuple[Path, str], ...]
     inventory: tuple[InventoryEntry, ...]
     input_pins: dict[str, object] | None
+    pending_changes: dict[str, tuple[InputChange, ...]]
 
 
 @dataclass
@@ -387,11 +419,12 @@ class Sync:
 
         for target in plan.targets:
             repo = target.repository
+            pending = guard.pending_changes.get(repo.name, ()) if guard is not None else ()
             journal.repository(repo.name, {
                 "path": os.fspath(repo.path), "state": "original",
                 "checkpoint": witnesses[repo.name].checkpoint if repo.name in witnesses else full_checkpoint(repo.path, self.runner),
                 "push_ref": target.push_ref, "push_remote": target.push_remote,
-            })
+            } | ({"pending_input_changes": [change.to_dict() for change in pending]} if pending else {}))
         validate_edges(plan.graph, targets, self.runner)
         prepared = run.prepared = self._prepare_all(plan.targets, options, journal, witnesses)
         declarations: dict[Path, tuple[Input, ...]] = {}
@@ -414,9 +447,10 @@ class Sync:
             edges = [edge for edge in graph.edges if edge.consumer.name == name and not edge.provider.excluded and not edge.input.fixed]
             pins = {target.name: (source, revisions[update.journal_key] if update.provider is None else prepared[update.provider].head)
                     for update in selection.updates for target, source in update.inputs.items() if target.repository == name}
+            continuing = guard.pending_changes.get(name, ()) if guard is not None else ()
             with error_context(name):
-                self._update_lock(run, name, edges, pins, frozen_ids)
-                self._publish(run, name)
+                changes = self._update_lock(run, name, edges, pins, frozen_ids, continuing)
+                self._publish(run, name, changes)
         for name, recovery in run.recoveries.items():
             journal.action(f"cleaning:{name}")
             with error_context(name):
@@ -441,7 +475,8 @@ class Sync:
         )
         return trial_repositories, build_graph(trial_repositories, self.nix, declarations=declarations)
 
-    def _update_lock(self, run: _Run, name: str, edges: list[Edge], pins: dict[str, tuple[Source, str]], frozen_ids: set[str]) -> None:
+    def _update_lock(self, run: _Run, name: str, edges: list[Edge], pins: dict[str, tuple[Source, str]],
+                     frozen_ids: set[str], continuing: tuple[InputChange, ...]) -> tuple[InputChange, ...]:
         """Refresh the inputs this repository takes from published providers, then validate the result."""
         options, journal, item = run.options, run.journal, run.prepared[name]
         journal.action(f"locking:{name}")
@@ -474,7 +509,8 @@ class Sync:
                 if (locked is None or locked.rev != revision or locked.repository_id != source.repository_id
                         or locked.directory != source.directory or locked.flake != source.flake):
                     raise FlurryError(f"{name}.{key}: did not lock {source.url} at expected revision {revision}; observed {locked} in {lock}")
-        if not before.matches(frozen_lock(item.trial, frozen_ids)):
+        after = frozen_lock(item.trial, frozen_ids)
+        if not before.matches(after):
             raise FlurryError(f"{name}: lock update crossed an excluded provider boundary: {lock} would repin an input supplied by "
                               f"an excluded checkout ({', '.join(sorted(frozen_ids))})")
         if options.check_mode != "none" and (item.trial / "flake.nix").is_file():
@@ -483,10 +519,25 @@ class Sync:
                 self.nix.check(item.trial, options.check_mode == "full", report=self.report, require_lock=True)
             else:
                 self.nix.check(item.trial, options.check_mode == "full", report=self.report)
+        if (not names and not continuing) or after.graph is None:
+            return ()
+        old = before.graph.git_revisions() if before.graph is not None else {}
+        for change in continuing:
+            # Local promotion can have succeeded even though the previous push failed.
+            if change.name in old and old[change.name].revision == change.after.revision:
+                if change.before is None:
+                    del old[change.name]
+                else:
+                    old[change.name] = change.before
+        return tuple(InputChange(key, old.get(key), pin) for key, pin in sorted(after.graph.git_revisions().items())
+                     if key not in old or old[key].revision != pin.revision)
 
-    def _publish(self, run: _Run, name: str) -> None:
+    def _publish(self, run: _Run, name: str, changes: tuple[InputChange, ...]) -> None:
         """Commit the validated lock, bring the source checkout to the prepared commit, push and verify."""
         journal, target, item = run.journal, run.targets[name], run.prepared[name]
+        serialized = [change.to_dict() for change in changes]
+        if serialized:
+            journal.repository(name, {"pending_input_changes": serialized})
         with error_context("committing flake.lock"):
             self.git.commit_lock(item)
         self._check_push_base(target, item)
@@ -525,7 +576,10 @@ class Sync:
         # Source push hooks may have edited the checkout: the checkpoint records what is there now.
         checkpoint = (item.original.checkpoint if isinstance(item.original, CleanCheckout) and item.original.matches(target.repository.path, self.runner)
                       else full_checkpoint(target.repository.path, self.runner))
-        journal.repository(name, {"state": "published", "checkpoint": checkpoint})
+        journal.repository(name, {"state": "published", "checkpoint": checkpoint, "input_changes": serialized}
+                           | ({"pending_input_changes": []} if serialized else {}))
+        for change in changes:
+            self.report(f"Published pin {name}.{change.name}: {change.before or 'not locked'} → {change.after}")
 
     def _resolve_input_revisions(self, updates: tuple[InputUpdate, ...], prepared: dict[str, Prepared],
                                  journal: Journal, previous: dict[str, object] | None) -> dict[str, str]:
@@ -617,6 +671,7 @@ class Sync:
                 if not isinstance(repositories, dict):
                     raise FlurryError("malformed journal: 'repositories' is not a table")
                 checkpoints: list[tuple[Path, str]] = []
+                pending_changes: dict[str, tuple[InputChange, ...]] = {}
                 for name, value in repositories.items():
                     if not isinstance(value, dict) or not isinstance(value.get("path"), str) or not isinstance(value.get("checkpoint"), str):
                         raise FlurryError(f"malformed journal: repository {name!r} has no path/checkpoint")
@@ -626,6 +681,11 @@ class Sync:
                     if not matches_checkpoint(path, self.runner, value["checkpoint"]):
                         raise FlurryError(f"{name}: checkout changed since the last checkpoint ({path}); refusing automatic resume, review a new plan")
                     checkpoints.append((path, value["checkpoint"]))
+                    if value.get("state") != "published" and "pending_input_changes" in value:
+                        pending = value["pending_input_changes"]
+                        if not isinstance(pending, list):
+                            raise FlurryError(f"malformed journal: pending input changes for {name!r} are not a list")
+                        pending_changes[name] = tuple(InputChange.from_record(change) for change in pending)
                 raw = data.get("options")
                 if not isinstance(raw, dict) or not isinstance(raw.get("excludes"), list):
                     raise FlurryError("malformed journal: 'options' or its exclusions are missing")
@@ -650,4 +710,5 @@ class Sync:
                     raise FlurryError("malformed journal: resolved input pins without matching --update-input options")
                 options = SyncOptions(mode, scope, message, check, tuple(excludes), tuple(raw_updates))
         self.report(f"Resuming {run_id} with a fresh validated plan; uncertain pushes are rechecked, never force-replayed")
-        return self.run(config, options, ResumeGuard(str(data["config_digest"]), tuple(checkpoints), previous_inventory, pins))
+        return self.run(config, options, ResumeGuard(str(data["config_digest"]), tuple(checkpoints), previous_inventory,
+                                                     pins, pending_changes))

@@ -114,6 +114,21 @@ class NixLockTests(unittest.TestCase):
         self.assertEqual(locked["alias"].directory, "nix")
         self.assertFalse(locked["alias"].flake)
 
+    def test_lock_revisions_report_source_dates_without_follows_aliases(self):
+        dated = {"type": "github", "rev": "a" * 40, "lastModified": 0}
+        undated = {"type": "git", "rev": "b" * 40}
+        invalid_date = {"type": "gitlab", "rev": "c" * 40, "lastModified": 10**30}
+        self.lock({"root": {"inputs": {"dated": "dated", "undated": "undated", "invalid": "invalid",
+                                      "alias": ["dated"], "archive": "archive"}},
+                   "dated": {"locked": dated}, "undated": {"locked": undated},
+                   "invalid": {"locked": invalid_date}, "archive": {"locked": {"type": "tarball"}}})
+        revisions = Nix(ForbiddenRunner()).locked_revisions(self.path)
+        self.assertEqual(set(revisions), {"dated", "undated", "invalid"})
+        self.assertEqual(revisions["dated"].revision, dated["rev"])
+        self.assertEqual(revisions["dated"].last_modified, "1970-01-01T00:00:00+00:00")
+        self.assertIsNone(revisions["undated"].last_modified)
+        self.assertIsNone(revisions["invalid"].last_modified)
+
     def test_symlink_boundaries_are_rejected_before_subprocess_or_external_reads(self):
         outside = self.path / "outside"
         outside.mkdir()

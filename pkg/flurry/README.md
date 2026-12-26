@@ -154,8 +154,16 @@ Repeat `--update-input NAME` for each top-level input to refresh. Flurry resolve
 one revision per name and uses it in every selected flake that declares that
 input directly. External sources are resolved with Nix before publication and
 those revisions are reused on `resume`; a workspace provider uses its verified
-published commit instead. `plan` and `sync --dry-run` show the affected flakes
-and how the revision will be selected, without resolving it.
+published commit instead. `plan` and `sync --dry-run` show the affected flakes,
+current pins and how target revisions will be selected, without resolving them.
+The JSON plan lists each selected repository and input under `current_pins`.
+
+After a verified push, `sync` and `resume` report changed top-level Git pins
+with the previous and new short revisions and UTC source timestamps. JSON and
+the run journal include full revisions in each repository’s `input_changes`.
+The timestamps come from the corresponding lock entries’ `lastModified` field,
+not the time Flurry ran. Missing dates are shown as unavailable (`null` in JSON);
+unchanged revisions and `follows` aliases are not reported as upgrades.
 
 A name must match at least one selected direct input. All its declarations
 must refer to the same Git repository, ref (including whether the default ref
