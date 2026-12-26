@@ -40,7 +40,7 @@ class Repository:
     path: Path
     common_dir: Path
     branch: str | None
-    head: str
+    head: str | None
     origin: str | None
     upstream: str | None
     excluded: bool
@@ -196,6 +196,40 @@ def _optional(runner: Runner, path: Path, *arguments: str) -> str | None:
     return result.stdout.decode(errors="surrogateescape").strip() or None
 
 
+def _symbolic_head(runner: Runner, path: Path, name: str) -> str | None:
+    with error_context(f"{name}: failed to look up reference for HEAD in {path}"):
+        argv = runner.git_command(path, "symbolic-ref", "--quiet", "HEAD")
+        symbolic = runner.call(argv, None, None, {}, False)
+        if symbolic.returncode == 1:
+            return None
+        if symbolic.returncode:
+            raise runner.failure(argv, None, symbolic)
+        ref = os.fsdecode(symbolic.stdout).removesuffix("\n")
+        if not ref.startswith("refs/heads/"):
+            raise FlurryError(f"HEAD points outside refs/heads/: {ref!r}")
+        return ref
+
+
+def _checkout_head(runner: Runner, path: Path, name: str, excluded: bool, ref: str | None) -> tuple[str | None, str | None]:
+    if ref is None:
+        return None, runner.git_text(path, "rev-parse", "--verify", "HEAD")
+    # Unlike rev-parse HEAD, an exact ref lookup cannot resolve an unborn branch to another ref named HEAD.
+    branch = ref.removeprefix("refs/heads/")
+    with error_context(f"{name}: failed to look up reference {ref!r} in {path}"):
+        argv = runner.git_command(path, "for-each-ref", "--format=%(refname)%00%(objectname)", "--", ref)
+        refs = runner.call(argv, None, None, {}, True)
+        if refs.stderr:
+            raise FlurryError(os.fsdecode(refs.stderr).removesuffix("\n"))
+        for row in os.fsdecode(refs.stdout).split("\n"):
+            actual, _, head = row.partition("\0")
+            if actual == ref:
+                short = os.fsdecode(runner.git(path, "symbolic-ref", "--short", "HEAD")).removesuffix("\n")
+                return short, head
+    if excluded:
+        return branch, None
+    raise FlurryError(f"{name}: {branch} has no commits in {path}; exclude this checkout or create its first commit before syncing")
+
+
 def _repository(config: Config, path: Path, settings: RepoSettings, runner: Runner,
                 contexts: dict[Path, Context] | None) -> Repository:
     relative = os.path.relpath(path, config.root).replace(os.sep, "/")
@@ -206,18 +240,16 @@ def _repository(config: Config, path: Path, settings: RepoSettings, runner: Runn
     fields = os.fsdecode(metadata.stdout).removesuffix("\n").split("\n")
     checkout_refs = None
     observed = CheckoutRefs.parse(tuple(fields[2:-2]))
-    if not metadata.returncode and observed is not None and fields[-2].startswith("refs/remotes/"):
+    ref = _symbolic_head(runner, path, settings.name)
+    if (not metadata.returncode and observed is not None and fields[-2].startswith("refs/remotes/")
+            and observed.branch == ref == "refs/heads/" + fields[-1]):
         top, common_dir = Path(fields[0]).resolve(), Path(fields[1]).resolve()
         head, upstream, branch = observed.head, fields[-2], fields[-1]
-        if observed.branch == "refs/heads/" + branch:
-            checkout_refs = observed
-        else:
-            branch = _optional(runner, path, "symbolic-ref", "--quiet", "--short", "HEAD")
+        checkout_refs = observed
     else:
         top = Path(runner.git_text(path, "rev-parse", "--show-toplevel")).resolve()
         common_dir = Path(runner.git_text(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
-        branch = _optional(runner, path, "symbolic-ref", "--quiet", "--short", "HEAD")
-        head = runner.git_text(path, "rev-parse", "--verify", "HEAD")
+        branch, head = _checkout_head(runner, path, settings.name, excluded, ref)
         upstream = _optional(runner, path, "rev-parse", "--symbolic-full-name", "@{upstream}")
     if top != path:
         raise FlurryError(f"{settings.name}: {path} is not a checkout root; Git places it inside {top}")

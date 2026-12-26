@@ -241,11 +241,12 @@ are shown in the plan. Pushing a topic branch does not update a `main` input;
 branch/ref mismatches and non-fast-forward publication are refused. Separate
 fetch/push repository identities are not guessed into equivalence.
 
-An excluded worktree's branch, index and files are not changed. Included linked
-worktrees share Git storage, so their fetches can change shared remote-tracking
-refs. If no included provider remains, the excluded repository is a frozen lock
-boundary, even when it is a non-flake checkout referenced only transitively.
-An incompatible update fails explicitly.
+An excluded worktree's branch, index and files are not changed. Excluded
+checkouts do not need a first commit; `status --json` reports `head: null` for
+them until they have one. Included linked worktrees share Git storage, so their
+fetches can change shared remote-tracking refs. If no included provider remains,
+the excluded repository is a frozen lock boundary, even when it is a non-flake
+checkout referenced only transitively. An incompatible update fails explicitly.
 
 ## Pull writable dependencies
 

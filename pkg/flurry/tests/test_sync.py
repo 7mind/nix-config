@@ -276,6 +276,57 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual(retained.read_text(), "old trial\n")
         self.assertTrue(earlier.path.is_file())
 
+    def test_excluded_unborn_checkout_does_not_block_plan_or_sync(self):
+        scratch = self.root / "scratch-new"
+        self.runner.run(["git", "init", "--initial-branch=main", str(scratch)], None)
+        flake = scratch / "flake.nix"
+        flake.write_text("{ outputs = _: {}; }\n")
+        self.git(scratch, "add", "flake.nix")
+        index = scratch / ".git/index"
+        before = (flake.read_bytes(), index.read_bytes(), self.git(scratch, "symbolic-ref", "HEAD"))
+        self.git(self.repo, "commit", "--allow-empty", "-m", "selected work")
+        selected = self.git(self.repo, "rev-parse", "HEAD")
+        options = SyncOptions("preserve", None, None, "none", ("scratch-*",))
+        config = load_config(self.root, options.excludes)
+
+        plan = plan_sync(config, self.runner, self.nix, options)
+        self.assertEqual(plan.to_dict()["order"], ["a"])
+        output = io.StringIO()
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["status", "--root", str(self.root), "--exclude", "scratch-*", "--json"]), 0)
+        row, = (row for row in json.loads(output.getvalue())["repositories"] if row["name"] == scratch.name)
+        self.assertTrue(row["excluded"])
+        self.assertIsNone(row["head"])
+        journal = self.run_sync(options)
+        self.assertEqual(set(journal.document["repositories"]), {"a"})
+        self.assertEqual(self.remote_head("a"), selected)
+        self.assertEqual((flake.read_bytes(), index.read_bytes(), self.git(scratch, "symbolic-ref", "HEAD")), before)
+        self.assertEqual(self.git(scratch, "for-each-ref"), "")
+        with self.assertRaisesRegex(FlurryError, "scratch-new:.*no commits"):
+            plan_sync(load_config(self.root, ()), self.runner, self.nix, self.preserve)
+
+    def test_unborn_branch_is_not_confused_with_other_refs(self):
+        scratch = self.add_repo("scratch", {})
+        options = SyncOptions("preserve", None, None, "none", (scratch.name,))
+        config = load_config(self.root, options.excludes)
+        for branch in ("main\N{NO-BREAK SPACE}", "draft", "tracked-draft"):
+            with self.subTest(branch=branch):
+                if branch == "draft":
+                    # Porcelain disallows this name, but a repository can contain the ref.
+                    self.git(scratch, "update-ref", "refs/tags/HEAD", "refs/heads/main")
+                elif branch == "tracked-draft":
+                    self.git(scratch, "update-ref", "-d", "refs/tags/HEAD")
+                    self.git(scratch, "update-ref", "refs/heads/HEAD", "refs/heads/main")
+                    self.git(scratch, "config", f"branch.{branch}.remote", "origin")
+                    self.git(scratch, "config", f"branch.{branch}.merge", "refs/heads/main")
+                self.git(scratch, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+                plan = plan_sync(config, self.runner, self.nix, options)
+                repo, = (repo for repo in plan.repositories if repo.path == scratch)
+                self.assertEqual(repo.branch, branch)
+                self.assertIsNone(repo.head)
+                with self.assertRaisesRegex(FlurryError, "scratch:.*no commits"):
+                    plan_sync(load_config(self.root, ()), self.runner, self.nix, self.preserve)
+
     def test_trial_cleanup_error_warns_without_failing_publication(self):
         self.add_repo("b", {}, flake=False)
         (self.root / "flurry.toml").write_text('[repositories.a]\n[repositories.b]\n')
@@ -728,11 +779,13 @@ class LocalGitSyncTests(SyncFixture, unittest.TestCase):
         self.assertEqual((other / 'edit.txt').read_text(), 'unstaged\n')
 
     def test_ambiguous_branch_preserves_native_symbolic_ref_abbreviation(self):
-        self.git(self.repo, "update-ref", "refs/remotes/main", "HEAD")
-        branch = self.git(self.repo, "symbolic-ref", "--short", "HEAD")
-        plan = plan_sync(load_config(self.root, ()), self.runner, self.nix, self.preserve)
-        self.assertEqual(plan.targets[0].repository.branch, branch)
-        self.assertEqual(plan.targets[0].push_ref, "refs/heads/" + branch)
+        for ref in ("refs/remotes/main", "refs/tags/main"):
+            with self.subTest(ref=ref):
+                self.git(self.repo, "update-ref", ref, "HEAD")
+                branch = self.git(self.repo, "symbolic-ref", "--short", "HEAD")
+                plan = plan_sync(load_config(self.root, ()), self.runner, self.nix, self.preserve)
+                self.assertEqual(plan.targets[0].repository.branch, branch)
+                self.assertEqual(plan.targets[0].push_ref, "refs/heads/" + branch)
 
     def test_changed_fetch_url_cannot_certify_a_stale_clean_baseline(self):
         _, origin, seed = self.repos["a"]
@@ -1802,6 +1855,17 @@ class SyncTests(SyncFixture, unittest.TestCase):
         self.run_sync(options)
         self.assertEqual(self.remote_head("a"), locked)
         self.assertEqual(self.nix.locked_inputs(b)["a"].rev, locked)
+
+    def test_excluded_unborn_checkout_still_protects_its_remote_pin(self):
+        a = self.add_repo("a", {})
+        b = self.add_repo("b", {"a": "a"})
+        locked = self.nix.locked_inputs(b)["a"]
+        self.git(a, "checkout", "--orphan", "draft")
+        options = SyncOptions("preserve", None, None, "eval", ("a",), ("a",))
+        with self.assertRaisesRegex(FlurryError, "excluded provider a"):
+            self.run_sync(options)
+        self.assertEqual(self.nix.locked_inputs(b)["a"], locked)
+        self.assertFalse((self.root / ".flurry" / "runs").exists())
 
     def test_excluded_configured_source_alias_is_frozen_transitively(self):
         a = self.add_repo("a", {})
