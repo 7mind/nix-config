@@ -56,6 +56,8 @@ in
         Host *
           #!! UdpMode yes
           #!! TsshdPort ${toString tsshdPorts.from}-${toString tsshdPorts.to}
+          # Keep QUIC handshakes within a 1280-byte IPv6 tunnel MTU.
+          #!! UdpMTU 1200
       '';
     } // lib.optionalAttrs cfg-meta.isLinux {
       mtr.enable = true;
