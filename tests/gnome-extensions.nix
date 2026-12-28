@@ -1,8 +1,9 @@
 { pkgs, home-manager, inputs }:
 let
   lib = pkgs.lib;
-  extensionPkgs = (((pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
+  extensionPkgs = ((((pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
     .extend (import ../pkg/gsconnect/overlay.nix))
+    .extend (import ../pkg/vicinae-gnome-extension/overlay.nix))
     .extend (import ../pkg/touchpad-gesture-customization/overlay.nix inputs.touchpad-gesture-customization-app-expose)).extend (final: _: {
     gnome-shortcut-inhibitor = final.callPackage ../pkg/gnome-shortcut-inhibitor { };
     gnome-shell-extension-classic-app-switcher = final.callPackage ../pkg/classic-app-switcher {
@@ -112,6 +113,7 @@ let
     dashToDock = find dock extensionPkgs.gnomeExtensions.dash-to-dock.extensionUuid;
     classicSwitcher = extensionPkgs.gnome-shell-extension-classic-app-switcher;
     touchpadGestures = extensionPkgs.gnome-shell-extension-touchpad-gesture-customization-app-expose;
+    vicinae = find current extensionPkgs.gnomeExtensions.vicinae.extensionUuid;
   };
   disabledHome = (home { }).config;
   inheritedHome = (home {
@@ -207,6 +209,44 @@ assert lib.assertMsg (inheritedHome.systemd.user.services ? tailscale-systray
 assert lib.assertMsg current.status-tray.enable "Shared Status Tray must remain enabled by default";
 assert lib.assertMsg (builtins.all (assertion: assertion.assertion) enabledHome.assertions)
   "Standalone GNOME Home Manager must pass its assertions";
+assert (
+  let
+    mkKeybindings = vicinae-notes: import ../lib/gnome-keybindings.nix {
+      inherit lib;
+      gnome = {
+        hotkey-modifier = "ctrl";
+        minimize-modifier = "ctrl-alt";
+        ghostty-toggle = { enable = false; key = "F5"; use-modifier = false; };
+        inherit vicinae-notes;
+        custom-keybindings = [ ];
+        switch-applications = true;
+        app-window-previews = false;
+        close-window-hotkey = false;
+        switch-input-source-keybinding = [ ];
+        disable-super-drag = true;
+      };
+      ghosttyCommand = "ghostty-cmd";
+      vicinaeCommand = "vicinae toggle";
+      vicinaeNotesCommand = "vicinae deeplink vicinae://launch/notes/create";
+    };
+    mediaKeysPath = "org/gnome/settings-daemon/plugins/media-keys";
+    notesPath = "${mediaKeysPath}/custom-keybindings/vicinae-notes";
+    disabled = mkKeybindings { enable = false; binding = "<Super><Primary>n"; };
+    enabledDefault = mkKeybindings { enable = true; binding = "<Super><Primary>n"; };
+    enabledCustom = mkKeybindings { enable = true; binding = "<Control><Alt>n"; };
+  in
+  lib.assertMsg
+    (!(builtins.elem "/${notesPath}/" disabled.${mediaKeysPath}.custom-keybindings)
+      && !(disabled ? ${notesPath})
+      && builtins.elem "/${notesPath}/" enabledDefault.${mediaKeysPath}.custom-keybindings
+      && enabledDefault.${notesPath} == {
+        binding = "<Super><Primary>n";
+        command = "vicinae deeplink vicinae://launch/notes/create";
+        name = "Vicinae Quick Note";
+      }
+      && enabledCustom.${notesPath}.binding == "<Control><Alt>n")
+    "vicinae-notes keybinding must respect enable and binding options"
+);
 pkgs.runCommand "gnome-extensions" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   test -s ${hibernateCheck}
   test -e ${runtimeCheck}

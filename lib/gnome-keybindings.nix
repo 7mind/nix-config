@@ -1,4 +1,4 @@
-{ lib, gnome, ghosttyCommand, vicinaeCommand }:
+{ lib, gnome, ghosttyCommand, vicinaeCommand, vicinaeNotesCommand }:
 let
   xkb = import ./xkb.nix { inherit lib; };
   empty = lib.gvariant.mkEmptyArray lib.gvariant.type.string;
@@ -7,6 +7,8 @@ let
   toggleOverviewBinding = "<Alt><Super>space";
   vicinaeToggleBindings = hotkeyBindings "space";
   vicinaeTogglePath = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/vicinae-toggle/";
+  vicinaeNotesCfg = gnome.vicinae-notes;
+  vicinaeNotesPath = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/vicinae-notes/";
   ghosttyCfg = gnome.ghostty-toggle;
   ghosttyTogglePath = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ghostty-toggle/";
   ghosttyBinding =
@@ -81,6 +83,7 @@ in
     control-center-static = empty;
     custom-keybindings = [ vicinaeTogglePath ]
     ++ lib.optional ghosttyCfg.enable ghosttyTogglePath
+    ++ lib.optional vicinaeNotesCfg.enable vicinaeNotesPath
     ++ customKeybindingPaths;
     decrease-text-size = empty;
     eject = empty;
@@ -166,6 +169,12 @@ in
     binding = builtins.head ghosttyBinding;
     command = ghosttyCommand;
     name = "Toggle Ghostty";
+  };
+} // lib.optionalAttrs vicinaeNotesCfg.enable {
+  "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/vicinae-notes" = {
+    binding = vicinaeNotesCfg.binding;
+    command = vicinaeNotesCommand;
+    name = "Vicinae Quick Note";
   };
 } // {
   "org/gnome/desktop/wm/keybindings" = {

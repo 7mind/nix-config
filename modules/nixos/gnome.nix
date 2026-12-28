@@ -67,6 +67,15 @@
       description = "Whether to require the hotkey-modifier (Ctrl/Super) for the Ghostty toggle";
     };
 
+    smind.desktop.gnome.vicinae-notes.enable = lib.mkEnableOption "keybinding to open Vicinae Quick Note";
+
+    smind.desktop.gnome.vicinae-notes.binding = lib.mkOption {
+      type = lib.types.str;
+      default = "<Super><Primary>n";
+      example = "<Super><Primary>n";
+      description = "GNOME keybinding to open Vicinae Quick Note";
+    };
+
     smind.desktop.gnome.interface.iconTheme = lib.mkOption {
       type = lib.types.str;
       default = "Adwaita";

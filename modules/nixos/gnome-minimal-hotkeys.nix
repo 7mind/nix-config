@@ -69,6 +69,7 @@
             inherit lib;
             gnome = config.smind.desktop.gnome;
             vicinaeCommand = "vicinae toggle";
+            vicinaeNotesCommand = "vicinae deeplink vicinae://launch/notes/create";
             ghosttyCommand = "${pkgs.glib}/bin/gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell/Extensions/RunOrRaise --method org.gnome.Shell.Extensions.RunOrRaise.Call ',ghostty,com.mitchellh.ghostty,'";
           };
         }

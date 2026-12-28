@@ -1,7 +1,8 @@
-{ pkgs, inputs, touchpadGestures, classicSwitcher, dashIt, dashToDock }:
+{ pkgs, inputs, touchpadGestures, classicSwitcher, dashIt, dashToDock, vicinae }:
 let
-  extensionPkgs = (pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
-    .extend (import ../pkg/gsconnect/overlay.nix);
+  extensionPkgs = ((pkgs.extend (import ../pkg/dim-completed-calendar-events/overlay.nix))
+    .extend (import ../pkg/gsconnect/overlay.nix))
+    .extend (import ../pkg/vicinae-gnome-extension/overlay.nix);
   quiet = extensionPkgs.callPackage ../pkg/gnome-shortcut-inhibitor { };
   calendar = extensionPkgs.gnome51Extensions."dim-completed-calendar-events@marcinjahn.com";
   gsconnect = extensionPkgs.gnome51Extensions."gsconnect@andyholmes.github.io";
@@ -55,5 +56,7 @@ pkgs.runCommand "gnome-extension-runtime" {
   cmp ${waveformLegacy}/share/gnome-shell/extensions/${waveformLegacy.extensionUuid}/extension.js \
     ${waveformLegacy.src}/extension.js
   echo "PASS Waveform Shell 49 artifact: upstream extension.js unchanged"
+  ${pkgs.gjs}/bin/gjs -m ${./vicinae-notes-pin.js} \
+    ${vicinae}/share/gnome-shell/extensions/${vicinae.extensionUuid}/core/launcher/window-tracker.js
   touch "$out"
 ''

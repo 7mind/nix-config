@@ -10,6 +10,7 @@
   nixpkgs.overlays = [
     (import ../../pkg/dim-completed-calendar-events/overlay.nix)
     (import ../../pkg/gsconnect/overlay.nix)
+    (import ../../pkg/vicinae-gnome-extension/overlay.nix)
     (import ../../pkg/touchpad-gesture-customization/overlay.nix inputs.touchpad-gesture-customization-app-expose)
     (final: prev: {
       gnome-shell-unfreeze = prev.callPackage ../../pkg/gnome-shell-unfreeze { };
