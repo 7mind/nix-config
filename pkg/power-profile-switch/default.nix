@@ -8,7 +8,7 @@ let
     builtins.readFile ../charger-detect/charger-detect.sh
     + builtins.readFile ./power-profile-set.sh + ''
 
-    main "${profileOnAC}" "${profileOnBattery}" "${pkgs.power-profiles-daemon}/bin/powerprofilesctl" "${minWattsArg}"
+    main "${profileOnAC}" "${profileOnBattery}" "${pkgs.power-profiles-daemon}/bin/powerprofilesctl" "${minWattsArg}" "${pkgs.coreutils}/bin/sleep"
   '');
 in
 {

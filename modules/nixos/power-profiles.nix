@@ -12,6 +12,12 @@ let
 in
 {
   options.smind.power-management = {
+    autoSwitch = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Automatically switch power profiles on AC plug/unplug events";
+    };
+
     profileOnAC = lib.mkOption {
       type = lib.types.enum [ "power-saver" "balanced" "performance" ];
       default = "performance";
@@ -47,40 +53,46 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
-    services.power-profiles-daemon.enable = true;
+  config = lib.mkMerge [
+    (lib.mkIf cfg.enable {
+      services.power-profiles-daemon.enable = true;
+    })
 
-    # Switch profile on AC plug/unplug. When the USB-PD policy is active, also
-    # react to USB-PD source changes (charger swap / renegotiation that may not
-    # toggle the Mains adapter's online state).
-    services.udev.extraRules = ''
-      SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ACTION=="change", TAG+="systemd", ENV{SYSTEMD_WANTS}="power-profile-switch.service"
-    '' + lib.optionalString (cfg.acChargerMinWatts != null) ''
-      SUBSYSTEM=="power_supply", ATTR{type}=="USB", ACTION=="change", TAG+="systemd", ENV{SYSTEMD_WANTS}="power-profile-switch.service"
-    '';
+    (lib.mkIf (cfg.enable && cfg.autoSwitch) {
+      services.udev.extraRules = ''
+        SUBSYSTEM=="power_supply", ATTR{type}=="Mains", ACTION=="add|change", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block power-profile-switch.service"
+        SUBSYSTEM=="power_supply", ATTR{type}=="USB", ACTION=="add|change", RUN+="${pkgs.systemd}/bin/systemctl restart --no-block power-profile-switch.service"
+      '';
 
-    systemd.services.power-profile-switch = {
-      description = "Switch power profile based on AC status";
-      after = [ "power-profiles-daemon.service" ];
-      wants = [ "power-profiles-daemon.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = powerProfileSwitch.setProfile;
+      systemd.services.power-profile-switch = {
+        description = "Switch power profile based on AC status";
+        after = [ "power-profiles-daemon.service" ];
+        wants = [ "power-profiles-daemon.service" ];
+        unitConfig.StartLimitIntervalSec = 0;
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = powerProfileSwitch.setProfile;
+        };
       };
-    };
+    })
 
-    # Set correct profile at boot
-    systemd.services.power-profile-boot = {
-      description = "Set power profile based on AC status at boot";
-      wantedBy = [ "power-profiles-daemon.service" ];
-      partOf = [ "power-profiles-daemon.service" ];
-      after = [ "power-profiles-daemon.service" ];
-      wants = [ "power-profiles-daemon.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = powerProfileSwitch.setProfile;
+    (lib.mkIf (cfg.enable && (cfg.autoSwitch || cfg.profileOnAC == cfg.profileOnBattery)) {
+      systemd.services.power-profile-boot = {
+        description = "Set power profile based on AC status at boot";
+        wantedBy = [ "power-profiles-daemon.service" ];
+        partOf = [ "power-profiles-daemon.service" ];
+        after = [ "power-profiles-daemon.service" ];
+        wants = [ "power-profiles-daemon.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart =
+            if cfg.autoSwitch then
+              powerProfileSwitch.setProfile
+            else
+              "${pkgs.power-profiles-daemon}/bin/powerprofilesctl set ${cfg.profileOnAC}";
+        };
       };
-    };
-  };
+    })
+  ];
 }

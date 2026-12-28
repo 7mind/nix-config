@@ -222,6 +222,7 @@ in
             font-coverage = import ../tests/font-coverage.nix { inherit pkgs; };
             gnome-mouse = import ../tests/gnome-mouse.nix { inherit pkgs; };
             gnome-auto-suspend = import ../tests/gnome-auto-suspend.nix { inherit pkgs; };
+            power-profiles = import ../tests/power-profiles.nix { inherit pkgs; };
             age-owner-secrets = import ../tests/age-owner-secrets.nix { inherit pkgs; };
             netbird = import ../tests/netbird.nix { inherit pkgs; };
             brave-netbird-tools = pkgs.runCommand "brave-netbird-tools-tests" {

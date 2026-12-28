@@ -6,9 +6,10 @@
 #     unconstrained_power=1 (a mains wall charger, not a battery-powered
 #     powerbank) AND its max advertised power is >= minWatts; else returns 1.
 #
-# All helpers are safe under `set -euo pipefail`. PD_ROOT is overridable for
-# testing (defaults to the real sysfs path).
+# All helpers are safe under `set -euo pipefail`. POWER_SUPPLY_ROOT and PD_ROOT
+# are overridable for testing (defaulting to the real sysfs paths).
 
+POWER_SUPPLY_ROOT="${POWER_SUPPLY_ROOT:-/sys/class/power_supply}"
 PD_ROOT="${PD_ROOT:-/sys/class/usb_power_delivery}"
 
 _cd_read() { cat "$1" 2>/dev/null; }
@@ -16,7 +17,7 @@ _cd_read() { cat "$1" 2>/dev/null; }
 # 0 if any Mains-type adapter reports online.
 charger_mains_online() {
   local supply
-  for supply in /sys/class/power_supply/*/; do
+  for supply in "$POWER_SUPPLY_ROOT"/*/; do
     [ "$(_cd_read "$supply/type")" = "Mains" ] || continue
     [ "$(_cd_read "$supply/online")" = "1" ] && return 0
   done
