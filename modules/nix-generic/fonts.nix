@@ -88,8 +88,8 @@ in
     fonts = {
       fontDir.enable = lib.mkIf config.smind.fonts.nerd.enable true;
 
-      packages =
-        lib.optionals config.smind.fonts.nerd.enable (with pkgs.nerd-fonts;
+      packages = [ pkgs.noto-fonts ]
+        ++ lib.optionals config.smind.fonts.nerd.enable (with pkgs.nerd-fonts;
           [
             droid-sans-mono
             fira-code
