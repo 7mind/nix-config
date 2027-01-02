@@ -8,7 +8,7 @@ lib.mkMerge ([
     };
     "org/gnome/desktop/interface" = {
       gtk-theme = "adw-gtk3-dark";
-      document-font-name = "Noto Sans 11";
+      document-font-name = "Sans 11";
       monospace-font-name = "Hack Nerd Font Mono 12";
       icon-theme = gnome.interface.iconTheme;
       cursor-theme = gnome.interface.cursorTheme;

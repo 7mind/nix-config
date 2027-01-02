@@ -1,4 +1,4 @@
-{ config, lib, pkgs, cfg-meta, ... }:
+{ config, options, lib, pkgs, cfg-meta, ... }:
 
 let
   defaultTerminalFont = "Hack Nerd Font Mono";
@@ -119,12 +119,21 @@ in
           lcdfilter = config.smind.fonts.fontconfig.subpixel.lcdfilter;
         };
 
-        defaultFonts = {
-          sansSerif = config.smind.fonts.defaults.sansSerif;
-          serif = config.smind.fonts.defaults.serif;
-          monospace = config.smind.fonts.defaults.monospace;
-          emoji = config.smind.fonts.defaults.emoji;
-        };
+        defaultFonts =
+          let
+            inherit (options.smind.fonts) defaults;
+            sans = "DejaVu Sans";
+            minimalFallback = lib.optional (!config.fonts.enableDefaultPackages) sans;
+            orderDefault = option: order:
+              if option.highestPrio < (lib.mkOptionDefault null).priority
+              then option.value else order option.value;
+          in
+          {
+            sansSerif = orderDefault defaults.sansSerif (fonts: [ sans ] ++ fonts);
+            serif = orderDefault defaults.serif (fonts: [ "DejaVu Serif" ] ++ minimalFallback ++ fonts);
+            monospace = orderDefault defaults.monospace (fonts: fonts ++ [ "DejaVu Sans Mono" ] ++ minimalFallback);
+            emoji = defaults.emoji.value;
+          };
       };
     };
   };
