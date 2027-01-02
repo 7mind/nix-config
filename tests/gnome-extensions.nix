@@ -42,6 +42,16 @@ let
     dash-it = { enable = true; mac-like-config.enable = true; };
     dash-to-dock.enable = withDock;
   };
+  dashAllMods = (lib.evalModules {
+    modules = [
+      (import ../modules/shared/gnome-extensions.nix {
+        pkgs = extensionPkgs;
+        minimizeModifier = "ctrl-alt-super-shift";
+        defaults = { gsconnect = false; touchpadGestures = false; runOrRaise = true; };
+      })
+      { dash-it = { enable = true; mac-like-config.enable = true; }; }
+    ];
+  }).config;
   dashUnmanaged = policy { dash-it = { enable = true; mac-like-config.enable = false; }; };
   disabledCaffeine = policy { caffeine.enable = false; };
   gestures = policy {
@@ -169,8 +179,10 @@ assert lib.assertMsg (!(builtins.hasAttr dashPath current.dconfSettings)
   "Disabling the Dash It! preset must leave preferences unmanaged without disabling the extension";
 assert lib.assertMsg ((dashPreset false).dconfSettings.${dashPath}.show-trash
   && !(dashPreset true).dconfSettings.${dashPath}.show-trash
-  && !(dashPreset true).dconfSettings.${dashPath}.show-volumes)
-  "Dash It! must leave Trash and drive shortcuts to Dash to Dock when present";
+  && !(dashPreset true).dconfSettings.${dashPath}.show-volumes
+  && (dashPreset false).dconfSettings.${dashPath}.toggle-dash == [ "<Primary><Alt>d" ]
+  && dashAllMods.dconfSettings.${dashPath}.toggle-dash == [ "<Primary><Alt><Super><Shift>d" ])
+  "Dash It! must leave Trash and drive shortcuts to Dash to Dock when present and derive toggle-dash from minimizeModifier";
 assert lib.assertMsg (gestures.dconfSettings."org/gnome/shell/extensions/touchpad-gesture-customization".vertical-swipe-3-fingers-gesture == "NONE")
   "Touchpad remapping must preserve the 3-finger drag setting";
 assert lib.assertMsg (dock.dconfSettings."org/gnome/shell/extensions/dash-to-dock".click-action == "focus-or-appspread")

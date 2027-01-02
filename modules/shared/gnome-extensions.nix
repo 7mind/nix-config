@@ -3,6 +3,7 @@
 
 let
   cfg = config;
+  xkb = import ../../lib/xkb.nix { inherit lib; };
   packageForShell = package:
     let
       extensions = pkgs."gnome${cfg.shellVersion}Extensions" or
@@ -175,6 +176,7 @@ in
         show-folder = true;
         folder = "downloads";
         show-trash = !cfg.dash-to-dock.enable;
+        toggle-dash = [ (xkb.modifierBinding minimizeModifier "d") ];
       } // lib.optionalAttrs cfg.dash-to-dock.enable {
         show-volumes = false;
       };
